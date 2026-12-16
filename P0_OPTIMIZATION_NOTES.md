@@ -1,16 +1,18 @@
-# P0–P6 优化笔记：从「能跑」到「有依据地调优」
+# P0–P7 优化笔记：从「能跑」到「有依据地调优」
 
-> 本文记录项目七轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
+> 本文记录项目八轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
 > P3 Agent 路径拒答 + 多轮 query rewrite + 多轮评估、P4 Agent 全链路评估 + 回答层充分性、
 > P5 SSE 事件协议/引用/反馈 + MySQL 异步连接池 + Reranker 延迟基准、
-> P6 配置/部署安全硬化 + 可观测性 + 引用校验与反馈回流。
+> P6 配置/部署安全硬化 + 可观测性 + 引用校验与反馈回流、
+> P7 可观测性闭环（Prometheus/Grafana/Jaeger + OTel）+ 工程门禁（mypy + Docker Smoke）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 119 个、集成测试 4 个，共 123 个全部通过：
+> 全部完成后：单元测试 121 个、集成测试 4 个，共 125 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 119 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 119 deselected
+pytest -m "not integration" -q   # 121 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 121 deselected
 ruff check .                     # All checks passed!
+mypy                             # Success: no issues found in 8 source files
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -658,11 +660,15 @@ except pymysql.err.OperationalError as e:
 ```bash
 # 只跑单元测试（不需要模型/数据库）
 python -m pytest -m "not integration" -q
-# 119 passed, 4 deselected
+# 121 passed, 4 deselected
 
 # 集成测试（需要本地模型与索引）
 python -m pytest -m integration -q
-# 4 passed, 119 deselected
+# 4 passed, 121 deselected
+
+# 静态检查
+ruff check .
+mypy
 ```
 
 ---
@@ -1444,8 +1450,9 @@ P3 之后还剩两个验证/质量缺口：
      2) 非空资料 + 有 checker → 取 `_latest_question_and_tools()` 的问题与当前轮工具文本，调用 `await sufficiency_check(question, context)`；
      3) `False` → 同样返回 `{"jump_to":"end","messages":[AIMessage(REFUSAL_TEXT)]}`（不进入模型生成）；
      4) 抛异常/超时 → 打印日志并 **fail-open** 放行（检查器故障不能阻断主流程）。
-3. `api_agent.py` 启动时按 `ENABLE_SUFFICIENCY_CHECK`（默认 1）创建 `SUFFICIENCY_MODEL` 的 ChatOpenAI（max_tokens=128，temperature=0），
+3. `api_agent.py` 启动时按 `ENABLE_SUFFICIENCY_CHECK` 创建 `SUFFICIENCY_MODEL` 的 ChatOpenAI（max_tokens=128，temperature=0），
    组装 `_sufficiency_check` 闭包注入 middleware；超时 `SUFFICIENCY_TIMEOUT=5`；启动日志打印开关状态。
+   > 后续更新：因 API 余额 402 未完成全量校准，默认值已从 1 改为 0（显式置 `ENABLE_SUFFICIENCY_CHECK=1` 才开启）。
 4. `mcp_rag_server.py` 的工具输出改为 `[source#chunk_id]`：一方面给 Agent 全链路评估解析检索命中/来源，另一方面为后续引用下发铺路。
 
 #### 涉及的知识点
@@ -1806,13 +1813,135 @@ ruff check .                               # All checks passed!
 
 ---
 
-## 十二、剩余路线（后续）
+## 十二、P7：可观测性闭环 + 工程门禁
 
-1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--no-sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
-2. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
-3. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
-4. 链路追踪（OpenTelemetry）与指标外部采集/告警（Prometheus/Grafana）；多 worker 指标聚合。
-5. 类型检查（mypy/pyright）接入 CI；传递依赖全量哈希锁定。
-6. 检索质量路线：父子文档检索、chunk 参数；残余 hard 负样本的回答层充分性阈值/样本校准（当前 prompt 未完全标定）。
-7. 多轮评估集扩充（人工标注/独立模型生成，增加指代多样性与多轮轮数）与改写延迟/成本评估。
-8. 反馈数据人工复核流程与自动并入评估集；引用语义核验（引用是否真的支撑结论）。
+### 12.1 Prometheus 指标升级与多 worker 聚合
+
+- 上一轮的 `MetricsRegistry` 是手写文本格式且只在单进程内有效；本轮改用 `prometheus_client`：
+  - `inc(name, amount, **labels)` 动态创建 `Counter`（label 名首次调用确定并校验一致）；
+  - `observe(name, value, **labels)` 创建带固定 buckets 的 `Histogram`；
+  - `render()` 单进程用独立 `CollectorRegistry` 输出标准文本；
+  - 如果启动前设置了 `PROMETHEUS_MULTIPROC_DIR`（在启动 Python 前设置，目录存在且可写/启动前清空），
+    `render()` 改用 `MultiProcessCollector` 聚合各 worker 的 mmap 指标文件——解决多 worker 下
+    每个进程各记一份、抓取随机且不一致的问题。
+- 新增业务指标：`rag_empty_retrieval_total`、`rag_refusal_total`、`rag_no_tool_call_total`
+  （在 `/chat`、`/chat/stream` 中根据当前轮工具文本与回答统一记账），让告警能直接基于比率规则。
+- 测试：`test_metrics_registry_renders_counter_and_histogram` 验证 counter/histogram 文本格式与累计 bucket；
+  `/metrics` 端点指标出现测试。
+
+**知识点**：Prometheus histogram 的 `_bucket{le=...}` 是累计语义；counter 命名以 `_total` 结尾；
+标签必须低基数（不能用 user/query/thread_id）；多进程 mmap 聚合依赖 `prometheus_client` 在导入时
+就选择 multiprocess ValueClass，所以环境变量必须在启动 Python 前设置。
+
+### 12.2 Prometheus / Grafana / Jaeger 监控栈
+
+新增 `monitoring/` 与可选 compose overlay：
+
+| 文件 | 内容 |
+|---|---|
+| `monitoring/prometheus.yml` | 15s 抓取 `agent-api:8000/metrics`，加载告警规则 |
+| `monitoring/alerts.yml` | 9 条规则：5xx 比例>5%、P95>5s、限流尖峰、Redis fail-open、空检索率>30%、拒答率>40%、改写失败、非法引用、充分性检查错误 |
+| `monitoring/grafana/provisioning/*` | 自动配置 Prometheus datasource + dashboard provider |
+| `monitoring/grafana/dashboards/rag-agent.json` | RAG Agent Overview 仪表盘（请求/状态码/延迟/对话拒答空检索/限流改写/引用充分性/反馈） |
+| `docker-compose.monitoring.yml` | Overlay 启动 Prometheus、Grafana、Jaeger，端口全部只绑定 `127.0.0.1`；给 `agent-api` 注入 `OTEL_TRACING_ENABLED=1` 与 Jaeger OTLP endpoint |
+
+使用：`docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d`；
+已用 `docker compose config -q` 校验 base 与 base+monitoring 两份配置合法。
+
+**知识点**：
+
+- Prometheus 是 pull 模式，服务只需暴露 `/metrics`；告警基于 `rate/increase/histogram_quantile` 等表达式，
+  `for` 保证持续一段时间才触发，减少抖动误报。
+- 告警选择「比率/失败类信号」；阈值是工程起点，后续按线上分布调整；不要用高基数标签做 rate 聚合。
+- Grafana provisioning 让仪表盘/datasource 以文件版本化管理，不依赖 UI 手工配置。
+- Compose overlay 通过 `-f a -f b` 合并服务定义；监控组件与业务服务共享 `agent-net`，宿主只绑 `127.0.0.1`。
+
+### 12.3 OpenTelemetry 链路追踪
+
+- 新增 `rag_core/tracing.py`：
+  - `setup_tracing(exporter=None, service_name=None)`：只有 `OTEL_TRACING_ENABLED=1` 或显式传入 exporter 时启用；
+    未安装 SDK/无导出器时打印提示并返回 False（服务继续启动）；
+    支持 `OTEL_EXPORTER_OTLP_ENDPOINT`（默认 `http://localhost:4318/v1/traces`）与 `OTEL_SERVICE_NAME`；
+  - `start_span(name, attributes)` contextmanager + `get_trace_id()`；未启用时通过 OpenTelemetry API 的
+    no-op tracer 返回无效 context，不抛异常。
+- `api_agent.py`：
+  - lifespan 启动时调用 `setup_tracing()` 并打印开关状态；
+  - 请求中间件在 `start_span("http.request", ...)` 内执行 `call_next`，设置 `http.response.status_code`、`request.id`；
+  - 响应头 `X-Trace-ID`；结构化访问日志增加 `trace_id`；
+  - tracer 每个请求动态 `trace.get_tracer("rag_agent")`，避免 provider 后设置导致 proxy 未更新。
+- 测试：`test_tracing_disabled_by_default`（默认关闭返回 False、trace_id 为空）；
+  `test_tracing_middleware_creates_span` 用 `InMemorySpanExporter` 验证中间件确实创建 `http.request` span
+  并记录状态码。
+- 已知边界：MCP 子进程未接入追踪/指标（MCP 拆独立 HTTP 服务后再做 OTLP 上报）；默认关闭，monitoring overlay 启用。
+
+**知识点**：OpenTelemetry API 与 SDK 分离（API no-op 可安全调用，SDK 决定导出）；`TracerProvider` 进程级单例；
+`BatchSpanProcessor` 异步批量导出；span 通过 contextvars 在异步调用链中传播；`traceparent`/OTLP HTTP 是常见传输；
+`X-Trace-ID` 可把网关/前端请求与 Jaeger trace 关联。
+
+### 12.4 工程门禁：mypy、依赖与 Docker Smoke
+
+1. **mypy / 类型检查**：
+   - 安装 mypy 2.4.1（采用镜像源解决 pypi 超时）；`pyproject.toml` 配置 `[tool.mypy]`
+     （`python_version=3.12`、`ignore_missing_imports=true`、`explicit_package_bases/namespace_packages`
+     解决无 `__init__.py` 的命名空间包解析冲突、`files` 限定 8 个纯逻辑/设置模块）；
+   - 当前 mypy 结果：`Success: no issues found in 8 source files`；
+   - CI 增加 `mypy` 步骤；`requirements-dev.txt` 固定 `mypy==2.4.1`。
+   - 范围是渐进式：先覆盖 `rag_core/*` 纯函数与 `rag_api/settings.py`，不把 `api_agent.py` 一次性纳入
+     以免一次性产生大量既有错误阻塞门禁。
+2. **依赖更新**：`requirements.lock` 增加 `prometheus-client==0.27.0`、
+   `opentelemetry-api/sdk/exporter-otlp-proto-http==1.46.1`；`requirements-dev.txt` 锁定 mypy 版本。
+3. **Docker Smoke**：
+   - `docker-compose.yml` 的 `agent-api` 增加固定 `image: rag-agent:smoke`，方便先 build 后 compose；
+   - `scripts/docker_smoke.py`：构建镜像 → `docker run --entrypoint id` 校验 `uid=10001` →
+     校验镜像 `HEALTHCHECK` 配置 → compose 启动 mysql/redis/agent-api → 轮询三个容器 healthy →
+     检查 `/readyz` 为 ready、`/healthz` `/metrics` `/demo` 200 → 容器内 `id -u`=10001 → 清理 `down`；
+     支持 `--skip-build`、`--skip-stack`、`--keep`；
+   - `.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`）：构建镜像、非 root id、HEALTHCHECK 配置、
+     `docker compose -f ... config -q`（base + monitoring）、非 root 下 `import rag_api.api_agent` 检查。
+   - 本地验证：`docker compose config -q` 两份配置通过；**本机 Docker Desktop daemon 未启动**，镜像实际构建/
+     全栈启动未完成（日志提示 `dockerDesktopLinuxEngine` 管道不存在），需在有可用 Docker daemon 的环境执行。
+
+**知识点**：类型检查应按模块渐进迁移，先用 `files`/宽松选项建立门禁再扩大；mypy 命名空间包需要
+`explicit_package_bases`；`workflow_dispatch` 适合重成本镜像冒烟（避免每次 push 拉取数 GB 依赖）；
+Docker 冒烟要同时验证镜像层身份（uid）、运行中进程身份、HEALTHCHECK 配置与 compose 配置合并；
+compose 合并/健康条件/挂载权限都是「本地能跑、容器不一定」的高频问题。
+
+### 12.5 本轮修改清单与验证
+
+| 文件 | 修改内容 |
+|---|---|
+| `rag_core/metrics.py` | 改用 prometheus_client；动态标签 Counter/Histogram；多 worker MultiProcessCollector |
+| `rag_core/tracing.py` | 可选 OTel setup/start_span/get_trace_id（默认 no-op） |
+| `rag_api/api_agent.py` | tracing 中间件 span + X-Trace-ID + 日志 trace_id；新指标 empty_retrieval/refusal/no_tool_call |
+| `monitoring/*` | Prometheus 抓取/告警规则、Grafana provisioning + dashboard JSON |
+| `docker-compose.monitoring.yml` | Prometheus/Grafana/Jaeger overlay，localhost 端口，agent-api OTel env |
+| `scripts/docker_smoke.py` / `.github/workflows/docker-smoke.yml` | 镜像与 compose 冒烟脚本 + 手动 workflow |
+| `pyproject.toml` / `.github/workflows/ci.yml` | mypy 配置 + CI mypy 步骤；ruff 配置沿用 |
+| `requirements*.txt` / `requirements.lock` | prometheus-client / OpenTelemetry / mypy 版本 |
+| `.env.example` / `README.md` | OTEL/多进程指标/监控栈/可观测性章节/已知不足与设计决策 |
+| `tests/test_observability.py` | tracing 禁用与 InMemorySpanExporter 验证（+2 测试；总 125） |
+
+验证：
+
+```bash
+python -m pytest -q             # 125 passed
+ruff check .                    # All checks passed!
+mypy                            # Success: no issues found in 8 source files
+docker compose -f docker-compose.yml config -q
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
+# 本机 Docker daemon 未运行：scripts/docker_smoke.py / Docker Smoke workflow 未完成实际构建
+```
+
+---
+
+## 十三、剩余路线（后续）
+
+1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
+2. **MCP 独立 HTTP 服务**：与 API 拆分，补超时/重试/熔断，并把 MCP 侧检索/rerank 指标与 span 接入主监控。
+3. **Checkpointer 扩展与清理**：Postgres checkpointer 支持多 worker；过期 checkpoint/thread 清理。
+4. **工程门禁补全**：全量传递依赖哈希 lock；mypy 扩大到 `api_agent.py` / 脚本 / 测试；Docker Smoke 全栈冒烟
+   在有 Docker daemon 的 CI runner 上跑通并作为发布前 gate。
+5. **检索质量路线**：父子文档检索、chunk 参数；残余 hard 负样本的回答层充分性阈值/样本校准（当前 prompt 未完全标定）。
+6. **评估可信度**：独立 judge 模型对照、人工标注留出集、多轮评估集扩充（当前 40 条同模型生成）。
+7. **产品闭环**：反馈 JSONL 人工复核后自动并入评估集；引用语义核验（引用是否真的支撑结论）；前端 Playwright 冒烟。
+8. **安全/部署收尾**：密钥管理/TLS/反代、Grafana 默认密码强制修改、告警阈值按线上分布调优。

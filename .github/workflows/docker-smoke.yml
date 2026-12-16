@@ -1,0 +1,33 @@
+name: Docker Smoke
+
+on:
+  workflow_dispatch:
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        run: docker build -t rag-agent:smoke .
+
+      - name: Check non-root user and HEALTHCHECK
+        run: |
+          docker run --rm --entrypoint id rag-agent:smoke | tee /tmp/id.txt
+          grep -q "uid=10001" /tmp/id.txt
+          docker inspect --format '{{json .Config.Healthcheck}}' rag-agent:smoke
+
+      - name: Validate compose config (base + monitoring)
+        run: |
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
+
+      - name: Import check as non-root
+        run: |
+          docker run --rm --entrypoint python rag-agent:smoke \
+            -c "import rag_api.api_agent, rag_core.metrics, rag_core.tracing; print('imports ok')"

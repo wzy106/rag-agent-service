@@ -190,7 +190,8 @@ async def run_eval(args) -> int:
         max_tokens=256,
     )
     sufficiency_checker = None
-    if not args.no_sufficiency and ENABLE_SUFFICIENCY_CHECK:
+    use_sufficiency = (args.sufficiency or ENABLE_SUFFICIENCY_CHECK) and not args.no_sufficiency
+    if use_sufficiency:
         suff_llm = ChatOpenAI(
             model=SUFFICIENCY_MODEL,
             api_key=os.getenv("DEEPSEEK_API_KEY"),
@@ -494,6 +495,11 @@ def main() -> int:
     parser.add_argument("--multiturn", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--model", default="")
+    parser.add_argument(
+        "--sufficiency",
+        action="store_true",
+        help="启用回答层充分性检查（默认关闭；也可设 ENABLE_SUFFICIENCY_CHECK=1）",
+    )
     parser.add_argument("--no-sufficiency", action="store_true")
     parser.add_argument("--no-rewrite", action="store_true")
     parser.add_argument("--jsonl", default="eval/output/agent_eval_v1.jsonl")

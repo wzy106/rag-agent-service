@@ -36,6 +36,7 @@ from rag_core.sufficiency import check_sufficiency
 from rag_core.citations import validate_citations
 from rag_core.logging_utils import log_event
 from rag_core.metrics import METRICS
+from rag_core.tracing import get_trace_id, setup_tracing, start_span
 from rag_api.settings import settings
 
 # 找 .env（供仍直接读 os.getenv 的少数位置使用；数值/开关统一由 Settings 校验）
@@ -521,6 +522,15 @@ def _turn_tool_texts(messages) -> list[str]:
     ]
 
 
+def _record_answer_metrics(tool_texts: list[str], answer: str) -> None:
+    if not tool_texts:
+        METRICS.inc("rag_no_tool_call_total")
+    elif all(EMPTY_RETRIEVAL_MARKER in text for text in tool_texts):
+        METRICS.inc("rag_empty_retrieval_total")
+    if REFUSAL_TEXT in (answer or ""):
+        METRICS.inc("rag_refusal_total")
+
+
 async def _state_turn_tools(agent, config: dict) -> list[str]:
     aget_state = getattr(agent, "aget_state", None)
     if aget_state is None:
@@ -653,6 +663,8 @@ async def _prewarm(tools):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global agent, mcp_manager, rewriter_model
+    tracing_on = setup_tracing()
+    print(f"[启动] OpenTelemetry tracing={'on' if tracing_on else 'off'}")
     print("[启动] 正在连接 MCP Server...")
 
     client = MultiServerMCPClient({
@@ -776,12 +788,22 @@ app.add_middleware(
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
-    """为每个请求透传/生成 request_id，记录结构化访问日志与 Prometheus 指标。"""
+    """为每个请求透传/生成 request_id，记录 JSON 访问日志、指标与可选 trace span。"""
     request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
     start = time.perf_counter()
-    response = await call_next(request)
+    with start_span(
+        "http.request",
+        {"http.request.method": request.method, "url.path": request.url.path},
+    ) as span:
+        response = await call_next(request)
+        trace_id = get_trace_id()
+        if span is not None:
+            span.set_attribute("http.response.status_code", response.status_code)
+            span.set_attribute("request.id", request_id)
     duration = time.perf_counter() - start
     response.headers["X-Request-ID"] = request_id
+    if trace_id:
+        response.headers["X-Trace-ID"] = trace_id
     path = request.url.path
     status = response.status_code
     if path != "/metrics":
@@ -805,6 +827,7 @@ async def request_context(request: Request, call_next):
             status=status,
             elapsed_ms=round(duration * 1000, 1),
             request_id=request_id,
+            trace_id=trace_id or None,
         )
     return response
 
@@ -930,9 +953,9 @@ async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
             config=config
         )
         answer = _chunk_text(result["messages"][-1].content)
-        citations, invalid_citations = validate_citations(
-            _turn_tool_texts(result["messages"]), answer
-        )
+        tool_texts = _turn_tool_texts(result["messages"])
+        citations, invalid_citations = validate_citations(tool_texts, answer)
+        _record_answer_metrics(tool_texts, answer)
     except Exception as e:
         print(f"[错误] {type(e).__name__}: {str(e)}")
         raise HTTPException(status_code=500, detail=friendly_error(e))
@@ -1029,6 +1052,7 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
                 yield _sse("token", {"text": full_answer})
 
             tool_texts = await _state_turn_tools(agent, config)
+            _record_answer_metrics(tool_texts, full_answer)
             if tool_texts:
                 yield _sse(
                     "tool",

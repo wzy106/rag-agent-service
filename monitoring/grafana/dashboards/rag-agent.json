@@ -1,0 +1,114 @@
+{
+  "annotations": {"list": []},
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {"type": "prometheus", "uid": "Prometheus"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
+      "gridPos": {"h": 6, "w": 8, "x": 0, "y": 0},
+      "id": 1,
+      "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}},
+      "targets": [{"expr": "sum(rate(rag_http_requests_total[5m]))", "legendFormat": "req/s", "refId": "A"}],
+      "title": "HTTP 请求速率",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "Prometheus"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
+      "gridPos": {"h": 6, "w": 8, "x": 8, "y": 0},
+      "id": 2,
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"expr": "sum(rate(rag_http_requests_total[5m])) by (status)", "legendFormat": "{{status}}", "refId": "A"}
+      ],
+      "title": "按状态码请求速率",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "Prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "gridPos": {"h": 6, "w": 8, "x": 16, "y": 0},
+      "id": 3,
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"expr": "histogram_quantile(0.50, sum(rate(rag_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p50", "refId": "A"},
+        {"expr": "histogram_quantile(0.95, sum(rate(rag_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95", "refId": "B"}
+      ],
+      "title": "HTTP 延迟 p50 / p95（流式为首包时间）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "Prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 6},
+      "id": 4,
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"expr": "sum(rate(rag_chat_requests_total[5m])) by (channel)", "legendFormat": "chat {{channel}}", "refId": "A"},
+        {"expr": "sum(rate(rag_refusal_total[5m]))", "legendFormat": "refusal", "refId": "B"},
+        {"expr": "sum(rate(rag_empty_retrieval_total[5m]))", "legendFormat": "empty retrieval", "refId": "C"},
+        {"expr": "sum(rate(rag_no_tool_call_total[5m]))", "legendFormat": "no tool call", "refId": "D"}
+      ],
+      "title": "对话 / 拒答 / 空检索 / 未调工具",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "Prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 6},
+      "id": 5,
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"expr": "sum(rate(rag_rate_limited_total[5m]))", "legendFormat": "429 rate limited", "refId": "A"},
+        {"expr": "sum(rate(rag_redis_fail_open_total[5m]))", "legendFormat": "redis fail-open", "refId": "B"},
+        {"expr": "sum(rate(rag_query_rewrite_total[5m]))", "legendFormat": "rewrite total", "refId": "C"},
+        {"expr": "sum(rate(rag_query_rewrite_changed_total[5m]))", "legendFormat": "rewrite changed", "refId": "D"},
+        {"expr": "sum(rate(rag_query_rewrite_failed_total[5m]))", "legendFormat": "rewrite failed", "refId": "E"}
+      ],
+      "title": "限流 / Redis 降级 / 多轮改写",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "Prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 14},
+      "id": 6,
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"expr": "sum(rate(rag_citations_returned_total[5m]))", "legendFormat": "citations returned", "refId": "A"},
+        {"expr": "sum(rate(rag_invalid_citations_total[5m]))", "legendFormat": "invalid citations", "refId": "B"},
+        {"expr": "sum(rate(rag_sufficiency_checks_total[5m]))", "legendFormat": "sufficiency checks", "refId": "C"},
+        {"expr": "sum(rate(rag_sufficiency_insufficient_total[5m]))", "legendFormat": "sufficiency insufficient", "refId": "D"},
+        {"expr": "sum(rate(rag_sufficiency_errors_total[5m]))", "legendFormat": "sufficiency errors", "refId": "E"}
+      ],
+      "title": "引用校验 / 充分性检查",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "Prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 14},
+      "id": 7,
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+      "targets": [
+        {"expr": "sum(rate(rag_feedback_total[5m])) by (rating)", "legendFormat": "feedback {{rating}}", "refId": "A"}
+      ],
+      "title": "用户反馈",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["rag", "agent"],
+  "templating": {"list": []},
+  "time": {"from": "now-1h", "to": "now"},
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "RAG Agent Overview",
+  "uid": "rag-agent-overview",
+  "version": 1
+}

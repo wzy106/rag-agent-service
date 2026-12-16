@@ -112,3 +112,32 @@ def test_feedback_row_to_badcase():
     assert record["comment"] == "资料不足"
     assert record["rating"] == "down"
     assert record["status"] == "needs_review"
+
+
+# ---------- OpenTelemetry tracing ----------
+
+def test_tracing_disabled_by_default(monkeypatch):
+    from rag_core import tracing
+
+    monkeypatch.delenv("OTEL_TRACING_ENABLED", raising=False)
+    monkeypatch.setattr(tracing, "_provider", None)
+    assert tracing.setup_tracing() is False
+    assert tracing.get_trace_id() == ""
+
+
+def test_tracing_middleware_creates_span(api, client, monkeypatch):
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from rag_core import tracing
+
+    exporter = InMemorySpanExporter()
+    monkeypatch.setattr(tracing, "_provider", None)
+    assert tracing.setup_tracing(exporter=exporter, service_name="test-agent") is True
+    r = client.get("/healthz")
+    assert r.headers.get("x-trace-id")
+    spans = exporter.get_finished_spans()
+    http_spans = [s for s in spans if s.name == "http.request"]
+    assert http_spans
+    assert http_spans[-1].attributes.get("http.response.status_code") == 200

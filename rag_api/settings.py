@@ -33,7 +33,9 @@ class Settings(BaseSettings):
     query_rewrite_model: str | None = None
     query_rewrite_timeout: float = Field(default=5.0, gt=0)
 
-    enable_sufficiency_check: bool = True
+    # 回答层充分性检查尚未完成全量校准（需 API 余额跑 eval_agent 消融），默认关闭；
+    # 确认收益/误拒率后再显式置 ENABLE_SUFFICIENCY_CHECK=1 开启。
+    enable_sufficiency_check: bool = False
     sufficiency_model: str | None = None
     sufficiency_timeout: float = Field(default=5.0, gt=0)
 

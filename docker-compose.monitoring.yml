@@ -1,0 +1,57 @@
+# 可选监控栈：与主 compose 叠加使用
+#   docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+# 访问：Prometheus http://127.0.0.1:9090 / Grafana http://127.0.0.1:3000 (admin/admin) / Jaeger http://127.0.0.1:16686
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: agent-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - agent-net
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: agent-grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - agent-net
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: agent-jaeger
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4318:4318"
+    networks:
+      - agent-net
+    restart: unless-stopped
+
+  agent-api:
+    environment:
+      - OTEL_TRACING_ENABLED=${OTEL_TRACING_ENABLED:-1}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318/v1/traces
+      - OTEL_SERVICE_NAME=rag-agent
+
+volumes:
+  grafana_data:

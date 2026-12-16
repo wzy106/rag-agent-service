@@ -24,5 +24,8 @@ jobs:
       - name: Lint（ruff）
         run: ruff check .
 
+      - name: 类型检查（mypy 核心模块）
+        run: mypy
+
       - name: 单元测试（跳过需要本地模型的集成测试）
         run: pytest -m "not integration"

@@ -37,6 +37,7 @@ services:
   # Agent API 服务
   agent-api:
     build: .
+    image: rag-agent:smoke
     container_name: agent-api
     ports:
       - "8000:8000"

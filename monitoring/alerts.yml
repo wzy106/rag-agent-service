@@ -1,0 +1,95 @@
+groups:
+  - name: rag-agent
+    rules:
+      - alert: HighHttp5xxRate
+        expr: |
+          sum(rate(rag_http_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(rag_http_requests_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "HTTP 5xx 比例超过 5%"
+          description: "最近 5 分钟 5xx 请求占比 {{ $value | humanizePercentage }}"
+
+      - alert: HighHttpLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(rag_http_request_duration_seconds_bucket[5m])) by (le, path)
+          ) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "接口 P95 延迟超过 5s（流式接口为首包时间口径）"
+          description: "path={{ $labels.path }} P95={{ $value | humanizeDuration }}"
+
+      - alert: RateLimitSpike
+        expr: sum(rate(rag_rate_limited_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "限流 429 速率升高"
+          description: "最近 5 分钟平均每秒限流触发超过 1 次"
+
+      - alert: RedisFailOpenActive
+        expr: increase(rag_redis_fail_open_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis 不可用，限流处于 fail-open 放行状态"
+
+      - alert: EmptyRetrievalRateHigh
+        expr: |
+          sum(rate(rag_empty_retrieval_total[10m]))
+          /
+          clamp_min(sum(rate(rag_chat_requests_total[10m])), 1e-9) > 0.3
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "空检索/门控拦截占比超过 30%"
+          description: "检索可能异常或门控过严，当前比例 {{ $value | humanizePercentage }}"
+
+      - alert: RefusalRateHigh
+        expr: |
+          sum(rate(rag_refusal_total[10m]))
+          /
+          clamp_min(sum(rate(rag_chat_requests_total[10m])), 1e-9) > 0.4
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "拒答率超过 40%"
+          description: "检查检索质量、门控阈值或模型配置，当前拒答比例 {{ $value | humanizePercentage }}"
+
+      - alert: QueryRewriteFailures
+        expr: sum(rate(rag_query_rewrite_failed_total[5m])) > 0.2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "多轮 query rewrite 失败速率升高"
+          description: "改写失败会回退原问题，但可能影响多轮检索效果"
+
+      - alert: InvalidCitationsDetected
+        expr: increase(rag_invalid_citations_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "检测到回答引用了不存在的来源"
+          description: "模型生成的 [source#chunk_id] 不在本轮检索结果中"
+
+      - alert: SufficiencyCheckerErrors
+        expr: increase(rag_sufficiency_errors_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "回答层充分性检查器报错（fail-open 放行）"
+          description: "检查开放/模型服务可能异常"

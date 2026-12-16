@@ -78,14 +78,15 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **检索可配置**：候选数 `RAG_RECALL_K`（默认 20）、返回数 `RAG_FINAL_K`（默认 5）、可答性阈值 `RAG_MIN_RERANK_SCORE`（默认 0.45）、精排截断 `RAG_RERANK_MAX_LENGTH`、精排开关 `RAG_ENABLE_RERANK`、并发 `RAG_RERANK_CONCURRENCY`、缓存 `RAG_RETRIEVAL_CACHE_SIZE`
 - **SSE 事件协议**：`event: token / tool / citations / error / done`，每个事件独立 data JSON；引用下发 `{"source","chunk_id","ref"}`，前端按事件解析（支持跨 chunk/多字节缓冲）
 - **多轮 query rewrite**：有历史时把指代/省略追问改写成独立检索查询（`ENABLE_QUERY_REWRITE`，默认开；首轮跳过、超时/失败回退原问题）；MySQL 展示层仍保存用户原话
-- **Agent 路径拒答**：`AnswerabilityMiddleware` 在检索工具返回空结果时 `jump_to=end` 直接注入「根据现有资料无法回答。」，不再调用模型；工具返回非空资料时可用 LLM 充分性检查（`ENABLE_SUFFICIENCY_CHECK`，失败 fail-open）再拦一道；系统提示同时约束“资料不足不得凭先验回答”；流式从最终状态兜底取拒答
+- **Agent 路径拒答**：`AnswerabilityMiddleware` 在检索工具返回空结果时 `jump_to=end` 直接注入「根据现有资料无法回答。」，不再调用模型；工具返回非空资料时可显式开启 LLM 充分性检查（`ENABLE_SUFFICIENCY_CHECK=1`，默认关闭待校准，失败 fail-open）再拦一道；系统提示同时约束“资料不足不得凭先验回答”；流式从最终状态兜底取拒答
 - **MCP 工具输出带 chunk_id**：返回 `[source#chunk_id]`，非流式 `/chat` 返回 `citations`，流式在 `citations` 事件下发
 - **MySQL 展示层（异步连接池）**：`aiomysql` 连接池（`MYSQL_POOL_SIZE`，默认 5）承载对话历史与反馈；`/history` 只查自己租户的记录；写历史失败只记日志不阻断回答
 - **反馈闭环**：`POST /feedback` 按租户记录 `up/down`、问题、回答与评论，供后续 bad case 回流评估集
 - **可用的演示页**：`rag_api/client.html` 支持配置 API 地址/Key/thread_id、SSE 流式渲染、工具状态、引用来源展示、加载多轮历史与反馈提交
 - **引用校验**：系统提示要求回答标注 `[source#chunk_id]`；API 返回 `citations[*].cited` 与 `invalid_citations`（引用不存在来源的标记）
-- **可观测性**：结构化 JSON 访问日志（`event=http_request`）+ `/metrics` Prometheus 指标（HTTP 请求/耗时、限流命中、rewrite/sufficiency 计数、引用/反馈计数）
+- **可观测性闭环**：结构化 JSON 访问日志（含 `request_id`/`trace_id`）+ `/metrics` Prometheus 指标 + 可选 OpenTelemetry OTLP 追踪（`X-Trace-ID` 响应头）；配套 Prometheus 抓取/告警规则、Grafana 仪表盘、Jaeger 的可选 monitoring compose 栈；多 worker 指标聚合支持 `PROMETHEUS_MULTIPROC_DIR`
 - **部署安全硬化**：CORS 白名单（production 禁止 `*`）、容器非 root（uid 10001）、MySQL/Redis 仅绑定 `127.0.0.1`、Docker `HEALTHCHECK`、`pydantic-settings` 启动校验、`requirements.lock` 直接依赖锁定
+- **工程门禁**：CI 运行 `ruff check .` + `mypy`（核心模块）+ 单元测试；`scripts/docker_smoke.py` 与手动 `Docker Smoke` workflow 校验镜像构建、非 root 用户、HEALTHCHECK 与 compose 配置
 - **Agent 护栏**：`recursion_limit`（默认 10）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸
 - **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
 - **友好错误处理**：异常映射为可读提示，不泄漏 API key、路径等内部信息
@@ -171,6 +172,23 @@ volumes:
 ```
 
 > 镜像以非 root 用户 `app`（uid 10001）运行，并带 `HEALTHCHECK`（探测 `/healthz`）；Linux 宿主机需确保挂载目录可写：`sudo chown -R 10001:10001 hf_cache data`。MySQL/Redis 端口只在 `127.0.0.1` 暴露；`.env` 配置 `CORS_ORIGINS` 白名单（production 下禁止 `*`）。容器使用 `requirements.lock` 安装已锁定版本的直接依赖（含 `torch==2.14.1+cpu`）。
+
+### 可选监控栈（Prometheus + Grafana + Jaeger）
+
+```bash
+# 与主 compose 叠加启动监控栈
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+
+# 访问（均只绑定 127.0.0.1）
+# Prometheus: http://127.0.0.1:9090  (告警规则: monitoring/alerts.yml)
+# Grafana:    http://127.0.0.1:3000  (admin / ${GRAFANA_PASSWORD:-admin}，预置 RAG Agent Overview 仪表盘)
+# Jaeger:     http://127.0.0.1:16686 (monitoring overlay 会为 agent-api 打开 OTEL_TRACING_ENABLED=1 并指向 Jaeger OTLP)
+
+# Docker 冒烟脚本（本地需要 Docker daemon 与 hf_cache；--skip-stack 只验镜像）
+python scripts/docker_smoke.py [--skip-build] [--skip-stack] [--keep]
+```
+
+> 多 worker 部署时若需聚合指标：在启动 Python 之前设置 `PROMETHEUS_MULTIPROC_DIR`（目录需存在/可写并在启动前清空），`/metrics` 会用 `MultiProcessCollector` 聚合各 worker 的 mmap 指标文件。
 
 好处：**改代码不用 rebuild**。改完 `rag_api/api_agent.py` 只要：
 
@@ -338,9 +356,13 @@ RATE_LIMIT_PER_MINUTE=20
 | `ENABLE_QUERY_REWRITE` | `1` | 置 `0` 关闭多轮 query rewrite（无历史/首轮自动跳过） |
 | `QUERY_REWRITE_MODEL` | 复用 `AGENT_MODEL` | 查询改写模型 |
 | `QUERY_REWRITE_TIMEOUT` | `5` | 查询改写超时（秒），超时回退原问题 |
-| `ENABLE_SUFFICIENCY_CHECK` | `1` | 置 `0` 关闭回答层充分性检查（工具返回资料后二次判断） |
+| `ENABLE_SUFFICIENCY_CHECK` | `0` | 置 `1` 开启回答层充分性检查（工具返回资料后二次判断；默认关闭，待评估校准） |
 | `SUFFICIENCY_MODEL` | 复用 `AGENT_MODEL` | 充分性检查模型 |
 | `SUFFICIENCY_TIMEOUT` | `5` | 充分性检查超时（秒），超时/报错 fail-open 放行 |
+| `OTEL_TRACING_ENABLED` | `0` | 置 `1` 开启 OpenTelemetry OTLP 追踪（需安装 SDK，默认关闭） |
+| `OTEL_SERVICE_NAME` | `rag-agent` | 追踪 service.name |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318/v1/traces` | OTLP HTTP 导出地址（monitoring overlay 指向 Jaeger） |
+| `PROMETHEUS_MULTIPROC_DIR` | — | 多 worker 指标聚合目录（需在启动 Python 前设置；单 worker 不需要） |
 | `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数（越大越准越慢） |
 | `RAG_FINAL_K` | `5` | 精排后返回条数（漏斗实验：3→5 使 chunk any +9.0pp） |
 | `RAG_MIN_RERANK_SCORE` | `0.45` | 可答性门控：reranker top-1 分数低于此值视为资料不足；`off` 关闭 |
@@ -364,6 +386,39 @@ RATE_LIMIT_PER_MINUTE=20
 | `API_KEY` | `${API_KEY:-dev-key-change-me}` | 从宿主机 `.env` 读，读不到用默认值 |
 | `API_KEYS` | `${API_KEYS:-}` | 多租户 key 列表，从宿主机 `.env` 读 |
 | `RATE_LIMIT_PER_MINUTE` | `${RATE_LIMIT_PER_MINUTE:-20}` | 从宿主机 `.env` 读，读不到用默认值 |
+
+## 可观测性
+
+### 结构化日志
+
+所有应用日志为单行 JSON 写 stderr（`rag_core/logging_utils.py`），请求中间件输出示例：
+
+```json
+{"ts": "2026-12-16T10:00:00.000+00:00", "level": "info", "event": "http_request", "method": "POST", "path": "/chat/stream", "status": 200, "elapsed_ms": 412.3, "request_id": "a1b2c3d4e5f6", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"}
+```
+
+### Prometheus 指标（`GET /metrics`）
+
+| 指标 | 类型 | 说明 |
+|---|---|---|
+| `rag_http_requests_total{method,path,status}` | counter | HTTP 请求计数 |
+| `rag_http_request_duration_seconds` | histogram | 请求耗时（流式接口为返回响应头时间） |
+| `rag_chat_requests_total{channel}` | counter | 对话请求（json/stream） |
+| `rag_stream_chunks_total` | counter | 流式 token chunk 数 |
+| `rag_rate_limited_total` / `rag_redis_fail_open_total` | counter | 限流命中 / Redis 降级放行 |
+| `rag_query_rewrite_total` / `_changed_total` / `_failed_total` | counter | 多轮改写尝试/生效/失败 |
+| `rag_sufficiency_checks_total` / `_insufficient_total` / `_errors_total` | counter | 充分性检查（开启时才有数据） |
+| `rag_citations_returned_total` / `rag_invalid_citations_total` | counter | 引用下发 / 回答引用非法来源 |
+| `rag_empty_retrieval_total` / `rag_refusal_total` / `rag_no_tool_call_total` | counter | 空检索 / 拒答 / 未调用检索 |
+| `rag_feedback_total{rating}` | counter | 用户反馈 |
+
+配套文件：`monitoring/prometheus.yml`、`monitoring/alerts.yml`（5xx 比例、P95 延迟、限流/Redis 降级、空检索率、拒答率、改写失败、非法引用、充分性错误）、`monitoring/grafana/dashboards/rag-agent.json`。
+
+### OpenTelemetry 追踪
+
+- `rag_core/tracing.py` 提供可选 tracing：`OTEL_TRACING_ENABLED=1` 时初始化 `TracerProvider` 并通过 OTLP HTTP 导出；未安装 SDK/未开启时自动 no-op，不影响启动。
+- 中间件为每个请求创建 `http.request` span（`http.request.method` / `url.path` / `http.response.status_code` / `request.id`），响应返回 `X-Trace-ID`，访问日志同步写入 `trace_id`。
+- monitoring overlay 会把 `OTEL_EXPORTER_OTLP_ENDPOINT` 指向 Jaeger 的 OTLP HTTP 端点，可在 Jaeger UI 查看 `/chat` 及下游 span；MCP 子进程 span 尚未接入（见已知不足）。
 
 ## 测试
 
@@ -389,7 +444,8 @@ pytest                        # 全部
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
-- **CI**：`.github/workflows/ci.yml`，push / PR 时跑单元测试（集成测试需下载模型，CI 跳过）
+- **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（核心模块）、单元测试（集成测试需下载模型，CI 跳过）
+- **Docker Smoke**：`.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`）构建镜像、校验非 root uid 10001 / HEALTHCHECK / compose（含 monitoring）配置与非 root import；本地全栈冒烟用 `scripts/docker_smoke.py`
 - `rag_core.search` 对 sentence-transformers 做懒加载，没装 torch 时也能导入跑纯函数测试
 - 测试用的 API key 固定为 `key_alice` / `key_bob`，不读真实 `.env`
 
@@ -515,7 +571,7 @@ pytest                        # 全部
 - **单轮正样本**（默认 20）：`tool_called`、从 ToolMessage 的 `[source#chunk_id]` 解析出的 `retrieval_hit`、`refused`/`answered`、LLM judge `faithful/relevant`；
 - **单轮负样本**（easy 10 + hard 20）：`refused`、`refusal_correct`、空检索比例、工具调用率；
 - **多轮样本**（默认 10，来自 `multiturn_test_set_v1.json`）：用 `InMemorySaver` + `aupdate_state` 预置 history，再走 `resolve_query` 改写进入 Agent，统计改写变化/命中/回答/拒答；
-- 支持 `--no-sufficiency`、`--no-rewrite` 做消融；输出逐条 JSONL + 汇总 JSON（Wilson CI）。
+- 支持 `--sufficiency` 开启回答层充分性检查（默认关闭），`--no-sufficiency`、`--no-rewrite` 做消融；输出逐条 JSONL + 汇总 JSON（Wilson CI）。
 
 > 当前状态：已在 1 条样本上完成接线冒烟（能正常启动 MCP/Agent 并记录单条结果）；完整的 60 条评估**尚未产出**——本轮调用 DeepSeek 时返回 `402 Insufficient Balance`（余额耗尽）。余额恢复后执行：
 > ```bash
@@ -674,6 +730,9 @@ python eval/analyze_rerank.py \
 | **非 root + HEALTHCHECK + 端口收敛** | **容器以 uid 10001 运行，DB/Redis 只绑 127.0.0.1，镜像自带 /healthz 探针** |
 | **可观测性** | **结构化 JSON 访问日志 + `/metrics`（HTTP 延迟直方图、限流/改写/充分性/引用/反馈指标）** |
 | **引用校验 + 反馈回流** | **系统提示要求 `[source#chunk_id]`；API 校验 cited/invalid_citations；`export_feedback_badcases.py` 导出差评** |
+| **Prometheus + Grafana + Jaeger 监控栈** | **Prometheus 抓取/告警规则、Grafana 仪表盘预置、Jaeger OTLP 收集器作为可选 compose overlay；多 worker 指标走 MultiProcessCollector** |
+| **OpenTelemetry 可选追踪** | **默认 no-op，`OTEL_TRACING_ENABLED=1` 启用；中间件创建 http.request span，返回 X-Trace-ID 并写入 JSON 日志** |
+| **mypy + Docker Smoke 门禁** | **CI 增加核心模块 mypy；手动 workflow 校验镜像非 root/HEALTHCHECK/compose 配置** |
 | **Agent 路径拒答** | **工具空结果时 middleware `jump_to=end` 注入固定拒答；非空资料再过 LLM 充分性检查（fail-open）；非空但不足由 system prompt 约束** |
 | **回答层充分性** | **reranker 分数门控后仍可能放过 near-domain 资料；生成前用 LLM-as-checker 判资料是否包含关键事实，失败不阻断主流程** |
 | **多轮 query rewrite** | **指代/省略改写后才能检索命中（raw 37.5%→改写 85.0%）；有历史才触发、失败回退原问题；线上与评估共用 prompt** |
@@ -690,12 +749,15 @@ python eval/analyze_rerank.py \
 - 第一级距离阈值只看向量 top-1，且在 BM25/RRF 之前判断；关键词强相关但向量距离大的 query 会被提前拒绝。
 - 可答性阈值是在 267 正 + 45 负的同分布测试集上标定的（负样本量小）；换语料/换 reranker 需要重新标定。
 - 端到端评估是直接 RAG 链路（检索 + 生成 + judge）；Agent 全链路评估脚本 `eval_agent.py` 已实现并通过接线冒烟，但本轮因 DeepSeek 余额耗尽（402）未产出完整结果；`sufficiency` prompt 的离线初步抽查也只跑了 57/60 正样本（8 条被判定不足）和 2/2 hard 负样本（均判不足），尚未完成校准。
-- 回答层充分性检查默认开启（`ENABLE_SUFFICIENCY_CHECK=1`），每次工具返回非空资料都会多一次 LLM 调用；检查失败/超时 fail-open 放行。若余额/延迟敏感可置 0 关闭。
+- 回答层充分性检查默认关闭（`ENABLE_SUFFICIENCY_CHECK=0`）：P4 只拿到部分离线抽查（57/60 正样本中 8 条判不足、2/2 hard 负样本判不足），尚未完成全量评估校准。显式置 `1` 后每次工具返回非空资料会多一次 LLM 调用；检查失败/超时 fail-open 放行；余额恢复后建议先跑 `eval_agent.py` 消融再决定是否开启。
 - 多轮 rewrite 每轮有历史时多一次 LLM 调用（首轮跳过）；改写后的查询进入 LangGraph 记忆，MySQL 展示层保存用户原话——两层内容可能不完全一致。
 - 多轮评估集 40 条由 LLM 基于同一知识库生成，存在自产自测/生成偏置；改写与评估同用 DeepSeek，外部效度有限。
 - LLM-as-judge 默认与回答模型同为 DeepSeek，存在自评偏好；可通过 `JUDGE_*` 环境变量换模型，并人工抽查校准。
 - MySQL 已切 `aiomysql` 异步连接池（`MYSQL_POOL_SIZE=5`）；历史/反馈仍属展示与采集层，写失败只记日志不影响问答
-- `requirements.lock` 锁定直接依赖版本（含 `torch==2.14.1+cpu`）；传递依赖仍由 pip 解析，尚未做全量哈希锁定
+- `requirements.lock` 锁定直接依赖版本（含 `torch==2.14.1+cpu` 及可观测性依赖）；传递依赖仍由 pip 解析，尚未做全量哈希锁定
+- 多 worker 指标聚合依赖 `PROMETHEUS_MULTIPROC_DIR` 在启动前设置并清理目录；进程内单 worker 默认开箱即用。MCP 子进程指标/追踪尚未接入主进程 `/metrics` 与 trace（需独立服务化后补齐）
+- Docker 冒烟脚本与 `Docker Smoke` workflow 已提供；本地执行时 Docker Desktop daemon 未启动导致未完成镜像构建验证，需在有可用 Docker daemon 的环境运行
+- `mypy` 目前只覆盖 `rag_core` 纯函数模块与 `rag_api/settings.py`（8 个文件），尚未覆盖 `api_agent.py` / 脚本 / 测试；需要在后续逐步扩大范围
 - SSE 协议已从旧版 `data: {"text"}` + `[DONE]` 改为具名事件（`token/tool/citations/error/done`），旧客户端需要同步适配
 - 引用校验只能发现“回答引用了不存在的来源”，不能保证每条结论都被引用或引用与结论语义一致
 - 反馈导出只做 JSONL 导出，尚未自动合并进评估集/标注流程
