@@ -11,6 +11,8 @@
 """
 import os
 import sys
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 # ===== HF 环境初始化（必须在 sentence_transformers 之前）=====
@@ -68,6 +70,12 @@ RECALL_K = int(os.getenv("RAG_RECALL_K", "20"))
 RERANK_MAX_LENGTH = int(os.getenv("RAG_RERANK_MAX_LENGTH", "512"))
 # 精排开关：置 0/false/no 则跳过 Rerank，直接返回粗排 Top-k（快速降级用）。
 ENABLE_RERANK = os.getenv("RAG_ENABLE_RERANK", "1").lower() not in ("0", "false", "no")
+# 精排后返回多少条
+FINAL_K = max(1, int(os.getenv("RAG_FINAL_K", "3")))
+# Rerank 并发上限：CPU 推理线程开太多会互相抢核，反而不如排队
+RERANK_CONCURRENCY = max(1, int(os.getenv("RAG_RERANK_CONCURRENCY", "1")))
+# 检索结果缓存条数（精确 query 缓存；0 表示关闭）
+RETRIEVAL_CACHE_SIZE = max(0, int(os.getenv("RAG_RETRIEVAL_CACHE_SIZE", "256")))
 
 
 class LocalEmbeddings(Embeddings):
@@ -80,6 +88,7 @@ class LocalEmbeddings(Embeddings):
                 "sentence-transformers 需要 torch；请先安装 CPU 版 torch"
             ) from exc
         # 让 HF 自己根据 HF_HOME 解析缓存路径
+        self.model_name = model_name
         self.model = SentenceTransformer(model_name)
 
     def embed_documents(self, texts):
@@ -220,18 +229,23 @@ def diverse_by_source(query, vectorstore, k: int = 3):
 # Rerank（精排）
 # ============================================================
 
-# 懒加载：第一次调用 rerank 时才加载 3 GB 模型，避免 import 时拖慢启动
+# 懒加载：第一次调用 rerank 时才加载模型，避免 import 时拖慢启动
 _reranker = None
+_reranker_lock = threading.Lock()
+# 限制同时进行的 Rerank 推理数量，避免多请求把 CPU 打满互相拖慢
+_rerank_semaphore = threading.BoundedSemaphore(RERANK_CONCURRENCY)
 
 
 def _get_reranker():
-    """懒加载 CrossEncoder。第一次调用时加载，之后复用。"""
+    """懒加载 CrossEncoder（双检锁，避免首次并发调用重复加载模型）。"""
     global _reranker
     if _reranker is None:
-        from sentence_transformers import CrossEncoder
-        print(f"[Reranker] 加载 {RERANKER_MODEL}（max_length={RERANK_MAX_LENGTH}）...", file=sys.stderr)
-        _reranker = CrossEncoder(RERANKER_MODEL, max_length=RERANK_MAX_LENGTH)
-        print(f"[Reranker] 加载完成", file=sys.stderr)
+        with _reranker_lock:
+            if _reranker is None:
+                from sentence_transformers import CrossEncoder
+                print(f"[Reranker] 加载 {RERANKER_MODEL}（max_length={RERANK_MAX_LENGTH}）...", file=sys.stderr)
+                _reranker = CrossEncoder(RERANKER_MODEL, max_length=RERANK_MAX_LENGTH)
+                print(f"[Reranker] 加载完成", file=sys.stderr)
     return _reranker
 
 
@@ -257,7 +271,8 @@ def rerank(query: str, docs: list, top_k: int = 3, verbose: bool = False) -> lis
     reranker = _get_reranker()
     # CrossEncoder 输入格式：[(query, doc_content), ...]
     pairs = [(query, doc.page_content) for doc in docs]
-    scores = reranker.predict(pairs)
+    with _rerank_semaphore:
+        scores = reranker.predict(pairs)
 
     # 按分数降序排序，取 top_k
     ranked = sorted(zip(docs, scores), key=lambda x: float(x[1]), reverse=True)
@@ -271,31 +286,83 @@ def rerank(query: str, docs: list, top_k: int = 3, verbose: bool = False) -> lis
     return [doc for doc, _ in ranked[:top_k]]
 
 
+# ===== 检索结果缓存（精确 query，LRU + 线程安全） =====
+_retrieval_cache: "OrderedDict[tuple, list]" = OrderedDict()
+_retrieval_cache_lock = threading.Lock()
+
+
+def clear_retrieval_cache():
+    with _retrieval_cache_lock:
+        _retrieval_cache.clear()
+
+
+def _cache_key(query, recall_k, final_k, hybrid_kwargs):
+    return (
+        query,
+        recall_k,
+        final_k,
+        ENABLE_RERANK,
+        RERANK_MAX_LENGTH,
+        tuple(sorted((k, repr(v)) for k, v in hybrid_kwargs.items())),
+    )
+
+
+def _cache_get(key):
+    if RETRIEVAL_CACHE_SIZE <= 0:
+        return None
+    with _retrieval_cache_lock:
+        value = _retrieval_cache.get(key)
+        if value is not None:
+            _retrieval_cache.move_to_end(key)
+        return value
+
+
+def _cache_put(key, value):
+    if RETRIEVAL_CACHE_SIZE <= 0:
+        return
+    with _retrieval_cache_lock:
+        _retrieval_cache[key] = value
+        _retrieval_cache.move_to_end(key)
+        while len(_retrieval_cache) > RETRIEVAL_CACHE_SIZE:
+            _retrieval_cache.popitem(last=False)
+
+
 def hybrid_search_with_rerank(
     query,
     vectorstore,
     bm25,
     all_docs,
     recall_k: int | None = None,
-    final_k: int = 3,
+    final_k: int | None = None,
     verbose: bool = False,
     **hybrid_kwargs,
 ) -> list:
     """
-    混合检索 + Rerank 的完整 pipeline（两阶段检索）。
+    混合检索 + Rerank 的完整 pipeline（两阶段检索），带精确 query 缓存。
 
     流程：
-        1. hybrid_search 粗排召回 recall_k 条（默认取配置 RECALL_K）
-        2. rerank 精排到 final_k 条（默认 3）；ENABLE_RERANK=0 时跳过本步
+        1. 查缓存（精确 query + 配置一致才命中）
+        2. hybrid_search 粗排召回 recall_k 条（默认取配置 RECALL_K）
+        3. rerank 精排到 final_k 条（默认取配置 FINAL_K）；
+           ENABLE_RERANK=0 时跳过本步
 
     参数：
         recall_k: 粗排阶段保留多少条；None 时用配置 RECALL_K
-        final_k: 精排后返回多少条（默认 3）
+        final_k: 精排后返回多少条；None 时用配置 FINAL_K
         verbose: 是否打印中间过程到 stderr
         **hybrid_kwargs: 传给 hybrid_search 的其他参数（rrf_k、权重等）
     """
     if recall_k is None:
         recall_k = RECALL_K
+    if final_k is None:
+        final_k = FINAL_K
+
+    key = _cache_key(query, recall_k, final_k, hybrid_kwargs)
+    cached = _cache_get(key)
+    if cached is not None:
+        if verbose:
+            print("[检索缓存] 命中（跳过粗排与精排）", file=sys.stderr)
+        return list(cached)
 
     # 1. 粗排：混合检索召回
     candidates = hybrid_search(
@@ -309,12 +376,14 @@ def hybrid_search_with_rerank(
     )
 
     if not candidates:
-        return []
-
-    # 2. 精排：Reranker 打分（可用 ENABLE_RERANK=0 关闭，直接返回粗排 Top-k）
-    if not ENABLE_RERANK:
+        results = []
+    elif not ENABLE_RERANK:
+        # 2. 精排：Reranker 打分（可用 ENABLE_RERANK=0 关闭，直接返回粗排 Top-k）
         if verbose:
             print("[Rerank] 已禁用（RAG_ENABLE_RERANK=0），返回粗排 Top-k", file=sys.stderr)
-        return candidates[:final_k]
+        results = candidates[:final_k]
+    else:
+        results = rerank(query, candidates, top_k=final_k, verbose=verbose)
 
-    return rerank(query, candidates, top_k=final_k, verbose=verbose)
+    _cache_put(key, results)
+    return list(results)

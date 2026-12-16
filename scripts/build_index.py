@@ -17,8 +17,15 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 # Import search first: its module-level HF_HOME / *_OFFLINE setup must run
 # before any library imports huggingface_hub.
-from rag_core.search import LocalEmbeddings
-from rag_core.ingestion import build_vectorstore, load_documents, split_documents
+from rag_core.search import DEFAULT_MODEL, LocalEmbeddings
+from rag_core.ingestion import (
+    build_manifest,
+    build_vectorstore,
+    index_is_fresh,
+    load_documents,
+    split_documents,
+    write_manifest,
+)
 
 
 def _index_docs(index_dir: Path) -> list:
@@ -49,6 +56,9 @@ def check(index_dir: Path, docs_dir: Path) -> bool:
         print(f"  only in docs: {len(set(expected_ids) - set(actual_ids))}")
         print(f"  only in index: {len(set(actual_ids) - set(expected_ids))}")
         return False
+    if not index_is_fresh(index_dir, docs_dir, DEFAULT_MODEL):
+        print("DRIFT: index manifest missing or stale")
+        return False
     print("OK: index matches docs")
     return True
 
@@ -61,6 +71,10 @@ def build(index_dir: Path, docs_dir: Path) -> None:
     chunks = list(vectorstore.docstore._dict.values())
     index_dir.mkdir(parents=True, exist_ok=True)
     vectorstore.save_local(str(index_dir))
+    write_manifest(
+        index_dir,
+        build_manifest(docs_dir, embedding.model_name, len(chunks)),
+    )
     missing = sum(1 for c in chunks if not c.metadata.get("chunk_id"))
     print(f"Saved {len(chunks)} chunks to {index_dir}")
     print(f"chunks without chunk_id: {missing}")

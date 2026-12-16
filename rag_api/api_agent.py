@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import uuid
 import hmac
 import hashlib
 import asyncio
@@ -12,9 +13,9 @@ from datetime import timedelta
 from pathlib import Path
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Header, Depends, Query
+from fastapi import FastAPI, HTTPException, Header, Depends, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, StringConstraints
 from langchain.agents import create_agent
 from langchain.agents.middleware import SummarizationMiddleware
@@ -29,9 +30,12 @@ env_path = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(env_path)
 
 # ===== 护栏配置 =====
-RECURSION_LIMIT = 10
-MAX_TOKENS = 2000
+AGENT_MODEL = os.getenv("AGENT_MODEL", "deepseek-chat")
+RECURSION_LIMIT = int(os.getenv("RECURSION_LIMIT", "10"))
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", "2000"))
 MAX_MESSAGE_CHARS = int(os.getenv("MAX_MESSAGE_CHARS", "8000"))
+if RECURSION_LIMIT < 1 or MAX_TOKENS < 1:
+    raise ValueError("RECURSION_LIMIT 和 MAX_TOKENS 必须为正整数")
 
 # 记忆窗口：消息数达到 TRIGGER 时把较早历史摘要压缩，只保留最近 KEEP 条，
 # 避免多轮对话把完整历史无限带入模型（token/延迟/checkpoints.db 持续增长）。
@@ -241,8 +245,9 @@ def ensure_table():
     finally:
         conn.close()
 
-# 全局 agent
+# 全局 agent / MCP 管理器
 agent = None
+mcp_manager = None
 
 # ===== 消息内容归一化（str / content blocks 两种形态）=====
 def _chunk_text(content) -> str:
@@ -321,6 +326,10 @@ class McpSessionManager:
     async def start(self):
         await self._open()
 
+    @property
+    def ready(self) -> bool:
+        return self._session is not None and bool(self._tools)
+
     async def reconnect(self):
         async with self._lock:
             await self._close()
@@ -378,7 +387,7 @@ async def _prewarm(tools):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global agent
+    global agent, mcp_manager
     print("[启动] 正在连接 MCP Server...")
 
     client = MultiServerMCPClient({
@@ -392,7 +401,7 @@ async def lifespan(app: FastAPI):
     })
 
     model = ChatOpenAI(
-        model="deepseek-chat",
+        model=AGENT_MODEL,
         api_key=os.getenv("DEEPSEEK_API_KEY"),
         base_url=os.getenv("DEEPSEEK_BASE_URL"),
         temperature=0,
@@ -440,7 +449,9 @@ async def lifespan(app: FastAPI):
 
             yield
         finally:
-            await mcp_manager.close()
+            if mcp_manager is not None:
+                await mcp_manager.close()
+            mcp_manager = None
             await _close_redis()
             print("[关闭] 服务停止")
 
@@ -453,6 +464,21 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    """为每个请求透传/生成 request_id，并记录非探针请求的耗时（流式为到达响应头耗时）。"""
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    start = time.perf_counter()
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    if request.url.path not in ("/", "/healthz", "/readyz"):
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        print(
+            f"[访问] {request.method} {request.url.path} -> {response.status_code} "
+            f"{elapsed_ms:.1f}ms request_id={request_id}"
+        )
+    return response
 
 # thread_id 必填且限长：不设默认值，避免所有调用方不传时挤进同一个会话（串记忆/串历史）
 ThreadId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48)]
@@ -472,6 +498,61 @@ def _sse(payload: dict) -> str:
 @app.get("/")
 def root():
     return {"message": "Agent API is running"}
+
+
+def _check_mysql() -> bool:
+    try:
+        conn = _connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        finally:
+            conn.close()
+        return True
+    except Exception:
+        return False
+
+
+async def _check_redis() -> bool:
+    try:
+        r = _get_redis()
+        return bool(await asyncio.wait_for(r.ping(), timeout=2))
+    except Exception:
+        return False
+
+
+@app.get("/healthz")
+async def healthz():
+    """存活探针：进程能响应即为 ok，不检查外部依赖。"""
+    return {"status": "ok"}
+
+
+@app.get("/readyz")
+async def readyz():
+    """就绪探针：Agent/MCP 不可用返回 503；MySQL/Redis 只报告不阻断就绪。
+
+    MySQL 是展示层、Redis 限流是 fail-open，二者故障不应影响核心问答流量。
+    """
+    mcp_ok = mcp_manager is not None and mcp_manager.ready
+    try:
+        mysql_ok = await asyncio.wait_for(asyncio.to_thread(_check_mysql), timeout=3)
+    except Exception:
+        mysql_ok = False
+    redis_ok = await _check_redis()
+    checks = {
+        "agent": agent is not None and mcp_ok,
+        "mysql": mysql_ok,
+        "redis": redis_ok,
+    }
+    core_ready = checks["agent"]
+    return JSONResponse(
+        status_code=200 if core_ready else 503,
+        content={
+            "status": "ready" if core_ready else "not_ready",
+            "checks": checks,
+        },
+    )
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):

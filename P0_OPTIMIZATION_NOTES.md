@@ -1,12 +1,12 @@
-# P0 问题修复笔记：从「能跑」到「像样」
+# P0 / P1 优化笔记：从「能跑」到「像样」
 
-> 本文记录一次针对项目的 P0（最高优先级）修复：每个问题都按
-> **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 修复后单元测试从 41 个增加到 55 个，全部通过：
+> 本文记录一次针对项目的 P0（最高优先级）修复与 P1 性能/架构优化：
+> 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
+> 全部完成后：单元测试 66 个、集成测试 4 个，全部通过：
 
 ```bash
-pytest -m "not integration" -q
-# 55 passed, 4 deselected
+pytest -m "not integration" -q   # 66 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 66 deselected
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -654,25 +654,274 @@ except pymysql.err.OperationalError as e:
 ```bash
 # 只跑单元测试（不需要模型/数据库）
 python -m pytest -m "not integration" -q
-# 55 passed, 4 deselected
-```
+# 66 passed, 4 deselected
 
-集成测试（需要本地模型与索引，本次未改检索逻辑，可按需回归）：
-
-```bash
-pytest -m integration
+# 集成测试（需要本地模型与索引）
+python -m pytest -m integration -q
+# 4 passed, 66 deselected
 ```
 
 ---
 
-## 五、下一步（P1 预留）
+## 五、P1 性能与架构优化
 
-这些是本次 P0 之外、已经识别但尚未处理的事项：
+P0 解决「别出事」，P1 解决「跑得更好、更好运维」。
+本轮落地了四个方向：检索性能、索引一致性、可观测性、配置外置。
+
+### 5.1 Rerank 又慢又抢核：缓存 + 并发上限 + 懒加载锁
+
+#### 哪里坏了
+
+P0 之后单次请求仍要面对：
+
+- **Rerank 很贵**：CPU 上一次 2~7 秒；同一个问题重复问，每次都从头算一遍。
+- **并发互抢 CPU**：`anyio.to_thread.run_sync` 无上限地把 rerank 丢进线程池；
+  3 个请求同时进来就是 3 路推理抢同一批核，谁也不快。
+- **懒加载竞态**：`_get_reranker()` 用普通 `if _reranker is None`，
+  首次并发多请求可能各自加载一遍 1GB+ 模型。
+- **返回条数写死**：`mcp_rag_server.py` 里 `final_k=3` 硬编码，想试 Top-5 要改代码。
+
+#### 怎么修
+
+1. **精确 query 缓存（LRU + 线程安全）**：放在 `rag_core/search.py`，
+   只有完全相同的 query + 相同检索配置才命中；命中直接返回结果，跳过粗排和精排。
+
+```python
+_retrieval_cache: "OrderedDict[tuple, list]" = OrderedDict()
+_retrieval_cache_lock = threading.Lock()
+
+def _cache_key(query, recall_k, final_k, hybrid_kwargs):
+    return (
+        query, recall_k, final_k, ENABLE_RERANK, RERANK_MAX_LENGTH,
+        tuple(sorted((k, repr(v)) for k, v in hybrid_kwargs.items())),
+    )
+```
+
+缓存 key 特意包含 `recall_k / final_k / ENABLE_RERANK / 精排长度 / 额外检索参数`：
+配置变了就是另一个 key，不会拿旧配置的结果冒充新配置。
+
+2. **Rerank 并发信号量**：`threading.BoundedSemaphore(RAG_RERANK_CONCURRENCY)`，
+   默认 `1`。CPU 推理排队比一起抢核更快、更稳。
+
+3. **双检锁懒加载**：
+
+```python
+_reranker = None
+_reranker_lock = threading.Lock()
+
+def _get_reranker():
+    global _reranker
+    if _reranker is None:
+        with _reranker_lock:
+            if _reranker is None:
+                from sentence_transformers import CrossEncoder
+                _reranker = CrossEncoder(RERANKER_MODEL, max_length=RERANK_MAX_LENGTH)
+    return _reranker
+```
+
+4. **配置外置**：`RAG_FINAL_K`（默认 3）、`RAG_RERANK_CONCURRENCY`（默认 1）、
+   `RAG_RETRIEVAL_CACHE_SIZE`（默认 256，0 关闭）；MCP Server 启动时打印生效配置。
+
+#### 涉及的知识点
+
+- **LRU 与 `OrderedDict`**：`move_to_end` 标记最近使用，`popitem(last=False)` 淘汰最旧项；
+  加锁保证多线程读写安全。
+- **缓存 key 必须覆盖所有影响结果的配置**：只拿 query 做 key，
+  改了 `final_k` 或权重后还命中旧结果，就是「缓存正确性 bug」。
+- **为什么这次缓存不是负优化**：之前删掉的聊天缓存 key 里带 `context_version`，
+  每轮都变、命中率结构性为 0；检索是确定性的（同一 query + 同一索引 → 同一结果），
+  只有调用方重复提问才会命中，属于干净的收益。
+  但也要接受它的边界：进程内缓存不跨副本、知识库变更需重启/重建后自然失效。
+- **信号量 vs 互斥锁**：锁是「一次只许 1 个」，信号量是「同时最多 N 个」；
+  对 CPU 推理来说，并发度取核数/模型开销的平衡，不是越大越好（抢核 + 上下文切换）。
+- **双重检查锁定（Double-Checked Locking）**：先无锁快速判断，再加锁二次确认，
+  避免每次调用都抢锁。
+- **懒加载 + 线程池**：模型加载本身也是重 IO/CPU 操作，懒加载必须考虑并发首次访问。
+
+#### 怎么验证
+
+`tests/test_search_cache.py`：
+
+- 相同 query 连续调用两次，`hybrid_search` 与 `rerank` 都只调用 1 次；
+- 换 `final_k` 后重新计算（配置进入 key）；
+- LRU 容量为 2 时访问顺序正确淘汰；
+- 5 个线程同时首次调用 `_get_reranker`，只构造 1 个模型实例；
+- 3 个线程同时 `rerank`，`max_active == 1`（并发上限生效）。
+
+---
+
+### 5.2 索引和文档悄悄不同步：manifest 指纹
+
+#### 哪里坏了
+
+旧 `ensure_index` 只判断 `index.faiss` 和 `index.pkl` 存不存在：
+
+```python
+if (index_dir / "index.faiss").exists() and (index_dir / "index.pkl").exists():
+    return FAISS.load_local(...)
+```
+
+如果改了 `docs/` 或换了 embedding 模型但忘记重建索引，服务会**静默使用旧索引**：
+CI 的单测能发现提交层面的漂移，但运行时进程完全不知情。
+
+#### 怎么修
+
+在 `rag_core/ingestion.py` 增加 manifest 三件套：
+
+- `docs_fingerprint(docs_dir)`：按相对路径排序，对「路径 + 原文」做 SHA-256；
+- `build_manifest(docs_dir, embedding_model, chunk_count)` / `write_manifest` / `read_manifest`；
+- `index_is_fresh(index_dir, docs_dir, embedding_model)`：同时核对 docs 指纹和 embedding 模型名。
+
+`ensure_index` 改为：索引存在**且** manifest 匹配才加载；否则重建并写入 manifest：
+
+```python
+if has_index and index_is_fresh(index_dir, docs_dir, model_name):
+    return FAISS.load_local(...)
+vectorstore = build_vectorstore(docs_dir, embedding)
+vectorstore.save_local(str(index_dir))
+write_manifest(index_dir, build_manifest(docs_dir, model_name, len(vectorstore.docstore._dict)))
+```
+
+`scripts/build_index.py` 构建时写 manifest、`--check` 时也校验 manifest；
+已为当前提交的 617 chunk 索引生成 `faiss_index/index_manifest.json`。
+
+#### 涉及的知识点
+
+- **内容寻址指纹**：把文件集合映射成一个哈希；排序保证每次计算结果确定，
+  路径也参与哈希，所以改名/移动也能被发现。
+- **版本化产物（artifact manifest）**：模型名 + 数据指纹 + chunk 数共同描述「这份索引是什么」；
+  比只比文件存在性多了一层可解释性。
+- **双保险**：CI 的 `test_index_consistency` 逐 chunk_id 比较（最严格），
+  `test_manifest.py` 校验 manifest 与当前 docs 一致；运行时 `ensure_index` 自动修复漂移。
+- **边界**：manifest 不感知切分参数、tokenizer 版本变化；改切分逻辑仍需手动重建。
+
+#### 怎么验证
+
+`tests/test_manifest.py`：内容/路径变化导致指纹变化；manifest 读写往返；
+模型名变化、docs 变化判为不新鲜；提交的 manifest 与当前 `docs/` 一致。
+
+---
+
+### 5.3 黑盒服务：健康探针与请求追踪
+
+#### 哪里坏了
+
+- 只有 `/` 返回一句静态的 `Agent API is running`：MCP 子进程死了、
+  MySQL 挂了、Redis 连不上，从探针上看全都一样。
+- 没有任何 request id，日志里没法把一个请求的多条记录串起来。
+
+#### 怎么修
+
+1. 新增探针接口：
+
+```python
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
+
+@app.get("/readyz")
+async def readyz():
+    mcp_ok = mcp_manager is not None and mcp_manager.ready
+    ...
+    checks = {
+        "agent": agent is not None and mcp_ok,
+        "mysql": mysql_ok,
+        "redis": redis_ok,
+    }
+    core_ready = checks["agent"]
+    return JSONResponse(
+        status_code=200 if core_ready else 503,
+        content={"status": "ready" if core_ready else "not_ready", "checks": checks},
+    )
+```
+
+   - **存活探针 `/healthz`**：进程能响应就 ok，不依赖外部服务；
+   - **就绪探针 `/readyz`**：核心依赖 = Agent + MCP session，不可用返回 503；
+     MySQL 是展示层、Redis 限流是 fail-open，只报告 `false` 不阻断流量。
+2. `McpSessionManager.ready` 属性：`session` 在且工具已加载才算就绪。
+3. HTTP 中间件透传/生成 `X-Request-ID`：
+
+```python
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    start = time.perf_counter()
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    ...
+    return response
+```
+
+   同时打印非探针请求的方法、路径、状态码、耗时与 request_id。
+
+#### 涉及的知识点
+
+- **liveness vs readiness**：存活探针失败通常触发重启容器；就绪探针失败只是从负载均衡摘除。
+  把外部依赖放进 liveness 会导致「MySQL 抖一下，所有容器被重启」的雪崩。
+- **依赖分级**：核心依赖决定 503，非核心依赖只做观测。
+  这里的判断与限流 fail-open、MySQL 失败不阻断主流程的既有策略保持一致。
+- **可观测性的三根支柱**：logs（发生了什么）、metrics（多少/多快）、traces（请求链路）。
+  本次补了 request_id 与访问日志（logs 的关联键）；完整指标/链路追踪仍是后续工作。
+- **流式请求耗时的口径**：中间件的 `elapsed` 是到「响应头返回」的时间，
+  对 SSE 更接近首字节时间（TTFT），不是整个流结束时间。
+
+#### 怎么验证
+
+`tests/test_health.py`：`/healthz` 返回 200；没有 MCP manager 时 `/readyz` 返回 503；
+注入就绪的 manager + MySQL/Redis 假实现后返回 200 并报告各自状态；
+`X-Request-ID` 透传传入值、缺失时自动生成。
+
+---
+
+### 5.4 配置从硬编码到环境变量
+
+#### 哪里坏了
+
+`deepseek-chat`、`recursion_limit=10`、`max_tokens=2000` 写死在代码里，
+换模型/调护栏只能改代码重部署。
+
+#### 怎么修
+
+```python
+AGENT_MODEL = os.getenv("AGENT_MODEL", "deepseek-chat")
+RECURSION_LIMIT = int(os.getenv("RECURSION_LIMIT", "10"))
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", "2000"))
+if RECURSION_LIMIT < 1 or MAX_TOKENS < 1:
+    raise ValueError("RECURSION_LIMIT 和 MAX_TOKENS 必须为正整数")
+```
+
+`.env.example` 与 README 环境变量表同步补齐：`AGENT_MODEL`、`RECURSION_LIMIT`、
+`MAX_TOKENS`、`RAG_FINAL_K`、`RAG_RERANK_CONCURRENCY`、`RAG_RETRIEVAL_CACHE_SIZE`。
+
+#### 涉及的知识点
+
+- **12-Factor Config**：配置放环境变量，代码不区分环境；部署时注入不同值。
+- **启动期校验**：非法值在启动时就 `raise`，比运行到一半才 500 更早暴露。
+- **启动时读取的副作用**：这些变量在模块导入/进程启动时读取，修改后需要重启；
+  动态配置中心是另一个层次的演进。
+
+#### 本轮 P1 修改清单
+
+| 文件 | 修改内容 |
+|---|---|
+| `rag_core/search.py` | 精确 query LRU 缓存、Rerank 并发信号量、双检锁懒加载、`RAG_FINAL_K`、`LocalEmbeddings.model_name` |
+| `rag_core/ingestion.py` | docs 指纹、manifest 读写/新鲜度校验、`ensure_index` 自动重建 |
+| `mcp_test/mcp_rag_server.py` | 去掉写死 `final_k`，启动打印检索配置 |
+| `scripts/build_index.py` | 构建写 manifest、`--check` 校验 manifest |
+| `faiss_index/index_manifest.json` | 当前 617 chunk 索引的指纹清单 |
+| `rag_api/api_agent.py` | `/healthz`、`/readyz`、request_id 中间件、`AGENT_MODEL`/`RECURSION_LIMIT`/`MAX_TOKENS` 环境变量 |
+| `tests/test_search_cache.py` / `test_manifest.py` / `test_health.py` | 新增 11 个 P1 单测（55 → 66） |
+| `.env.example` / `README.md` | 环境变量、接口、测试、设计决策与已知不足同步 |
+
+---
+
+## 六、剩余路线（P2 / 后续）
 
 1. MySQL 改 `aiomysql` / SQLAlchemy async + 连接池，去掉 `to_thread` 临时方案。
-2. Rerank 延迟优化：检索缓存、并发上限、ONNX/int8、`final_k=5` 实验。
-3. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
-4. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
-5. 索引 manifest 校验、`/healthz` `/readyz`、结构化日志与指标。
-6. 配置统一到 `pydantic-settings`；依赖锁定 lockfile；CI 增加 lint 与评估回归门禁。
+2. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
+3. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
+4. 完整指标（Prometheus）/链路追踪（OpenTelemetry）；结构化 JSON 日志。
+5. 配置统一到 `pydantic-settings`；依赖锁定 lockfile；CI 增加 lint/类型检查与评估回归门禁。
+6. 检索质量路线：`final_k=5` 实测、可答性门控、多轮 query rewrite、父子文档检索。
 7. SSE 协议升级：`token / tool / citation / done / error` 事件类型 + 引用来源下发。
+8. 前端 `client.html` 修复（鉴权、thread_id、SSE 解析），反馈收集接口。

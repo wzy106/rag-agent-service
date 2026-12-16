@@ -16,6 +16,9 @@ from rag_core.search import (
     hybrid_search_with_rerank,
     DEFAULT_MODEL,
     DEFAULT_INDEX_DIR,
+    RECALL_K,
+    FINAL_K,
+    ENABLE_RERANK,
 )
 from rag_core.ingestion import ensure_index
 
@@ -38,6 +41,10 @@ print(f"[RAG Server] 索引就绪（{len(vectorstore.docstore._dict)} chunk）",
 # ===== 构建 BM25 索引 =====
 bm25, all_docs = build_bm25(vectorstore)
 print(f"[RAG Server] BM25 索引构建完成，{len(all_docs)} 个 chunk", file=sys.stderr)
+print(
+    f"[RAG Server] 检索配置：recall_k={RECALL_K}, final_k={FINAL_K}, rerank={'on' if ENABLE_RERANK else 'off'}",
+    file=sys.stderr,
+)
 
 
 # ===== MCP Server =====
@@ -56,7 +63,6 @@ async def search_knowledge(query: str) -> str:
             vectorstore=vectorstore,
             bm25=bm25,
             all_docs=all_docs,
-            final_k=3,
             verbose=True,
         )
     )

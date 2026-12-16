@@ -56,19 +56,22 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 ## 核心功能
 
 - **持久化记忆**：LangGraph checkpointer + AsyncSqliteSaver，服务重启/容器重建不丢历史
-- **API Key 鉴权**：`/chat`、`/chat/stream`、`/history` 都需要 Bearer token（仅 `/` 健康检查公开）；支持多 key，每个 key 一个租户，会话与历史互相隔离
+- **API Key 鉴权**：`/chat`、`/chat/stream`、`/history` 都需要 Bearer token（仅 `/`、`/healthz`、`/readyz` 公开）；支持多 key，每个 key 一个租户，会话与历史互相隔离
 - **Redis 限流**：按 API Key 限流，20 次/分钟（Lua 原子脚本固定窗口 + `redis.asyncio`，fail-open）
 - **RAG 检索增强**：本地 embedding（BAAI/bge-small-zh-v1.5）+ FAISS 持久化
-- **两阶段检索**：混合检索召回 Top-N（`RAG_RECALL_K`，默认 20）→ Rerank 精排 Top-3
+- **两阶段检索**：混合检索召回 Top-N（`RAG_RECALL_K`，默认 20）→ Rerank 精排 Top-`RAG_FINAL_K`（默认 3）
+- **检索缓存与并发控制**：精确 query 缓存（LRU，线程安全）+ Rerank 并发上限 + 懒加载双检锁
+- **索引新鲜度校验**：`index_manifest.json` 记录 docs 内容指纹 + embedding 模型名；不一致自动重建，防索引漂移
 - **混合检索**：向量 + BM25 + 加权 RRF（向量 0.7 / BM25 0.3）
 - **Rerank 精排**：bge-reranker-base（CrossEncoder）；效果按 candidate recall@20 / final recall@3 分阶段评估（见「RAG 评估」）
 - **公共检索模块**：`rag_core/search.py`，服务端和评估脚本共用同一份 `hybrid_search`
 - **降级策略**：向量距离阈值（0.96）；注意它只 gate 检索，不 gate 生成（见「已知不足」）
 - **MCP 工具解耦**：工具独立成 Server，跨进程 stdio 通信；**常驻 session + 断线自动重建**（子进程只拉起一次，模型不重复加载；调用失败时重建 session 并重试一次）
-- **检索可配置**：候选数 `RAG_RECALL_K`（默认 20）、精排截断 `RAG_RERANK_MAX_LENGTH`、精排开关 `RAG_ENABLE_RERANK`
+- **检索可配置**：候选数 `RAG_RECALL_K`（默认 20）、返回数 `RAG_FINAL_K`（默认 3）、精排截断 `RAG_RERANK_MAX_LENGTH`、精排开关 `RAG_ENABLE_RERANK`、并发 `RAG_RERANK_CONCURRENCY`、缓存 `RAG_RETRIEVAL_CACHE_SIZE`
 - **SSE 流式输出**：逐 token 返回；按 chunk 语义过滤 ToolMessage / tool_call_chunks，直接回答也能真正流式（不依赖“是否调用过工具”的布尔状态机）
 - **MySQL 展示层**：对话历史按「租户 + thread_id」持久化，`/history` 只能查到自己租户的记录
-- **Agent 护栏**：`recursion_limit=10` + `max_tokens=2000`，防止死循环和 Token 爆炸
+- **Agent 护栏**：`recursion_limit`（默认 10）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸
+- **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
 - **友好错误处理**：异常映射为可读提示，不泄漏 API key、路径等内部信息
 - **RAG 评估**：267 条 v3 测试项（evidence chunk + 多金标），5 种策略对比 + candidate/final 分阶段指标 + 随机基线 + Wilson/bootstrap 置信区间
 - **测试集自动生成**：脚本用 DeepSeek API 批量生成带 evidence chunk 的问题
@@ -165,7 +168,9 @@ docker compose restart agent-api
 
 | 方法 | 路径 | 鉴权 | 限流 | 说明 |
 |---|---|---|---|---|
-| GET | `/` | 否 | 否 | 健康检查 |
+| GET | `/` | 否 | 否 | 健康检查（静态） |
+| GET | `/healthz` | 否 | 否 | 存活探针（进程能响应即 ok） |
+| GET | `/readyz` | 否 | 否 | 就绪探针：Agent/MCP 不可用返回 503；MySQL/Redis 只报告不阻断 |
 | POST | `/chat` | ✅ Bearer token | 20/分钟 | 普通对话（thread_id 必填） |
 | POST | `/chat/stream` | ✅ Bearer token | 20/分钟 | 流式对话（SSE） |
 | GET | `/history` | ✅ Bearer token | 否 | 查看对话历史（只返回**自己租户**的记录） |
@@ -268,9 +273,15 @@ RATE_LIMIT_PER_MINUTE=20
 | `HISTORY_TRIGGER_MESSAGES` | `20` | 历史消息达到该数时触发摘要压缩 |
 | `HISTORY_KEEP_MESSAGES` | `10` | 摘要后保留最近多少条消息（必须小于触发阈值） |
 | `RATE_LIMIT_PER_MINUTE` | `20` | 每分钟限流配额（按租户计） |
+| `AGENT_MODEL` | `deepseek-chat` | Agent 使用的对话模型 |
+| `RECURSION_LIMIT` | `10` | Agent 最大递归步数（防死循环） |
+| `MAX_TOKENS` | `2000` | 单次生成最大 token 数 |
 | `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数（越大越准越慢） |
+| `RAG_FINAL_K` | `3` | 精排后返回条数 |
 | `RAG_RERANK_MAX_LENGTH` | `512` | Reranker 输入截断长度（token） |
-| `RAG_ENABLE_RERANK` | `1` | 置 `0` 关闭精排，直接返回粗排 Top-3 |
+| `RAG_ENABLE_RERANK` | `1` | 置 `0` 关闭精排，直接返回粗排 Top-K |
+| `RAG_RERANK_CONCURRENCY` | `1` | Rerank 同时推理数量上限（CPU 核少建议 1） |
+| `RAG_RETRIEVAL_CACHE_SIZE` | `256` | 精确 query 检索缓存条数（LRU，`0` 关闭） |
 
 **Docker 容器额外环境变量**（由 docker-compose.yml 注入）：
 
@@ -300,9 +311,11 @@ pytest                        # 全部
 
 | 层级 | 覆盖内容 | 需要模型 |
 |---|---|---|
-| 单元（`test_auth.py` / `test_api_units.py`） | 鉴权、租户隔离、`/history` 越权、`thread_id` 校验、错误映射、限流（含 fail-open） | 否 |
+| 单元（`test_auth.py` / `test_api_units.py`） | 鉴权、租户隔离、`/history` 越权、`thread_id` 校验、错误映射、限流（含 fail-open/Retry-After）、生产默认密钥 fail-closed | 否 |
 | 单元（`test_chunking.py` / `test_eval_metrics.py` / `test_hybrid_search_units.py`） | chunk_id/section_path、重复内容不塌缩、召回/MRR/nDCG/CI | 否 |
-| 单元（`test_index_consistency.py`） | 提交的 FAISS 索引与 docs 重新切分后的 chunk_id 集合一致 | 否 |
+| 单元（`test_index_consistency.py` / `test_manifest.py`） | 提交的 FAISS 索引与 docs chunk_id 集合一致；manifest 指纹/模型校验与当前 docs 一致 | 否 |
+| 单元（`test_search_cache.py`） | 检索缓存命中/LRU、Reranker 并发单例加载、Rerank 并发上限 | 否 |
+| 单元（`test_stream.py` / `test_health.py`） | SSE 过滤与渐进产出、输入校验、MySQL 合并写入、MCP session 重建、健康/就绪探针、请求 ID | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
@@ -460,7 +473,11 @@ python eval/calibrate_distance.py \
 | **端到端 LLM-as-judge** | **检索命中不代表回答忠实；用 2×2 交叉表区分检索问题和生成问题** |
 | **评估脚本拆 `main()`** | **可被 pytest 导入，加纯函数单测和索引一致性测试** |
 | **API Key 鉴权** | **用 Depends 依赖注入，鉴权逻辑和业务逻辑解耦** |
-| **Redis 限流** | **按 API Key 限流，`incr + expire` 固定窗口，fail-open** |
+| **Redis 限流** | **按 API Key 限流，Lua 原子脚本固定窗口 + `redis.asyncio`，fail-open** |
+| **检索结果缓存** | **精确 query 缓存（key 含配置），只在重复查询时命中，避免历史聊天缓存命中率为 0 的问题** |
+| **索引 manifest** | **docs 指纹 + embedding 模型名；运行时发现不一致自动重建，防静默漂移** |
+| **Rerank 并发上限** | **CPU 推理线程过多会互相抢核，排队反而更快** |
+| **健康探针分开** | **存活（liveness）看进程，就绪（readiness）看核心依赖；MySQL/Redis 非核心不阻断流量** |
 | **开发期 volume 挂载** | **改代码不用 rebuild，迭代秒级** |
 | Docker 多阶段构建 | 镜像从 3.51 GB 降到 2.42 GB |
 | CPU 版 torch | 下载量从 5 GB 降到 600 MB |
@@ -476,7 +493,9 @@ python eval/calibrate_distance.py \
 - LLM-as-judge 默认与回答模型同为 DeepSeek，存在自评偏好；可通过 `JUDGE_*` 环境变量换模型，并人工抽查校准。
 - pymysql 仍是**同步客户端**：已加超时、合并写入并通过 `asyncio.to_thread` 移出事件循环，但仍无连接池（生产建议换 `aiomysql` / SQLAlchemy async）
 - 依赖只有下界、没有 lockfile；干净环境复现仍需验证
-- **Rerank 单次精排 CPU 上约 2~7 秒**（20 候选，本机实测，负载高时可达十几秒）
+- **Rerank 单次精排 CPU 上约 2~7 秒**（20 候选，本机实测，负载高时可达十几秒）；已加精确 query 缓存与并发上限，首次/未命中仍需承担该耗时
+- 检索缓存是**进程内精确匹配**，不跨进程共享；多副本部署时各自预热
+- 索引 manifest 校验只比对 docs 指纹和模型名，不检测词表/切分配置变化（改切分参数需手动重建）
 - 流式过滤、错误路径、MCP session 重建有假对象单测覆盖，但未用真实模型跑流式集成测试；`create_agent` 主流程仍依赖集成/手工验证
 
 ## 学习路径
