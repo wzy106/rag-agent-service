@@ -1,13 +1,14 @@
-# P0–P4 优化笔记：从「能跑」到「有依据地调优」
+# P0–P5 优化笔记：从「能跑」到「有依据地调优」
 
-> 本文记录项目五轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
-> P3 Agent 路径拒答 + 多轮 query rewrite + 多轮评估、P4 Agent 全链路评估 + 回答层充分性。
+> 本文记录项目六轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
+> P3 Agent 路径拒答 + 多轮 query rewrite + 多轮评估、P4 Agent 全链路评估 + 回答层充分性、
+> P5 SSE 事件协议/引用/反馈 + MySQL 异步连接池 + Reranker 延迟基准。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 101 个、集成测试 4 个，共 105 个全部通过：
+> 全部完成后：单元测试 108 个、集成测试 4 个，共 112 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 101 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 101 deselected
+pytest -m "not integration" -q   # 108 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 108 deselected
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -655,11 +656,11 @@ except pymysql.err.OperationalError as e:
 ```bash
 # 只跑单元测试（不需要模型/数据库）
 python -m pytest -m "not integration" -q
-# 101 passed, 4 deselected
+# 108 passed, 4 deselected
 
 # 集成测试（需要本地模型与索引）
 python -m pytest -m integration -q
-# 4 passed, 101 deselected
+# 4 passed, 108 deselected
 ```
 
 ---
@@ -1519,16 +1520,160 @@ P3 之后还剩两个验证/质量缺口：
 
 ---
 
-## 十、剩余路线（后续）
+## 十、P5：SSE 事件协议/引用/反馈 + MySQL 异步池 + Reranker 基准
+
+这轮包含三个互相独立的方向：产品化流式协议、数据库异步化、延迟优化的实测结论。
+
+### 10.1 SSE 事件协议 + 引用 + 前端 + 反馈
+
+#### 哪里坏了
+
+- SSE 只有 `data: {"text": ...}` 和 `data: [DONE]`：没有工具/引用事件，客户端无法展示来源；
+- `client.html` 几乎不可用：没带 `Authorization`、没传必填 `thread_id`（直接 422）；
+  `TextDecoder` 未用 `{stream:true}`、每次 `fetch` chunk 直接 `split('\n')` + `JSON.parse`，
+  多字节中文或跨 chunk 的 JSON 会被截断解析报错；
+- 非流式 `/chat` 只返回 `reply`，没有 `citations` 和 `thread_id`；
+- 没有反馈采集接口。
+
+#### 怎么修
+
+1. 新增 `rag_core/citations.py`：`TOOL_REF_RE = \[([^\]\n]+)#([0-9a-f]{16})\]`，
+   `extract_tool_refs()` 返回 `(ids, sources)`（按出现顺序去重），
+   `extract_citations()` 返回 `[{source, chunk_id, ref}]`。
+2. SSE 协议统一为 `event: <type>\ndata: <json>\n\n`：
+   - `token`：`{"text": "..."}` 逐 token 输出；
+   - `tool`：`{"name":"search_knowledge","calls":N,"empty":bool}`；
+   - `citations`：`{"items":[...]}` 当前轮工具检索到的来源；
+   - `error`：`{"error":"..."}`；
+   - `done`：`{"thread_id": "...", "elapsed_ms": ..., "error"?: true}`。
+   工具/引用事件从最终状态 `agent.aget_state(config)` 的 `ToolMessage` 里解析
+   （流式 token 回调里 ToolMessage 本身不展示给用户）。
+3. `/chat` 响应扩展为 `{"reply", "thread_id", "citations"}`；
+   `citations` 由 `result["messages"]` 最后一条 human 之后的 ToolMessage 解析。
+4. `/feedback` + `feedback` 表（owner/thread_id/question/answer/rating/comment）：
+   Pydantic 校验 `rating` 只能 `up`/`down`，带鉴权 + 限流，按租户存储。
+5. 重写 `rag_api/client.html`：
+   - 输入 API 地址/API Key/thread_id；默认地址取 `location.origin`；
+   - `ReadableStream` + `TextDecoder("utf-8")` `{stream:true}`；
+   - 按 `\n\n` 切事件帧，解析 `event:`/`data:`；支持跨 chunk 残留 buffer；
+   - 渐进渲染 token、工具状态、引用列表；完成后展示反馈按钮提交 `/feedback`。
+6. 增加 `GET /demo` 同源返回 `client.html`（`FileResponse`），并把 `client.html` 复制进 Docker 镜像
+   （避免 `file://` 直开带来的跨域/协议问题）。
+
+#### 涉及的知识点
+
+- **SSE 帧格式**：事件以空行结尾；`event:` 指定事件名，`data:` 可多行；客户端必须按帧缓冲而不是
+  按网络 chunk 解析，否则 JSON 跨包/中文多字节会被截断。
+- **流式输出中的“非 token”信息**：工具消息/引用不经过模型 token 回调，不能从 token 流里拿；
+  在生成结束后读最终 state（`aget_state`）补发 `tool/citations` 事件是简单可靠的做法。
+- **API 契约演进**：`/chat` 从纯字符串变为结构化响应，额外字段保持默认值兼容；
+  SSE 从 data-only 升级为具名事件属于破坏性协议变更，前端/客户端需同步更新。
+- **引用可追溯性**：工具输出携带 `source#chunk_id`，答案之外把来源结构化下发，是 RAG 产品可验证性的关键。
+- **反馈闭环**：`/feedback` 把用户评价与问题/回答原文落库，是从在线流量构建 bad case 评估集的入口。
+- **async 流式 + 前端**：`TextDecoder` 流式解码防止 UTF-8 字符被拆包；`finally` 恢复按钮状态避免异常后卡死。
+
+### 10.2 MySQL 异步连接池（aiomysql）
+
+#### 哪里坏了
+
+- PyMySQL 是同步驱动，之前只能用 `asyncio.to_thread(save_exchange/ensure_table, ...)` 临时移出事件循环；
+- 每次调用新建连接、无复用，高并发下连接/线程开销大，也不够“原生异步”。
+
+#### 怎么修
+
+1. `requirements.txt` 增加 `aiomysql>=0.2.0`；`import aiomysql`。
+2. 全局懒加载连接池 `_get_pool()`：`asyncio.Lock` 双检锁，`aiomysql.create_pool`：
+   - `minsize=1`、`maxsize=MYSQL_POOL_SIZE`（默认 5）；
+   - `connect_timeout=5, autocommit=False`（`aiomysql.connect` 不接受 PyMySQL 的 `read_timeout/write_timeout` 参数）；
+3. 数据访问全部改 `async def`：
+   - `save_exchange` / `save_feedback`：`pool.acquire()` → `async with conn.cursor()` → `await cur.execute` → `await conn.commit()`；
+   - `fetch_history`：异步查询;
+   - `ensure_table`：建 `conversations` + `feedback` 两张表；
+   - `_check_mysql`：就绪探针直接复用连接池执行 `SELECT 1`；
+4. lifespan 关闭阶段 `await _close_mysql_pool()`（`pool.close(); await pool.wait_closed()`）；
+5. 端点全部直接 `await save_exchange(...)` / `await fetch_history(...)`，不再 `to_thread`；
+   历史读取失败映射为 503 + 友好错误；
+6. 测试夹具 `_FakePool/_FakeConn/_FakeCursor` 实现 `async with` / `await execute/commit/fetchall/fetchone`。
+   新增测试：建表 SQL 含 `feedback`、连接池关闭后置空。
+
+#### 涉及的知识点
+
+- **异步驱动 + 连接池**：事件循环下应使用 `aiomysql` 这类原生异步驱动；
+  连接池复用连接并限制最大并发连接，避免每请求握手/回收成本。
+- **双检锁懒加载**：连接池不在 import 时创建（避免无事件循环/启动即连库），首次使用时在锁内创建。
+- **连接归还与事务**：`async with pool.acquire()` 保证异常也能归还连接；`autocommit=False`
+  时写操作必须显式 `commit()`，多行 INSERT 在同一事务里保持原子性。
+- **优雅关闭**：进程退出前 `pool.close()` + `wait_closed()`，避免状态落盘/连接泄漏。
+- **测试异步上下文管理器**：假对象需要实现 `__aenter__/__aexit__` 与 `async def` 方法；
+  `asyncio.run` 可直接驱动 async 端点/函数做单测。
+- **展示层容错**：MySQL 是历史/反馈展示层，历史写入失败记录日志不阻断回答；读取失败返回 503。
+
+### 10.3 Reranker 延迟基准（负结果同样重要）
+
+#### 想知道什么
+
+P4 后冷查询仍有约 1.4~7s；尝试通过 `max_length`、线程数、ONNX Runtime 或 INT8 量化降低延迟。
+
+#### 实测（`eval/benchmark_rerank.py`，6 query × 20 候选，结果 `eval/output/rerank_benchmark_v1.json`）
+
+| 配置 | per-query | 相对基线 | 分数一致性 | 结论 |
+|---|---:|---:|---|---|
+| torch threads=14, max_length=512 | **1.447s** | 1.00x | 基线 | 保持默认 |
+| torch 14, max_length=384 | 1.428s | 1.01x | mean diff 0（文本未触及截断） | 无收益 |
+| torch 14, max_length=256 | 1.528s | 0.95x | mean diff 0 | 无收益 |
+| torch 8 / 4 线程 | 2.207s / 2.431s | 0.66x / 0.60x | 一致 | 更慢 |
+| ONNX FP32（手动 `torch.onnx.export` + onnxruntime） | 1.800s | 0.80x | mean diff 1.9e-7 | 更慢，不采用 |
+| ONNX INT8（动态量化，279MB） | 1.479s | 0.98x | top5 重合 4.33/5，max diff 0.351 | 分数漂移，不采用 |
+
+#### 结论与改动
+
+- 保持 torch 后端、14 线程（默认）、`RAG_RERANK_MAX_LENGTH=512`；
+  生产环境打分逻辑未变 → **现有 `MIN_RERANK_SCORE=0.45` 门控标定继续有效，无需重标定**；
+- 在 `rag_core/search.py` 注释与 README 记录基准结论；新增可复现脚本 `eval/benchmark_rerank.py`；
+- 真正有效的优化仍是：精确 query 缓存（命中跳过检索/精排）+ 并发上限 + 预热的懒加载模型；
+  ONNX/INT8 若未来采用，必须同时重新标定分数阈值（INT8 分数漂移 max 0.35）。
+
+#### 涉及的知识点
+
+- **先测量再优化**：ONNX Runtime 并不必然比 PyTorch CPU 快；小 batch（20 pairs）下线程调度/算子开销占比高。
+- **动态量化不一定加速**：INT8 权重只减体积（1.1GB→279MB），CPU 推理在无专用量化算子/低并发下可能无加速，
+  且破坏分数校准——门控阈值必须重新标定。
+- **max_length 是上限不是耗时**：文本 token 数本来低于 256 时，改 max_length 不影响前后耗时。
+- **线程数并非越多越好/越少越好**：默认值（本机 14）已匹配物理核/算子并行；降到 8/4 反而变慢。
+- **负结果也要可复现**：把基准脚本、输出 JSON 与结论写进 README/笔记，避免以后重复踩坑。
+
+### 10.4 本轮修改清单
+
+| 文件 | 修改内容 |
+|---|---|
+| `rag_core/citations.py` | 工具引用 `[source#chunk_id]` 解析与结构化 `citations` |
+| `rag_api/api_agent.py` | SSE `token/tool/citations/error/done` 协议；`/chat` 返回 `citations/thread_id`；`/feedback`；`/demo`；`aiomysql` 连接池替换同步 pymysql+`to_thread`；`_check_mysql` 异步；`MYSQL_POOL_SIZE` |
+| `rag_api/client.html` | 重写演示前端（鉴权/thread_id/流式解码/跨 chunk 事件解析/引用展示/反馈提交） |
+| `Dockerfile` | 复制 `client.html` 进入镜像 |
+| `requirements.txt` | 增加 `aiomysql>=0.2.0` |
+| `rag_core/search.py` | 记录 Reranker 基准结论注释（默认配置不变） |
+| `eval/benchmark_rerank.py` / `eval/output/rerank_benchmark_v1.json` | Reranker 延迟/质量基准脚本与结果 |
+| `tests/conftest.py` / `test_health.py` | 异步假 MySQL 池/游标；就绪探针异步 patch |
+| `tests/test_stream.py` | SSE 新事件协议断言、引用/tool 事件、`/chat` citations、`/feedback`、`/demo` |
+| `tests/test_api_units.py` | 建表含 feedback、连接池关闭后置空 |
+| `.env.example` / `README.md` | SSE 协议、`/demo`、`/feedback`、`MYSQL_POOL_SIZE`、MySQL 池、Reranker 基准、功能与已知不足 |
+
+验证：
+
+```bash
+python -m pytest -m "not integration" -q   # 108 passed, 4 deselected
+python -m pytest -m integration -q         # 4 passed, 108 deselected
+```
+
+---
+
+## 十一、剩余路线（后续）
 
 1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--no-sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
-2. MySQL 改 `aiomysql` / SQLAlchemy async + 连接池，去掉 `to_thread` 临时方案。
-3. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
-4. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
-5. 完整指标（Prometheus）/链路追踪（OpenTelemetry）；结构化 JSON 日志。
-6. 配置统一到 `pydantic-settings`；依赖锁定 lockfile；CI 增加 lint/类型检查与评估回归门禁。
-7. 检索质量路线：父子文档检索、chunk 参数、reranker ONNX/int8 加速；
-   残余 hard 负样本的回答层充分性检查阈值/样本校准（当前 prompt 未完全标定）。
-8. 多轮评估集扩充（人工标注/独立模型生成，增加指代多样性与多轮轮数）与改写延迟/成本评估。
-9. SSE 协议升级：`token / tool / citation / done / error` 事件类型 + 引用来源下发。
-10. 前端 `client.html` 修复（鉴权、thread_id、SSE 解析），反馈收集接口。
+2. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
+3. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
+4. 完整指标（Prometheus）/链路追踪（OpenTelemetry）；结构化 JSON 日志。
+5. 配置统一到 `pydantic-settings`；依赖锁定 lockfile；CI 增加 lint/类型检查与评估回归门禁。
+6. 检索质量路线：父子文档检索、chunk 参数；残余 hard 负样本的回答层充分性阈值/样本校准（当前 prompt 未完全标定）。
+7. 多轮评估集扩充（人工标注/独立模型生成，增加指代多样性与多轮轮数）与改写延迟/成本评估。
+8. 安全/部署收尾：CORS 白名单、容器非 root、DB/Redis 端口部署收敛、Docker HEALTHCHECK。

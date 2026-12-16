@@ -195,4 +195,4 @@ def test_stream_surfaces_state_refusal(api, client):
     )
     assert r.status_code == 200
     assert REFUSAL_TEXT in r.text
-    assert "data: [DONE]" in r.text
+    assert "event: done" in r.text

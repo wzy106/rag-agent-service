@@ -1,6 +1,6 @@
 # RAG Agent 服务
 
-基于 LangChain + LangGraph + MCP + RAG 的 Agent 服务，支持 SSE 流式输出、多轮记忆持久化、多轮 query rewrite、Agent 路径拒答、API Key 多租户鉴权、Redis 限流、Docker 部署，并自带一套可复现的评估体系（267 条 v3 测试集：evidence chunk + 多金标 + source/chunk 双粒度 + 端到端 LLM-as-judge + 40 条多轮改写测试集）。
+基于 LangChain + LangGraph + MCP + RAG 的 Agent 服务，支持 SSE 事件流式输出与引用下发、多轮记忆持久化、多轮 query rewrite、Agent 路径拒答、API Key 多租户鉴权、Redis 限流、MySQL 异步连接池、反馈收集、Docker 部署，并自带一套可复现的评估体系（267 条 v3 测试集：evidence chunk + 多金标 + source/chunk 双粒度 + 端到端 LLM-as-judge + 40 条多轮改写测试集）。
 
 ## 架构
 
@@ -33,7 +33,7 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
             回答层充分性检查（LLM checker；false → 拒答，失败/超时 fail-open）
                             ↓ 充分
                         DeepSeek 生成回答（资料不足时按 system prompt 拒答）
-    ↓ SSE 流式返回
+    ↓ SSE 事件流：token / tool / citations / error / done
 客户端
 
 鉴权层：
@@ -76,11 +76,13 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **降级策略**：向量距离阈值（0.96）+ reranker 分数门控；注意它只 gate 检索，不 gate 生成（见「已知不足」）
 - **MCP 工具解耦**：工具独立成 Server，跨进程 stdio 通信；**常驻 session + 断线自动重建**（子进程只拉起一次，模型不重复加载；调用失败时重建 session 并重试一次）
 - **检索可配置**：候选数 `RAG_RECALL_K`（默认 20）、返回数 `RAG_FINAL_K`（默认 5）、可答性阈值 `RAG_MIN_RERANK_SCORE`（默认 0.45）、精排截断 `RAG_RERANK_MAX_LENGTH`、精排开关 `RAG_ENABLE_RERANK`、并发 `RAG_RERANK_CONCURRENCY`、缓存 `RAG_RETRIEVAL_CACHE_SIZE`
-- **SSE 流式输出**：逐 token 返回；按 chunk 语义过滤 ToolMessage / tool_call_chunks，直接回答也能真正流式（不依赖“是否调用过工具”的布尔状态机）
+- **SSE 事件协议**：`event: token / tool / citations / error / done`，每个事件独立 data JSON；引用下发 `{"source","chunk_id","ref"}`，前端按事件解析（支持跨 chunk/多字节缓冲）
 - **多轮 query rewrite**：有历史时把指代/省略追问改写成独立检索查询（`ENABLE_QUERY_REWRITE`，默认开；首轮跳过、超时/失败回退原问题）；MySQL 展示层仍保存用户原话
 - **Agent 路径拒答**：`AnswerabilityMiddleware` 在检索工具返回空结果时 `jump_to=end` 直接注入「根据现有资料无法回答。」，不再调用模型；工具返回非空资料时可用 LLM 充分性检查（`ENABLE_SUFFICIENCY_CHECK`，失败 fail-open）再拦一道；系统提示同时约束“资料不足不得凭先验回答”；流式从最终状态兜底取拒答
-- **MCP 工具输出带 chunk_id**：返回 `[source#chunk_id]`，便于 Agent 全链路评估解析检索命中与后续引用下发
-- **MySQL 展示层**：对话历史按「租户 + thread_id」持久化，`/history` 只能查到自己租户的记录
+- **MCP 工具输出带 chunk_id**：返回 `[source#chunk_id]`，非流式 `/chat` 返回 `citations`，流式在 `citations` 事件下发
+- **MySQL 展示层（异步连接池）**：`aiomysql` 连接池（`MYSQL_POOL_SIZE`，默认 5）承载对话历史与反馈；`/history` 只查自己租户的记录；写历史失败只记日志不阻断回答
+- **反馈闭环**：`POST /feedback` 按租户记录 `up/down`、问题、回答与评论，供后续 bad case 回流评估集
+- **可用的演示页**：`rag_api/client.html` 支持配置 API 地址/Key/thread_id、SSE 流式渲染、工具状态、引用来源展示与反馈提交
 - **Agent 护栏**：`recursion_limit`（默认 10）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸
 - **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
 - **友好错误处理**：异常映射为可读提示，不泄漏 API key、路径等内部信息
@@ -182,9 +184,11 @@ docker compose restart agent-api
 | GET | `/` | 否 | 否 | 健康检查（静态） |
 | GET | `/healthz` | 否 | 否 | 存活探针（进程能响应即 ok） |
 | GET | `/readyz` | 否 | 否 | 就绪探针：Agent/MCP 不可用返回 503；MySQL/Redis 只报告不阻断 |
+| GET | `/demo` | 否 | 否 | 同源演示页（`client.html`） |
 | POST | `/chat` | ✅ Bearer token | 20/分钟 | 普通对话（thread_id 必填） |
 | POST | `/chat/stream` | ✅ Bearer token | 20/分钟 | 流式对话（SSE） |
 | GET | `/history` | ✅ Bearer token | 否 | 查看对话历史（只返回**自己租户**的记录） |
+| POST | `/feedback` | ✅ Bearer token | 20/分钟 | 反馈（`rating`: `up`/`down`，可带 question/answer/comment） |
 
 ### 鉴权格式
 
@@ -256,6 +260,41 @@ curl -X POST http://127.0.0.1:8000/chat \
 # docker compose down && docker compose up -d 后依然成立（checkpoints volume 持久化）
 ```
 
+### SSE 事件协议与演示页
+
+`/chat/stream` 返回 `text/event-stream`，按事件类型下发：
+
+```text
+event: token
+data: {"text": "根据现有资料，"}
+
+event: tool
+data: {"name": "search_knowledge", "calls": 1, "empty": false}
+
+event: citations
+data: {"items": [{"source": "notes/01.md", "chunk_id": "0123456789abcdef", "ref": "notes/01.md#0123456789abcdef"}]}
+
+event: done
+data: {"thread_id": "user_001", "elapsed_ms": 1234.5}
+
+# 出错时：
+event: error
+data: {"error": "服务暂时不可用，请稍后再试"}
+event: done
+data: {"thread_id": "user_001", "elapsed_ms": 12.3, "error": true}
+```
+
+- `/chat` 非流式响应为 `{"reply": "...", "thread_id": "...", "citations": [...]}`，引用同样来自工具输出 `[source#chunk_id]`。
+- 演示页：服务启动后打开 `http://127.0.0.1:8000/demo`（或本地直接打开 `rag_api/client.html`），填写 API 地址、API Key、thread_id 即可流式对话、查看引用并提交 `up/down` 反馈（写入 `feedback` 表）。
+- 反馈接口示例：
+
+```bash
+curl -X POST http://127.0.0.1:8000/feedback \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer your-secret-key-here" \
+  -d '{"thread_id":"user_001","rating":"down","question":"...","answer":"...","comment":"资料不足"}'
+```
+
 ## 环境变量
 
 复制 `.env.example` 为 `.env`，填写：
@@ -283,6 +322,7 @@ RATE_LIMIT_PER_MINUTE=20
 | `MAX_MESSAGE_CHARS` | `8000` | 单条用户消息最大长度（超出返回 422） |
 | `HISTORY_TRIGGER_MESSAGES` | `20` | 历史消息达到该数时触发摘要压缩 |
 | `HISTORY_KEEP_MESSAGES` | `10` | 摘要后保留最近多少条消息（必须小于触发阈值） |
+| `MYSQL_POOL_SIZE` | `5` | MySQL 连接池最大连接数（aiomysql，池懒加载） |
 | `RATE_LIMIT_PER_MINUTE` | `20` | 每分钟限流配额（按租户计） |
 | `AGENT_MODEL` | `deepseek-chat` | Agent 使用的对话模型 |
 | `RECURSION_LIMIT` | `10` | Agent 最大递归步数（防死循环） |
@@ -329,11 +369,11 @@ pytest                        # 全部
 
 | 层级 | 覆盖内容 | 需要模型 |
 |---|---|---|
-| 单元（`test_auth.py` / `test_api_units.py`） | 鉴权、租户隔离、`/history` 越权、`thread_id` 校验、错误映射、限流（含 fail-open/Retry-After）、生产默认密钥 fail-closed | 否 |
+| 单元（`test_auth.py` / `test_api_units.py`） | 鉴权、租户隔离、`/history` 越权、`thread_id` 校验、错误映射、限流（含 fail-open/Retry-After）、生产默认密钥 fail-closed、MySQL 池建表/关闭 | 否 |
 | 单元（`test_chunking.py` / `test_eval_metrics.py` / `test_hybrid_search_units.py`） | chunk_id/section_path、重复内容不塌缩、召回/MRR/nDCG/CI | 否 |
 | 单元（`test_index_consistency.py` / `test_manifest.py`） | 提交的 FAISS 索引与 docs chunk_id 集合一致；manifest 指纹/模型校验与当前 docs 一致 | 否 |
 | 单元（`test_search_cache.py`） | 检索缓存命中/LRU、Reranker 并发单例加载、Rerank 并发上限、可答性门控接收/拦截与阈值解析 | 否 |
-| 单元（`test_stream.py` / `test_health.py`） | SSE 过滤与渐进产出、输入校验、MySQL 合并写入、MCP session 重建、健康/就绪探针、请求 ID | 否 |
+| 单元（`test_stream.py` / `test_health.py`） | SSE 事件协议（token/tool/citations/error/done）、渐进产出、输入校验、MySQL 合并写入、引用解析、`/feedback`、MCP session 重建、健康/就绪探针、请求 ID | 否 |
 | 单元（`test_query_rewrite.py` / `test_query_rewrite_api.py`） | 历史格式化/改写消息构造/输出清洗；多轮改写生效、首轮跳过、失败回退、流式使用改写、DB 存原话 | 否 |
 | 单元（`test_agent_refusal.py`） | middleware 空检索拒答、历史轮次不误伤、真实 `create_agent` 图跳转（假模型只调 1 次）、非空结果正常作答、流式从 state 兜底拒答、异步充分性拦截/fail-open | 否 |
 | 单元（`test_sufficiency.py` / `test_agent_eval_helpers.py`） | 充分性 prompt 构造、JSON 解析与默认值、checker 调用、评估脚本的工具引用/最终回答/拒答判定/Wilson 速率计算 | 否 |
@@ -476,6 +516,25 @@ pytest                        # 全部
 >   --summary eval/output/agent_eval_v1_summary.json
 > ```
 
+### Reranker 延迟基准（本地，无 API）
+
+`eval/benchmark_rerank.py` 用 `rerank_experiment_v3.json` 的候选集（6 条 query × 20 候选）对比后端/配置，结果在 `eval/output/rerank_benchmark_v1.json`：
+
+| 配置 | 每 query 耗时 | 相对基线 | top1 一致 | top5 重合 | 结论 |
+|---|---:|---:|---:|---:|---|
+| torch threads=14, max_length=512 | **1.447s** | 1.00x | 6/6 | 5.0/5 | 基线（保持默认） |
+| torch 14, max_length=384 | 1.428s | 1.01x | 6/6 | 5.0/5 | 文本未触及截断，无收益 |
+| torch 14, max_length=256 | 1.528s | 0.95x | 6/6 | 5.0/5 | 无收益 |
+| torch 8 / 4 线程 | 2.207s / 2.431s | 0.66x / 0.60x | 6/6 | 5.0/5 | 更慢 |
+| ONNX Runtime FP32 | 1.800s | 0.80x | 6/6 | 5.0/5 | 更慢，不采用 |
+| ONNX Runtime INT8 | 1.479s | 0.98x | 6/6 | 4.33/5 | 分数漂移（max diff 0.35），不采用 |
+
+结论：保持 torch 默认后端与 `RAG_RERANK_MAX_LENGTH=512`，不切换 ONNX/INT8，现有 `MIN_RERANK_SCORE=0.45` 门控标定继续有效（生产分数未变）；优化重点放在精确 query 缓存与并发上限。复现：
+
+```bash
+python eval/benchmark_rerank.py --sample 6 --output eval/output/rerank_benchmark_v1.json
+```
+
 ## 测试集自动生成
 
 `eval/test_set_v3.json` 里的 267 条测试项由脚本自动生成，v2 保留用于历史对比：
@@ -569,10 +628,10 @@ python eval/analyze_rerank.py \
 - **测试**：pytest（单元 + 集成）+ GitHub Actions CI
 - **降级**：向量距离阈值（0.96）+ Reranker 分数门控（0.45）
 - **记忆持久化**：AsyncSqliteSaver
-- **展示层**：MySQL
+- **展示层**：MySQL（aiomysql 异步连接池）
 - **服务**：FastAPI + Uvicorn
 - **部署**：Docker + Docker Compose（多阶段构建，2.42 GB）
-- **流式**：SSE
+- **流式**：SSE（`token / tool / citations / error / done` 事件 + 引用下发）
 
 ## 设计决策
 
@@ -598,6 +657,10 @@ python eval/analyze_rerank.py \
 | **final_k 5** | **漏斗实验：候选@20 77.9% → final@3 59.9% → final@5 68.9%（无门控）；rerank 已打分，多返回几条几乎不增计算成本** |
 | **Rerank 并发上限** | **CPU 推理线程过多会互相抢核，排队反而更快** |
 | **健康探针分开** | **存活（liveness）看进程，就绪（readiness）看核心依赖；MySQL/Redis 非核心不阻断流量** |
+| **SSE 事件化** | **按 `token/tool/citations/error/done` 区分事件，引用随答案下发，前端可渐进渲染与展示来源** |
+| **反馈接口** | **`POST /feedback` + `feedback` 表按租户存储，bad case 可回流评估集；前端演示页支持一键反馈** |
+| **MySQL 异步连接池** | **`aiomysql.create_pool` 懒加载，替换同步 pymysql + `to_thread`；`MYSQL_POOL_SIZE` 可配** |
+| **Reranker 基准负结果** | **ONNX/INT8/降 max_length/降线程实测均无收益或分数漂移，保持 torch 默认并记录基准** |
 | **Agent 路径拒答** | **工具空结果时 middleware `jump_to=end` 注入固定拒答；非空资料再过 LLM 充分性检查（fail-open）；非空但不足由 system prompt 约束** |
 | **回答层充分性** | **reranker 分数门控后仍可能放过 near-domain 资料；生成前用 LLM-as-checker 判资料是否包含关键事实，失败不阻断主流程** |
 | **多轮 query rewrite** | **指代/省略改写后才能检索命中（raw 37.5%→改写 85.0%）；有历史才触发、失败回退原问题；线上与评估共用 prompt** |
@@ -618,9 +681,10 @@ python eval/analyze_rerank.py \
 - 多轮 rewrite 每轮有历史时多一次 LLM 调用（首轮跳过）；改写后的查询进入 LangGraph 记忆，MySQL 展示层保存用户原话——两层内容可能不完全一致。
 - 多轮评估集 40 条由 LLM 基于同一知识库生成，存在自产自测/生成偏置；改写与评估同用 DeepSeek，外部效度有限。
 - LLM-as-judge 默认与回答模型同为 DeepSeek，存在自评偏好；可通过 `JUDGE_*` 环境变量换模型，并人工抽查校准。
-- pymysql 仍是**同步客户端**：已加超时、合并写入并通过 `asyncio.to_thread` 移出事件循环，但仍无连接池（生产建议换 `aiomysql` / SQLAlchemy async）
+- MySQL 已切 `aiomysql` 异步连接池（`MYSQL_POOL_SIZE=5`）；历史/反馈仍属展示与采集层，写失败只记日志不影响问答
 - 依赖只有下界、没有 lockfile；干净环境复现仍需验证
-- **Rerank 单次精排 CPU 上约 2~7 秒**（20 候选，本机实测，负载高时可达十几秒）；已加精确 query 缓存与并发上限，首次/未命中仍需承担该耗时
+- **Rerank 基准**（`eval/benchmark_rerank.py`，6 条样本×20 候选）：torch 14 线程/512 约 1.45s/query；降 `max_length` 无收益（文本未触及截断），降线程更慢；ONNX FP32 0.80x、INT8 0.98x 且 INT8 分数漂移（top5 重合 4.33/5）→ 未采用，保持 torch 默认与现有阈值
+- **Rerank 单次精排 CPU 上约 2~7 秒**（20 候选，不同机器/负载实测）；精确 query 缓存命中时跳过粗排与精排；首次/未命中仍承担该耗时
 - 检索缓存是**进程内精确匹配**，不跨进程共享；多副本部署时各自预热
 - 索引 manifest 校验只比对 docs 指纹和模型名，不检测词表/切分配置变化（改切分参数需手动重建）
 - 流式过滤、错误路径、MCP session 重建有假对象单测覆盖，但未用真实模型跑流式集成测试；`create_agent` 主流程仍依赖集成/手工验证

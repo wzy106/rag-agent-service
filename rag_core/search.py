@@ -67,6 +67,9 @@ RERANKER_MODEL = "BAAI/bge-reranker-base"
 # 从 +4.4 塌缩到 +1.2。故默认保留 20；追求极致延迟可调小（代价是召回）。
 RECALL_K = int(os.getenv("RAG_RECALL_K", "20"))
 # Reranker 输入截断长度（token），越大越准也越慢。
+# 基准（eval/benchmark_rerank.py，2026-12-16）：当前候选文本长度未触及 256/384/512，
+# 改小 max_length 无延迟收益；torch 14 线程最快；ONNX FP32/INT8 反而更慢且 INT8 分数漂移，
+# 故保持 torch 后端与 512 默认值（换后端才需要重标定 MIN_RERANK_SCORE）。
 RERANK_MAX_LENGTH = int(os.getenv("RAG_RERANK_MAX_LENGTH", "512"))
 # 精排开关：置 0/false/no 则跳过 Rerank，直接返回粗排 Top-k（快速降级用）。
 ENABLE_RERANK = os.getenv("RAG_ENABLE_RERANK", "1").lower() not in ("0", "false", "no")

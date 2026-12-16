@@ -21,7 +21,11 @@ def test_readyz_ready_when_agent_and_mcp_ready(api, client, monkeypatch):
         ready = True
 
     monkeypatch.setattr(m, "mcp_manager", _FakeManager())
-    monkeypatch.setattr(m, "_check_mysql", lambda: True)
+
+    async def fake_mysql_ok():
+        return True
+
+    monkeypatch.setattr(m, "_check_mysql", fake_mysql_ok)
 
     async def fake_redis_ok():
         return False

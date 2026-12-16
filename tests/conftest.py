@@ -41,21 +41,24 @@ class _FakeCursor:
     def __init__(self, sink):
         self._sink = sink
 
-    def execute(self, sql, params=None):
+    async def execute(self, sql, params=None):
         self._sink["queries"].append((" ".join(sql.split()), params))
 
-    def fetchall(self):
-        return []
+    async def fetchall(self):
+        return list(self._sink.get("rows", []))
 
-    def __enter__(self):
+    async def fetchone(self):
+        return (1,)
+
+    async def __aenter__(self):
         return self
 
-    def __exit__(self, *exc):
+    async def __aexit__(self, *exc):
         return False
 
 
 class _FakeConn:
-    """假 MySQL 连接：只记录执行过的 SQL，不真的连库。"""
+    """假异步 MySQL 连接：只记录执行过的 SQL，不真的连库。"""
 
     def __init__(self, sink):
         self._sink = sink
@@ -63,11 +66,22 @@ class _FakeConn:
     def cursor(self):
         return _FakeCursor(self._sink)
 
-    def commit(self):
+    async def commit(self):
         pass
 
-    def close(self):
-        pass
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakePool:
+    def __init__(self, sink):
+        self._sink = sink
+
+    def acquire(self):
+        return _FakeConn(self._sink)
 
 
 class _FakeRedis:
@@ -86,8 +100,13 @@ def api(monkeypatch):
     import rag_api.api_agent as m
 
     sink = {"queries": [], "configs": []}
+    pool = _FakePool(sink)
+
+    async def _fake_get_pool():
+        return pool
+
     monkeypatch.setattr(m, "agent", _FakeAgent(sink))
-    monkeypatch.setattr(m, "_connect", lambda: _FakeConn(sink))
+    monkeypatch.setattr(m, "_get_pool", _fake_get_pool)
     monkeypatch.setattr(m, "_get_redis", lambda: _FakeRedis())
     return m, sink
 

@@ -1,0 +1,62 @@
+{
+  "config": {
+    "sample_queries": 6,
+    "candidates_per_query": 20
+  },
+  "torch": {
+    "threads=14,max_length=512": {
+      "per_query_s": 1.447,
+      "is_baseline": true
+    },
+    "threads=14,max_length=384": {
+      "per_query_s": 1.428,
+      "top1_same": 6,
+      "avg_top5_overlap": 5.0,
+      "mean_abs_diff": 0.0,
+      "max_abs_diff": 0.0,
+      "speedup": 1.01
+    },
+    "threads=14,max_length=256": {
+      "per_query_s": 1.528,
+      "top1_same": 6,
+      "avg_top5_overlap": 5.0,
+      "mean_abs_diff": 0.0,
+      "max_abs_diff": 0.0,
+      "speedup": 0.95
+    },
+    "threads=8,max_length=512": {
+      "per_query_s": 2.207,
+      "top1_same": 6,
+      "avg_top5_overlap": 5.0,
+      "mean_abs_diff": 5.4991051001707095e-08,
+      "max_abs_diff": 1.0728836059570312e-06,
+      "speedup": 0.66
+    },
+    "threads=4,max_length=512": {
+      "per_query_s": 2.431,
+      "top1_same": 6,
+      "avg_top5_overlap": 5.0,
+      "mean_abs_diff": 6.287224702343034e-08,
+      "max_abs_diff": 7.748603820800781e-07,
+      "speedup": 0.6
+    }
+  },
+  "onnx": {
+    "fp32": {
+      "per_query_s": 1.8,
+      "speedup": 0.8,
+      "top1_same": 6,
+      "avg_top5_overlap": 5.0,
+      "mean_abs_diff": 1.8568562154541723e-07,
+      "max_abs_diff": 2.205371856689453e-06
+    },
+    "int8": {
+      "per_query_s": 1.479,
+      "speedup": 0.98,
+      "top1_same": 6,
+      "avg_top5_overlap": 4.333333333333333,
+      "mean_abs_diff": 0.026555336988803902,
+      "max_abs_diff": 0.3513585478067398
+    }
+  }
+}

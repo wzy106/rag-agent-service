@@ -77,8 +77,21 @@ def test_content_blocks_are_normalized():
 
 # ---------- HTTP 层：/chat/stream ----------
 
-def _sse_frames(body: str) -> list[str]:
-    return [line[6:] for line in body.splitlines() if line.startswith("data: ")]
+def _sse_events(body: str) -> list[tuple[str | None, object]]:
+    events = []
+    event = None
+    for line in body.splitlines():
+        if line.startswith("event: "):
+            event = line[7:].strip()
+        elif line.startswith("data: "):
+            data = line[6:].strip()
+            try:
+                payload = json.loads(data)
+            except json.JSONDecodeError:
+                payload = data
+            events.append((event, payload))
+            event = None
+    return events
 
 
 def test_chat_stream_endpoint_direct_answer(api, client):
@@ -87,12 +100,12 @@ def test_chat_stream_endpoint_direct_answer(api, client):
 
     r = client.post("/chat/stream", json={"message": "hi", "thread_id": "t1"}, headers=ALICE)
     assert r.status_code == 200
-    frames = _sse_frames(r.text)
-    assert frames == [
-        json.dumps({"text": "你"}, ensure_ascii=False),
-        json.dumps({"text": "好"}, ensure_ascii=False),
-        "[DONE]",
-    ]
+    events = _sse_events(r.text)
+    assert events[0] == ("token", {"text": "你"})
+    assert events[1] == ("token", {"text": "好"})
+    assert events[-1][0] == "done"
+    assert events[-1][1]["thread_id"] == "t1"
+    assert "elapsed_ms" in events[-1][1]
     # 一轮问答只发一条多行 INSERT
     inserts = [q for q in sink["queries"] if q[0].startswith("INSERT")]
     assert len(inserts) == 1
@@ -105,10 +118,11 @@ def test_chat_stream_endpoint_error_frame(api, client):
     module.agent = _ScriptedAgent(error=RuntimeError("secret /path/key"))
 
     r = client.post("/chat/stream", json={"message": "hi", "thread_id": "t1"}, headers=ALICE)
-    frames = _sse_frames(r.text)
-    assert frames[-1] == "[DONE]"
-    error_payload = json.loads(frames[0])
-    assert "secret" not in error_payload["error"]
+    events = _sse_events(r.text)
+    assert events[0][0] == "error"
+    assert "secret" not in events[0][1]["error"]
+    assert events[-1][0] == "done"
+    assert events[-1][1].get("error") is True
     assert not [q for q in sink["queries"] if q[0].startswith("INSERT")]
 
 
@@ -117,9 +131,123 @@ def test_chat_stream_empty_answer_falls_back(api, client):
     module.agent = _ScriptedAgent(chunks=[])
 
     r = client.post("/chat/stream", json={"message": "hi", "thread_id": "t1"}, headers=ALICE)
-    frames = _sse_frames(r.text)
-    assert frames[0] == json.dumps({"text": "抱歉，我无法生成回答。"}, ensure_ascii=False)
-    assert frames[-1] == "[DONE]"
+    events = _sse_events(r.text)
+    assert events[0] == ("token", {"text": "抱歉，我无法生成回答。"})
+    assert events[-1][0] == "done"
+
+
+class _CitedStreamAgent:
+    async def astream(self, payload, config=None, stream_mode=None):
+        yield _Chunk("答"), {}
+
+    async def aget_state(self, config):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            values={
+                "messages": [
+                    SimpleNamespace(type="human", content="问题"),
+                    SimpleNamespace(
+                        type="tool",
+                        content="[docs/a.md#0123456789abcdef]\n检索资料\n\n"
+                        "[docs/b.md#fedcba9876543210]\n检索资料2",
+                    ),
+                    SimpleNamespace(type="ai", content="答"),
+                ]
+            }
+        )
+
+
+def test_chat_stream_emits_tool_and_citations_events(api, client):
+    module, _ = api
+    module.agent = _CitedStreamAgent()
+
+    r = client.post("/chat/stream", json={"message": "问题", "thread_id": "t1"}, headers=ALICE)
+    assert r.status_code == 200
+    events = _sse_events(r.text)
+    assert ("token", {"text": "答"}) in events
+    tool_events = [payload for event, payload in events if event == "tool"]
+    assert tool_events == [{"name": "search_knowledge", "calls": 1, "empty": False}]
+    citation_events = [payload for event, payload in events if event == "citations"]
+    assert citation_events[0]["items"] == [
+        {"source": "docs/a.md", "chunk_id": "0123456789abcdef", "ref": "docs/a.md#0123456789abcdef"},
+        {"source": "docs/b.md", "chunk_id": "fedcba9876543210", "ref": "docs/b.md#fedcba9876543210"},
+    ]
+    assert events[-1][0] == "done"
+
+
+class _CitedChatAgent:
+    async def ainvoke(self, payload, config=None):
+        from types import SimpleNamespace
+
+        return {
+            "messages": [
+                SimpleNamespace(type="human", content="问题"),
+                SimpleNamespace(
+                    type="tool",
+                    content="[docs/a.md#0123456789abcdef]\n检索资料",
+                ),
+                SimpleNamespace(type="ai", content="根据资料回答"),
+            ]
+        }
+
+
+def test_chat_response_includes_citations_and_thread_id(api, client):
+    module, _ = api
+    module.agent = _CitedChatAgent()
+
+    r = client.post("/chat", json={"message": "问题", "thread_id": "t1"}, headers=ALICE)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["reply"] == "根据资料回答"
+    assert body["thread_id"] == "t1"
+    assert body["citations"] == [
+        {"source": "docs/a.md", "chunk_id": "0123456789abcdef", "ref": "docs/a.md#0123456789abcdef"}
+    ]
+
+
+def test_feedback_endpoint_inserts_owner_record(api, client):
+    _, sink = api
+    r = client.post(
+        "/feedback",
+        json={
+            "thread_id": "t1",
+            "rating": "down",
+            "question": "问题",
+            "answer": "回答",
+            "comment": "资料不足",
+        },
+        headers=ALICE,
+    )
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok"}
+    insert = [q for q in sink["queries"] if q[0].startswith("INSERT")][0]
+    assert "feedback" in insert[0]
+    assert insert[1] == (
+        m.principal_of("key_alice"),
+        "t1",
+        "问题",
+        "回答",
+        "down",
+        "资料不足",
+    )
+
+
+def test_feedback_endpoint_validates_rating(client):
+    r = client.post(
+        "/feedback",
+        json={"thread_id": "t1", "rating": "maybe"},
+        headers=ALICE,
+    )
+    assert r.status_code == 422
+
+
+def test_demo_page_served(client):
+    r = client.get("/demo")
+    assert r.status_code == 200
+    assert "text/html" in r.headers["content-type"]
+    assert "/chat/stream" in r.text
+    assert "/feedback" in r.text
 
 
 def test_sse_headers_disable_proxy_buffering(api, client):

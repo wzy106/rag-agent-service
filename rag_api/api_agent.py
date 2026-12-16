@@ -5,18 +5,19 @@ import uuid
 import hmac
 import hashlib
 import asyncio
+import aiomysql
 import pymysql
 from redis import asyncio as aioredis
 from redis.exceptions import RedisError
-from typing import Annotated
+from typing import Annotated, Literal
 from datetime import timedelta
 from pathlib import Path
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Depends, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, StringConstraints
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field, StringConstraints
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware, hook_config
 from langchain_openai import ChatOpenAI
@@ -32,6 +33,7 @@ from rag_core.query_rewrite import (
     content_to_text,
 )
 from rag_core.sufficiency import check_sufficiency
+from rag_core.citations import extract_citations
 
 # 找 .env
 env_path = Path(__file__).resolve().parent.parent / ".env"
@@ -214,44 +216,100 @@ def friendly_error(e: Exception) -> str:
         return "存储服务暂时不可用，请稍后再试"
     return "服务暂时不可用，请稍后再试"
 
-# ===== MySQL 对话历史（展示层） =====
-def _connect():
-    # 所有超时都要设：MySQL 挂起时不能让请求线程/事件循环无限等待
-    return pymysql.connect(
-        host=os.getenv("MYSQL_HOST", "localhost"),
-        port=int(os.getenv("MYSQL_PORT", "3306")),
-        user=os.getenv("MYSQL_USER", "root"),
-        password=os.getenv("MYSQL_PASSWORD", "root123"),
-        database=os.getenv("MYSQL_DATABASE", "agent"),
-        charset="utf8mb4",
-        connect_timeout=5,
-        read_timeout=10,
-        write_timeout=10,
-    )
+# ===== MySQL 对话历史/反馈（展示层，aiomysql 异步连接池） =====
+MYSQL_POOL_MIN_SIZE = 1
+MYSQL_POOL_MAX_SIZE = max(1, int(os.getenv("MYSQL_POOL_SIZE", "5")))
+_mysql_pool = None
+_mysql_pool_lock = asyncio.Lock()
 
-def save_exchange(owner: str, thread_id: str, user_message: str, ai_message: str):
-    """一轮问答的 human + ai 两条记录合并成一次连接、一个事务、一条多行 INSERT。"""
-    conn = _connect()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
+
+async def _get_pool():
+    """懒加载 aiomysql 连接池（双检锁，避免并发首次创建多个池）。"""
+    global _mysql_pool
+    if _mysql_pool is None:
+        async with _mysql_pool_lock:
+            if _mysql_pool is None:
+                _mysql_pool = await aiomysql.create_pool(
+                    host=os.getenv("MYSQL_HOST", "localhost"),
+                    port=int(os.getenv("MYSQL_PORT", "3306")),
+                    user=os.getenv("MYSQL_USER", "root"),
+                    password=os.getenv("MYSQL_PASSWORD", "root123"),
+                    db=os.getenv("MYSQL_DATABASE", "agent"),
+                    charset="utf8mb4",
+                    minsize=MYSQL_POOL_MIN_SIZE,
+                    maxsize=MYSQL_POOL_MAX_SIZE,
+                    connect_timeout=5,
+                    autocommit=False,
+                )
+    return _mysql_pool
+
+
+async def _close_mysql_pool():
+    global _mysql_pool
+    pool, _mysql_pool = _mysql_pool, None
+    if pool is not None:
+        pool.close()
+        try:
+            await pool.wait_closed()
+        except Exception as e:
+            print(f"[关闭] MySQL 连接池关闭失败：{type(e).__name__}: {e}")
+
+
+async def save_exchange(owner: str, thread_id: str, user_message: str, ai_message: str):
+    """一轮问答的 human + ai 两条记录合并成一个事务、一条多行 INSERT。"""
+    pool = await _get_pool()
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
                 "INSERT INTO conversations (owner, thread_id, role, content) "
                 "VALUES (%s, %s, %s, %s), (%s, %s, %s, %s)",
                 (owner, thread_id, "human", user_message,
                  owner, thread_id, "ai", ai_message),
             )
-        conn.commit()
-    finally:
-        conn.close()
+        await conn.commit()
+
+
+async def save_feedback(
+    owner: str,
+    thread_id: str,
+    question: str,
+    answer: str,
+    rating: str,
+    comment: str,
+):
+    pool = await _get_pool()
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO feedback (owner, thread_id, question, answer, rating, comment) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (owner, thread_id, question, answer, rating, comment),
+            )
+        await conn.commit()
+
+
+async def fetch_history(owner: str, thread_id: str, limit: int):
+    pool = await _get_pool()
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            # 同一秒内 human/ai 两条记录的 created_at 可能相同，必须用自增 id 兜底排序
+            await cur.execute(
+                "SELECT role, content, created_at FROM conversations "
+                "WHERE owner = %s AND thread_id = %s ORDER BY id DESC LIMIT %s",
+                (owner, thread_id, limit),
+            )
+            return await cur.fetchall()
+
 
 # MySQL 错误码 1060/1061：Duplicate column / Duplicate key name（老库补列时幂等忽略）
 _MYSQL_DUP_DDL_ERRORS = {1060, 1061}
 
-def ensure_table():
-    conn = _connect()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
+
+async def ensure_table():
+    pool = await _get_pool()
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("""
                 CREATE TABLE IF NOT EXISTS conversations (
                     id INT PRIMARY KEY AUTO_INCREMENT,
                     owner VARCHAR(32) NOT NULL,
@@ -262,20 +320,31 @@ def ensure_table():
                     INDEX idx_owner_thread (owner, thread_id)
                 )
             """)
+            await cur.execute("""
+                CREATE TABLE IF NOT EXISTS feedback (
+                    id INT PRIMARY KEY AUTO_INCREMENT,
+                    owner VARCHAR(32) NOT NULL,
+                    thread_id VARCHAR(64) NOT NULL,
+                    question TEXT,
+                    answer TEXT,
+                    rating VARCHAR(16) NOT NULL,
+                    comment TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_feedback_owner_thread (owner, thread_id)
+                )
+            """)
             # 老库补 owner 列/索引：只忽略「列或索引已存在」，其他错误必须暴露
             for ddl in (
                 "ALTER TABLE conversations ADD COLUMN owner VARCHAR(32) NOT NULL DEFAULT ''",
                 "ALTER TABLE conversations ADD INDEX idx_owner_thread (owner, thread_id)",
             ):
                 try:
-                    cur.execute(ddl)
+                    await cur.execute(ddl)
                 except pymysql.err.OperationalError as e:
                     if e.args and e.args[0] in _MYSQL_DUP_DDL_ERRORS:
                         continue
                     raise
-        conn.commit()
-    finally:
-        conn.close()
+        await conn.commit()
 
 # 全局 agent / MCP 管理器 / 改写模型
 agent = None
@@ -418,6 +487,33 @@ async def _last_state_answer(agent, config: dict) -> str:
     except Exception:
         return ""
     return ""
+
+
+def _turn_tool_texts(messages) -> list[str]:
+    """提取最后一条 human 之后的 ToolMessage 文本。"""
+    last_human = -1
+    for i in range(len(messages) - 1, -1, -1):
+        if getattr(messages[i], "type", None) == "human":
+            last_human = i
+            break
+    if last_human < 0:
+        return []
+    return [
+        content_to_text(getattr(msg, "content", ""))
+        for msg in messages[last_human + 1:]
+        if getattr(msg, "type", None) == "tool"
+    ]
+
+
+async def _state_turn_tools(agent, config: dict) -> list[str]:
+    aget_state = getattr(agent, "aget_state", None)
+    if aget_state is None:
+        return []
+    try:
+        state = await asyncio.wait_for(aget_state(config), timeout=2)
+        return _turn_tool_texts(_state_messages(state))
+    except Exception:
+        return []
 
 
 async def iter_answer_text(agent, message: str, config: dict):
@@ -627,7 +723,7 @@ async def lifespan(app: FastAPI):
                 f"sufficiency_check={'on' if ENABLE_SUFFICIENCY_CHECK else 'off'}）"
             )
 
-            await asyncio.to_thread(ensure_table)
+            await ensure_table()
             print("[启动] MySQL 表检查完成")
 
             await _prewarm(tools)
@@ -638,6 +734,7 @@ async def lifespan(app: FastAPI):
                 await mcp_manager.close()
             mcp_manager = None
             rewriter_model = None
+            await _close_mysql_pool()
             await _close_redis()
             print("[关闭] 服务停止")
 
@@ -677,24 +774,42 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     reply: str
+    thread_id: str | None = None
+    citations: list[dict] = Field(default_factory=list)
 
-def _sse(payload: dict) -> str:
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+class FeedbackRequest(BaseModel):
+    thread_id: ThreadId
+    rating: Literal["up", "down"]
+    question: str = Field(default="", max_length=8000)
+    answer: str = Field(default="", max_length=20000)
+    comment: str = Field(default="", max_length=2000)
+
+
+def _sse(event: str, payload: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 @app.get("/")
 def root():
     return {"message": "Agent API is running"}
 
 
-def _check_mysql() -> bool:
+@app.get("/demo")
+async def demo_page():
+    """同源提供演示前端，避免 file:// 直开时的跨域/协议差异。"""
+    page = Path(__file__).resolve().with_name("client.html")
+    if not page.exists():
+        raise HTTPException(status_code=404, detail="演示页不存在")
+    return FileResponse(page, media_type="text/html; charset=utf-8")
+
+
+async def _check_mysql() -> bool:
     try:
-        conn = _connect()
-        try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
-                cur.fetchone()
-        finally:
-            conn.close()
+        pool = await _get_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT 1")
+                await cur.fetchone()
         return True
     except Exception:
         return False
@@ -722,7 +837,7 @@ async def readyz():
     """
     mcp_ok = mcp_manager is not None and mcp_manager.ready
     try:
-        mysql_ok = await asyncio.wait_for(asyncio.to_thread(_check_mysql), timeout=3)
+        mysql_ok = await asyncio.wait_for(_check_mysql(), timeout=3)
     except Exception:
         mysql_ok = False
     redis_ok = await _check_redis()
@@ -759,20 +874,22 @@ async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
             config=config
         )
         answer = _chunk_text(result["messages"][-1].content)
+        citations = extract_citations(_turn_tool_texts(result["messages"]))
     except Exception as e:
         print(f"[错误] {type(e).__name__}: {str(e)}")
         raise HTTPException(status_code=500, detail=friendly_error(e))
 
-    # 写 MySQL（展示层，失败不影响主流程）；同步 DB 丢线程池，避免阻塞事件循环
+    # 写 MySQL（展示层，失败不影响主流程）；已使用 aiomysql 异步连接池
     try:
-        await asyncio.to_thread(save_exchange, principal, thread_id, payload.message, answer)
+        await save_exchange(principal, thread_id, payload.message, answer)
     except Exception as e:
         print(f"[MySQL 写入失败] {type(e).__name__}: {str(e)}")
 
-    return ChatResponse(reply=answer)
+    return ChatResponse(reply=answer, thread_id=thread_id, citations=citations)
+
 
 @app.get("/history")
-def get_history(
+async def get_history(
     thread_id: Annotated[str, Query(min_length=1, max_length=48)],
     limit: int = 20,
     principal: str = Depends(verify_key),
@@ -780,26 +897,37 @@ def get_history(
     # 只返回「调用方自己租户」下的会话记录，避免越权读别人的历史
     limit = min(max(limit, 1), 100)
 
-    conn = _connect()
     try:
-        with conn.cursor() as cur:
-            # 同一秒内 human/ai 两条记录的 created_at 可能相同，必须用自增 id 兜底排序
-            cur.execute(
-                "SELECT role, content, created_at FROM conversations "
-                "WHERE owner = %s AND thread_id = %s ORDER BY id DESC LIMIT %s",
-                (principal, thread_id, limit)
-            )
-            rows = cur.fetchall()
-    finally:
-        conn.close()
+        rows = await fetch_history(principal, thread_id, limit)
+    except Exception as e:
+        print(f"[MySQL 读取失败] {type(e).__name__}: {str(e)}")
+        raise HTTPException(status_code=503, detail=friendly_error(e))
     return {
         "thread_id": thread_id,
         "count": len(rows),
         "messages": [
             {"role": row[0], "content": row[1], "created_at": str(row[2])}
             for row in rows
-        ]
+        ],
     }
+
+
+@app.post("/feedback")
+async def feedback(payload: FeedbackRequest, principal: str = Depends(verify_key)):
+    await rate_limit(principal)
+    try:
+        await save_feedback(
+            principal,
+            payload.thread_id,
+            payload.question,
+            payload.answer,
+            payload.rating,
+            payload.comment,
+        )
+    except Exception as e:
+        print(f"[反馈写入失败] {type(e).__name__}: {str(e)}")
+        raise HTTPException(status_code=503, detail=friendly_error(e))
+    return {"status": "ok"}
 
 @app.post("/chat/stream")
 async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)):
@@ -820,22 +948,42 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
             parts = []
             async for text in iter_answer_text(agent, resolved_message, config):
                 parts.append(text)
-                yield _sse({"text": text})
+                yield _sse("token", {"text": text})
 
             full_answer = "".join(parts)
             if not full_answer:
                 # 中间件注入的拒答（jump_to=end）不走 token 流，从最终状态取最后一条 AI 消息
                 state_answer = await _last_state_answer(agent, config)
                 full_answer = state_answer or "抱歉，我无法生成回答。"
-                yield _sse({"text": full_answer})
+                yield _sse("token", {"text": full_answer})
 
-            # 写 MySQL（展示层，失败不影响主流程）；同步 DB 丢线程池
+            tool_texts = await _state_turn_tools(agent, config)
+            if tool_texts:
+                yield _sse(
+                    "tool",
+                    {
+                        "name": "search_knowledge",
+                        "calls": len(tool_texts),
+                        "empty": all(
+                            EMPTY_RETRIEVAL_MARKER in text for text in tool_texts
+                        ),
+                    },
+                )
+            citations = extract_citations(tool_texts)
+            if citations:
+                yield _sse("citations", {"items": citations})
+
+            # 写 MySQL（展示层，失败不影响主流程）；aiomysql 异步连接池
             try:
-                await asyncio.to_thread(save_exchange, principal, thread_id, payload.message, full_answer)
+                await save_exchange(principal, thread_id, payload.message, full_answer)
             except Exception as e:
                 print(f"[MySQL 写入失败] {type(e).__name__}: {str(e)}")
 
-            yield "data: [DONE]\n\n"
+            elapsed_ms = (time.time() - start_time) * 1000
+            yield _sse(
+                "done",
+                {"thread_id": thread_id, "elapsed_ms": round(elapsed_ms, 1)},
+            )
 
         except asyncio.CancelledError:
             # 客户端断连，不要 yield，直接抛出
@@ -843,8 +991,16 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
             raise
         except Exception as e:
             print(f"[错误] {type(e).__name__}: {str(e)}")
-            yield _sse({"error": friendly_error(e)})
-            yield "data: [DONE]\n\n"
+            elapsed_ms = (time.time() - start_time) * 1000
+            yield _sse("error", {"error": friendly_error(e)})
+            yield _sse(
+                "done",
+                {
+                    "thread_id": thread_id,
+                    "elapsed_ms": round(elapsed_ms, 1),
+                    "error": True,
+                },
+            )
         finally:
             elapsed = time.time() - start_time
             print(f"[请求] 耗时 {elapsed:.2f} 秒")

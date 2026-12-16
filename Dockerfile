@@ -45,6 +45,7 @@ COPY mcp_test/mcp_rag_server.py ./mcp_test/mcp_rag_server.py
 
 # 复制 FastAPI 服务代码
 COPY rag_api/api_agent.py ./rag_api/api_agent.py
+COPY rag_api/client.html ./rag_api/client.html
 
 EXPOSE 8000
 

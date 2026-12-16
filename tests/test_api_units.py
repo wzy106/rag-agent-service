@@ -102,3 +102,33 @@ def test_api_keys_allow_dev_default_in_development(monkeypatch):
     monkeypatch.delenv("API_KEYS", raising=False)
     monkeypatch.delenv("API_KEY", raising=False)
     assert m._load_api_keys() == ["dev-key-change-me"]
+
+
+# ---------- MySQL 异步池 ----------
+
+def test_ensure_table_creates_conversations_and_feedback(api):
+    module, sink = api
+    asyncio.run(module.ensure_table())
+    sqls = [q[0] for q in sink["queries"]]
+    assert any("CREATE TABLE IF NOT EXISTS conversations" in sql for sql in sqls)
+    assert any("CREATE TABLE IF NOT EXISTS feedback" in sql for sql in sqls)
+
+
+def test_close_mysql_pool_closes_and_resets(api):
+    module, _ = api
+
+    class _Pool:
+        closed = False
+        waited = False
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            self.waited = True
+
+    pool = _Pool()
+    module._mysql_pool = pool
+    asyncio.run(module._close_mysql_pool())
+    assert pool.closed and pool.waited
+    assert module._mysql_pool is None

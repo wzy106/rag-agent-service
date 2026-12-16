@@ -1,32 +1,240 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RAG Agent 演示</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 880px; margin: 24px auto; padding: 0 16px; color: #1f2328; }
+    h1 { font-size: 22px; margin-bottom: 12px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+    label { display: flex; flex-direction: column; font-size: 13px; color: #57606a; gap: 4px; flex: 1; min-width: 180px; }
+    input, textarea { font: inherit; padding: 8px; border: 1px solid #d0d7de; border-radius: 6px; }
+    textarea { width: 100%; box-sizing: border-box; min-height: 80px; resize: vertical; }
+    button { font: inherit; padding: 8px 14px; border: 1px solid #1f883d; background: #1f883d; color: white; border-radius: 6px; cursor: pointer; }
+    button.secondary { background: #f6f8fa; color: #1f2328; border-color: #d0d7de; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .panel { border: 1px solid #d0d7de; border-radius: 8px; padding: 12px; margin-top: 12px; background: #fff; }
+    .status { font-size: 13px; color: #57606a; margin-top: 8px; min-height: 20px; }
+    .answer { white-space: pre-wrap; line-height: 1.6; min-height: 24px; }
+    .citations { margin-top: 10px; }
+    .citation { font-size: 13px; padding: 4px 8px; margin: 4px 0; background: #f6f8fa; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .feedback { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .muted { color: #57606a; font-size: 13px; }
+  </style>
+</head>
 <body>
-<div id="output"></div>
-<script>
-const output = document.getElementById('output');
-fetch('http://127.0.0.1:8000/chat/stream', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({message: 'MCP 是什么？'})
-}).then(response => {
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    function read() {
-        reader.read().then(({done, value}) => {
-            if (done) return;
-            const text = decoder.decode(value);
-            // 解析 SSE
-            text.split('\n').forEach(line => {
-                if (line.startsWith('data: ') && !line.includes('[DONE]')) {
-                    const data = JSON.parse(line.slice(6));
-                    output.innerText += data.text;
-                }
-            });
-            read();
-        });
+  <h1>RAG Agent 演示</h1>
+
+  <div class="row">
+    <label>API 地址
+      <input id="baseUrl" value="http://127.0.0.1:8000">
+    </label>
+    <label>API Key（Bearer token）
+      <input id="apiKey" type="password" placeholder="输入 API_KEY / API_KEYS 中的 key">
+    </label>
+    <label>thread_id
+      <input id="threadId" value="web-demo-001">
+    </label>
+  </div>
+
+  <label>问题
+    <textarea id="message" placeholder="例如：MMR 是什么？"></textarea>
+  </label>
+  <div style="margin-top: 8px;">
+    <button id="sendBtn">发送（SSE 流式）</button>
+  </div>
+  <div id="status" class="status"></div>
+
+  <div class="panel">
+    <div class="muted">回答</div>
+    <div id="answer" class="answer"></div>
+    <div id="citations" class="citations"></div>
+  </div>
+
+  <div id="feedbackPanel" class="panel feedback" hidden>
+    <span class="muted">这次回答：</span>
+    <button id="upBtn" class="secondary">有帮助</button>
+    <button id="downBtn" class="secondary">有问题</button>
+    <input id="comment" placeholder="可选：反馈说明" style="flex:1; min-width:160px;">
+    <span id="feedbackStatus" class="muted"></span>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const baseUrlEl = $("baseUrl");
+    const apiKeyEl = $("apiKey");
+    const threadIdEl = $("threadId");
+    const messageEl = $("message");
+    const sendBtn = $("sendBtn");
+    const statusEl = $("status");
+    const answerEl = $("answer");
+    const citationsEl = $("citations");
+    const feedbackPanel = $("feedbackPanel");
+    const commentEl = $("comment");
+    const feedbackStatus = $("feedbackStatus");
+
+    if (location.origin && location.origin.startsWith("http")) {
+      baseUrlEl.value = location.origin;
     }
-    read();
-});
-</script>
+
+    let currentQuestion = "";
+    let currentAnswer = "";
+    let busy = false;
+
+    function setStatus(text) { statusEl.textContent = text || ""; }
+
+    function appendToken(text) {
+      currentAnswer += text;
+      answerEl.textContent = currentAnswer;
+    }
+
+    function renderCitations(items) {
+      citationsEl.innerHTML = "";
+      if (!items || !items.length) return;
+      const title = document.createElement("div");
+      title.className = "muted";
+      title.textContent = "引用来源";
+      citationsEl.appendChild(title);
+      items.forEach((item) => {
+        const div = document.createElement("div");
+        div.className = "citation";
+        div.textContent = item.ref || `${item.source}#${item.chunk_id}`;
+        citationsEl.appendChild(div);
+      });
+    }
+
+    function handleSseEvent(raw) {
+      let eventName = "message";
+      const dataLines = [];
+      for (const line of raw.split(/\r?\n/)) {
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (!dataLines.length) return;
+      let payload = dataLines.join("\n");
+      try { payload = JSON.parse(payload); } catch (_) { /* keep text */ }
+
+      if (eventName === "token") {
+        appendToken((payload && payload.text) || "");
+      } else if (eventName === "tool") {
+        const p = payload || {};
+        setStatus(`工具 ${p.name || "unknown"} 调用 ${p.calls ?? "-"} 次` + (p.empty ? "（未找到结果）" : ""));
+      } else if (eventName === "citations") {
+        renderCitations((payload && payload.items) || []);
+      } else if (eventName === "error") {
+        setStatus(`错误：${(payload && payload.error) || "未知错误"}`);
+      } else if (eventName === "done") {
+        const p = payload || {};
+        const suffix = p.error ? "（失败）" : "";
+        setStatus(`完成${suffix}：${p.elapsed_ms ?? "-"} ms`);
+        if (!p.error) {
+          feedbackPanel.hidden = false;
+          feedbackStatus.textContent = "";
+        }
+      }
+    }
+
+    async function sendMessage() {
+      if (busy) return;
+      const base = baseUrlEl.value.trim().replace(/\/+$/, "");
+      const key = apiKeyEl.value.trim();
+      const threadId = threadIdEl.value.trim();
+      const message = messageEl.value.trim();
+
+      if (!base) return setStatus("请填写 API 地址");
+      if (!key) return setStatus("请填写 API Key");
+      if (!threadId) return setStatus("请填写 thread_id");
+      if (!message) return setStatus("请输入问题");
+
+      busy = true;
+      sendBtn.disabled = true;
+      currentQuestion = message;
+      currentAnswer = "";
+      answerEl.textContent = "";
+      citationsEl.innerHTML = "";
+      feedbackPanel.hidden = true;
+      setStatus("请求中...");
+
+      try {
+        const resp = await fetch(`${base}/chat/stream`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${key}`,
+          },
+          body: JSON.stringify({ message, thread_id: threadId }),
+        });
+
+        if (!resp.ok || !resp.body) {
+          const text = await resp.text();
+          setStatus(`请求失败（HTTP ${resp.status}）：${text}`);
+          return;
+        }
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let index;
+          while ((index = buffer.indexOf("\n\n")) >= 0) {
+            const rawEvent = buffer.slice(0, index);
+            buffer = buffer.slice(index + 2);
+            if (rawEvent.trim()) handleSseEvent(rawEvent);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) handleSseEvent(buffer);
+      } catch (err) {
+        setStatus(`网络错误：${err}`);
+      } finally {
+        busy = false;
+        sendBtn.disabled = false;
+      }
+    }
+
+    async function sendFeedback(rating) {
+      const base = baseUrlEl.value.trim().replace(/\/+$/, "");
+      const key = apiKeyEl.value.trim();
+      const threadId = threadIdEl.value.trim();
+      feedbackStatus.textContent = "提交中...";
+      try {
+        const resp = await fetch(`${base}/feedback`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${key}`,
+          },
+          body: JSON.stringify({
+            thread_id: threadId,
+            rating,
+            question: currentQuestion,
+            answer: currentAnswer,
+            comment: commentEl.value.trim(),
+          }),
+        });
+        if (!resp.ok) {
+          feedbackStatus.textContent = `提交失败：HTTP ${resp.status}`;
+          return;
+        }
+        feedbackStatus.textContent = rating === "up" ? "已记录：有帮助" : "已记录：有问题";
+      } catch (err) {
+        feedbackStatus.textContent = `网络错误：${err}`;
+      }
+    }
+
+    sendBtn.addEventListener("click", sendMessage);
+    $("upBtn").addEventListener("click", () => sendFeedback("up"));
+    $("downBtn").addEventListener("click", () => sendFeedback("down"));
+    messageEl.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") sendMessage();
+    });
+  </script>
 </body>
 </html>

@@ -19,7 +19,6 @@ import asyncio
 import json
 import os
 import random
-import re
 import sys
 import time
 from datetime import timedelta
@@ -58,24 +57,12 @@ from rag_api.api_agent import (
     McpSessionManager,
     resolve_query,
 )
+from rag_core.citations import extract_tool_refs
 from rag_core.eval_metrics import recall_any, wilson_ci
 from rag_core.query_rewrite import content_to_text
 from rag_core.search import FINAL_K, MIN_RERANK_SCORE, RECALL_K
 from rag_core.sufficiency import check_sufficiency
 from eval_e2e import JUDGE_PROMPT, parse_judge
-
-_TOOL_REF_RE = re.compile(r"\[([^\]\n]+)#([0-9a-f]{16})\]")
-
-
-def extract_tool_refs(tool_texts: list[str]) -> tuple[list[str], list[str]]:
-    """从 MCP 工具输出 [source#chunk_id] 中提取 chunk_id 与 source。"""
-    ids: list[str] = []
-    sources: list[str] = []
-    for text in tool_texts:
-        for source, chunk_id in _TOOL_REF_RE.findall(text or ""):
-            sources.append(source)
-            ids.append(chunk_id)
-    return ids, sources
 
 
 def extract_final_answer(messages) -> str:
