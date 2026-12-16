@@ -10,36 +10,40 @@
     "seed": 42,
     "chunks": 617,
     "answer_model": "deepseek-chat",
-    "judge_model": "deepseek-chat"
+    "judge_model": "deepseek-chat",
+    "final_k": 5,
+    "min_rerank_score": 0.45
   },
   "answerable": {
     "n": 80,
-    "answered": 66,
-    "abstained": 14,
+    "answered": 60,
+    "abstained": 20,
+    "empty_retrieval": 12,
     "faithful": {
       "value": 1.0,
-      "hits": 66,
-      "n": 66,
-      "ci_low": 0.9449955327483907,
-      "ci_high": 1.0
+      "hits": 60,
+      "n": 60,
+      "ci_low": 0.9398260695220669,
+      "ci_high": 0.9999999999999999
     },
     "relevant": {
-      "value": 0.9848484848484849,
-      "hits": 65,
-      "n": 66,
-      "ci_low": 0.9190388760177447,
-      "ci_high": 0.9973204284655434
+      "value": 1.0,
+      "hits": 60,
+      "n": 60,
+      "ci_low": 0.9398260695220669,
+      "ci_high": 0.9999999999999999
     },
     "unsupported_claim_rate": {
       "value": 0.0,
       "hits": 0,
-      "n": 66,
+      "n": 60,
       "ci_low": 0.0,
-      "ci_high": 0.05500446725160935
+      "ci_high": 0.06017393047793289
     }
   },
   "negative": {
     "n": 20,
+    "empty_retrieval": 19,
     "refusal_correct": {
       "value": 1.0,
       "hits": 20,
@@ -51,21 +55,21 @@
   "judge_errors": 0,
   "generation_errors": 0,
   "latency_ms": {
-    "retrieval_p50": 6581.332325935364,
-    "retrieval_p95": 7770.148754119873,
-    "generation_p50": 905.550479888916,
-    "generation_p95": 1502.1569728851318,
-    "judge_p50": 873.6916780471802,
-    "judge_p95": 1225.7840633392334
+    "retrieval_p50": 1959.6409797668457,
+    "retrieval_p95": 2475.194215774536,
+    "generation_p50": 446.9778537750244,
+    "generation_p95": 1306.0047626495361,
+    "judge_p50": 635.6768608093262,
+    "judge_p95": 1000.9911060333252
   },
   "token_usage": {
-    "answer_prompt": 44429,
-    "answer_completion": 6507,
-    "judge_prompt": 61474,
-    "judge_completion": 6835
+    "answer_prompt": 55084,
+    "answer_completion": 6170,
+    "judge_prompt": 72194,
+    "judge_completion": 6649
   },
   "retrieval_faithfulness_matrix": {
-    "retrieval_hit=False,faithful=True": 29,
-    "retrieval_hit=True,faithful=True": 37
+    "retrieval_hit=False,faithful=True": 17,
+    "retrieval_hit=True,faithful=True": 43
   }
 }

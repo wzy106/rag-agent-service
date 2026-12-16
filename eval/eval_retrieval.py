@@ -25,6 +25,8 @@ if str(_PROJECT_ROOT) not in sys.path:
 from rag_core.search import (
     DEFAULT_MODEL,
     ENABLE_RERANK,
+    FINAL_K,
+    MIN_RERANK_SCORE,
     LocalEmbeddings,
     RECALL_K,
     build_bm25,
@@ -179,9 +181,9 @@ def _fmtf(value, digits=3):
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
-def print_table(results):
+def print_table(results, k=3):
     print()
-    print("| 策略 | source strict | source relaxed | chunk any | chunk all | candidate@20 | precision | MRR | nDCG@3 | diversity |")
+    print(f"| 策略 | source strict | source relaxed | chunk any | chunk all | candidate@20 | precision | MRR | nDCG@{k} | diversity |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, s in results.items():
         print(
@@ -196,7 +198,7 @@ def print_table(results):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--test-set", default="eval/test_set_v3_gold.json")
-    parser.add_argument("--k", type=int, default=3)
+    parser.add_argument("--k", type=int, default=5)
     parser.add_argument("--bootstrap", type=int, default=2000)
     parser.add_argument("--json", default="eval/output/retrieval_v3.json")
     parser.add_argument("--jsonl", default="")
@@ -243,7 +245,7 @@ def main() -> int:
         "mmr": ("MMR", search_mmr, False),
         "diverse": ("MMR + 按来源去重", search_diverse, False),
         "hybrid": ("混合检索（向量+BM25+RRF）", search_hybrid, False),
-        "hybrid_rerank": ("混合检索 + Rerank", search_hybrid_rerank, True),
+        "hybrid_rerank": ("混合检索 + Rerank + 可答性门控", search_hybrid_rerank, True),
     }
     selected = [s.strip() for s in args.strategies.split(",") if s.strip()]
 
@@ -272,12 +274,12 @@ def main() -> int:
           f"source relaxed={baselines['source_relaxed']:.1%} "
           f"chunk any={baselines['chunk_any']:.1%}")
 
-    print_table(results)
+    print_table(results, args.k)
 
     # 配对 bootstrap：Rerank vs Hybrid、Rerank vs Similarity
     comparisons = {}
-    if "混合检索 + Rerank" in per_query:
-        rerank_rows = per_query["混合检索 + Rerank"]
+    if "混合检索 + Rerank + 可答性门控" in per_query:
+        rerank_rows = per_query["混合检索 + Rerank + 可答性门控"]
         for other in ["混合检索（向量+BM25+RRF）", "普通相似度"]:
             if other not in per_query:
                 continue
@@ -300,7 +302,9 @@ def main() -> int:
             "test_set": args.test_set,
             "k": args.k,
             "recall_k": RECALL_K,
+            "final_k": FINAL_K,
             "enable_rerank": ENABLE_RERANK,
+            "min_rerank_score": MIN_RERANK_SCORE,
             "chunks": len(all_docs),
             "test_items": len(test_set),
             "bootstrap": args.bootstrap,

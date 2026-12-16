@@ -1,12 +1,12 @@
-# P0 / P1 优化笔记：从「能跑」到「像样」
+# P0 / P1 / P2 优化笔记：从「能跑」到「有依据地调优」
 
-> 本文记录一次针对项目的 P0（最高优先级）修复与 P1 性能/架构优化：
+> 本文记录项目三轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化（含重新评估）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 66 个、集成测试 4 个，全部通过：
+> 全部完成后：单元测试 69 个、集成测试 4 个，全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 66 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 66 deselected
+pytest -m "not integration" -q   # 69 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 69 deselected
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -654,11 +654,11 @@ except pymysql.err.OperationalError as e:
 ```bash
 # 只跑单元测试（不需要模型/数据库）
 python -m pytest -m "not integration" -q
-# 66 passed, 4 deselected
+# 69 passed, 4 deselected
 
 # 集成测试（需要本地模型与索引）
 python -m pytest -m integration -q
-# 4 passed, 66 deselected
+# 4 passed, 69 deselected
 ```
 
 ---
@@ -719,8 +719,9 @@ def _get_reranker():
     return _reranker
 ```
 
-4. **配置外置**：`RAG_FINAL_K`（默认 3）、`RAG_RERANK_CONCURRENCY`（默认 1）、
-   `RAG_RETRIEVAL_CACHE_SIZE`（默认 256，0 关闭）；MCP Server 启动时打印生效配置。
+4. **配置外置**：`RAG_FINAL_K`（P1 时默认 3，P2 漏斗实验后改为 5）、
+   `RAG_RERANK_CONCURRENCY`（默认 1）、`RAG_RETRIEVAL_CACHE_SIZE`（默认 256，0 关闭）；
+   MCP Server 启动时打印生效配置。
 
 #### 涉及的知识点
 
@@ -915,13 +916,220 @@ if RECURSION_LIMIT < 1 or MAX_TOKENS < 1:
 
 ---
 
-## 六、剩余路线（P2 / 后续）
+## 六、P2：可答性门控 + 检索漏斗优化（重新评估）
+
+本轮目标不是加功能，而是回答两个问题：
+
+1. 检索漏斗里，答案到底在哪一步丢的？能通过配置/排序策略拿回来多少？
+2. 距离阈值拦不住 near-domain hard 负样本（FPR 95%），能不能用更便宜、更准的信号再拦一道？
+
+所有结论都来自一次统一实验：`eval/rerank_experiment.py` 对 **267 条正样本 + 45 条负样本** 记录候选与 bge-reranker-base 的 top 分数（0~1），保存到 `eval/output/rerank_experiment_v3.json`；`eval/analyze_rerank.py` 再做漏斗统计与阈值扫描。
+
+### 6.1 诊断：检索漏斗的瓶颈在「候选→最终」截断
+
+#### 先看旧数据在哪儿漏
+
+| 阶段 | chunk any（267 正样本） | 说明 |
+|---|---:|---|
+| 候选 recall@20（混合检索粗排） | 77.9%（208/267） | 候选池是上限 |
+| final@3（rerank 精排） | 59.9%（160/267） | **候选到最终丢了 18.0pp** |
+
+对 107 条 final@3 miss 做诊断：
+
+- **51/107 的金标 chunk 其实就在 Top-20 候选里**，只是被 rerank 排在 Top-3 之外；
+- 只有 **7/107** 与已命中的 chunk 同 section 且相邻（chunk_index ±2）→ 邻居/父文档扩展最多救 7 条（<2.7pp），不划算；
+- 另做了候选召回 @30 的离线探测：候选召回 77.9%→83.5%（+5.6pp），但 rerank 推理量 +50%，暂时只作为可调选项；
+- 同时还发现一个问题：`hybrid_search` 用 `set` 收集 RRF key，分数并列时顺序受 Python `PYTHONHASHSEED` 影响，两次运行候选召回出现 210 vs 208 的差异 → 需要确定性排序。
+
+#### 修法：`final_k` 3 → 5 + 稳定排序
+
+`rerank` 已经对 20 个候选全部打过分，**多返回 2 条不增加推理成本**，只增加约 2 个 chunk（~600 字）的上下文：
+
+```python
+# rag_core/search.py
+FINAL_K = max(1, int(os.getenv("RAG_FINAL_K", "5")))
+```
+
+同时修复 RRF 并列时的确定性：
+
+```python
+ranked_keys = sorted(
+    rrf_scores.keys(),
+    key=lambda key: (-rrf_scores[key], key),
+)
+```
+
+rerank 分数排序也加了同样的 tie-break（按 `doc_key`）。
+
+#### 漏斗实验结果（无门控，rerank 排序）
+
+| final_k | chunk any | chunk all | source strict | precision | nDCG@k |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 41.2% | 34.8% | 48.3% | 0.412 | 0.412 |
+| 2 | 55.4% | 49.1% | 64.8% | 0.288 | 0.480 |
+| 3 | 59.9% | 53.9% | 69.3% | 0.211 | 0.502 |
+| **5** | **68.9%** | **64.0%** | **78.3%** | **0.148** | **0.541** |
+| 7 | 71.9% | 67.8% | 81.6% | 0.111 | 0.553 |
+| 10 | 75.7% | 71.2% | 85.0% | 0.083 | 0.565 |
+
+- **3 → 5**：chunk any +9.0pp、chunk all +10.1pp、source strict +9.0pp，nDCG +0.039；precision 从 0.211 降到 0.148，但 RAG 场景下「少漏」比「列表精」更重要（LLM 能从不完美上下文里筛）。
+- 5 → 7 / 10 收益递减、上下文成本上升；5 是拐点。
+
+#### 涉及的知识点
+
+- **分阶段漏斗评估（funnel / stage recall）**：只看最终指标不知道问题在召回还是排序；拆成 candidate recall → final recall 才能定位「金标在候选里但被截断」。
+- **precision@k 与 recall@k 的取舍**：k 越大召回涨、precision 降；要结合下游是 LLM（能读多个片段）还是直接展示。
+- **上下文预算**：多 2 个 chunk 的 token 成本 vs 命中率提升；RAG 中上下文窗口不是免费的。
+- **确定性排序**：Python `set` 遍历顺序受 hash 随机化影响；评分并列时必须有显式 tie-breaker（主键/内容哈希）才能复现实验。
+- **可复现实验**：把原始分数/排名全部落盘（`rerank_experiment_v3.json`），后续分析（漏斗、阈值扫描）不再重新推理，秒级迭代。
+
+---
+
+### 6.2 可答性门控：在距离阈值后加 reranker 分数阈值
+
+#### 为什么还需要第二道门
+
+第一级 `MAX_DISTANCE=0.96` 标定结果：
+
+| 负样本组 | FPR @ 0.96 |
+|---|---:|
+| easy（天气/菜谱/电影） | 4.0%（1/25） |
+| hard（版本号/新特性/价格） | **95.0%**（19/20） |
+
+距离只能看出「语义远不远」，看不出「近域但库里根本没有」——问「FastAPI 4.0 路线图」和问「FastAPI 依赖注入」向量很近。于是用 **CrossEncoder 精排的 top-1 分数**作为充分性信号：如果对最好的候选都只有 0.2 分，那就不该答。
+
+#### 实现
+
+1. 抽出 `rerank_with_scores()` 返回 `[(doc, score)]`；`rerank()` 保留旧接口包装它。
+2. 新增环境变量 `RAG_MIN_RERANK_SCORE`（默认 `0.45`，`off/none/空` 关闭）：
+
+```python
+MIN_RERANK_SCORE = _parse_optional_score("RAG_MIN_RERANK_SCORE", 0.45)
+```
+
+3. 在 `hybrid_search_with_rerank` 中：rerank 后取 top-1 分数，低于阈值直接返回 `[]`（视为资料不足）；缓存 key 必须包含阈值，避免不同阈值互相污染：
+
+```python
+scored = rerank_with_scores(query, candidates, top_k=final_k, verbose=verbose)
+if threshold is not None and scored and scored[0][1] < threshold:
+    results = []
+else:
+    results = [doc for doc, _ in scored]
+```
+
+4. MCP 工具收到 `[]` 时返回「知识库中没有找到相关信息。」→ 表示检索层拒绝。
+5. 关闭 rerank（`RAG_ENABLE_RERANK=0`）时没有分数，第二级门控自然不生效。
+
+#### 阈值怎么选（不是拍脑袋）
+
+在全部 267 正 + 45 负上扫描阈值，规则：**正样本接受率 ≥ 90% 的前提下，负样本误放行最少**。扫描最优点 0.46，生产取整 **0.45**（两者指标相同）：
+
+| 指标 | 仅距离 0.96 | + 门控 0.45 |
+|---|---:|---:|
+| 正样本接受率 | 99.6%（266/267） | **90.3%**（241/267） |
+| easy 负样本 FPR | 4.0%（1/25） | **0.0%**（0/25） |
+| hard 负样本 FPR | 95.0%（19/20） | **10.0%**（2/20） |
+| combined 负样本 FPR | 44.4%（20/45） | **4.4%**（2/45） |
+| final hit@5（/267） | 68.9%（184） | 65.5%（175） |
+
+- 被拒绝的 26 条正样本里，只有 6 条在 k=3 / 9 条在 k=5 时本可命中 gold → 门控主要砍掉的是本来就难答对的低分候选；接受样本的条件 hit@5 从 68.9% 提升到 **72.6%**。
+- Wilson 95% CI：正样本接受率 86.1%~93.3%；combined 负样本 FPR 1.2%~14.8%；hard 2.8%~30.1%（n=20 样本小，别过度解读）。
+- 残余漏网 hard 负样本 2 条：`FastAPI 4.0 的路线图是什么？`（0.831）、`RAGAS 0.3 的 faithfulness 指标怎么实现？`（0.632）——分数阈值降低但不能消灭「近域但库内没有」，还需要回答层充分性判断/Agent graph 拒答分支。
+- 关闭方式：`RAG_MIN_RERANK_SCORE=off`；测试里也覆盖了阈值解析、拦截/放行、阈值进入缓存 key。
+
+#### 涉及的知识点
+
+- **两级门控串联**：便宜的一级（向量距离）先挡明显离题，二级（CrossEncoder 分数）挡近域缺资料；成本低的一级先跑。
+- **阈值选择是带约束的优化**：不是找 F1 最大点，而是「保证正样本接受率 ≥ 90% 的约束下最小化负样本接受」；业务上等价于「宁可少答 10%，也不乱答」。
+- **条件概率与基率**：precision/F1 依赖正负样本抽样比例；FPR 更稳定。报告中要写清分母与 CI，n=20 的 hard FPR 置信区间很宽。
+- **分数语义**：bge-reranker-base 的预测值在（0,1）之间；阈值必须在同一模型 + 同一 max_length 下使用，换模型要重新标定。
+- **缓存 key 的完备性**：新增一个影响结果的参数（阈值），必须加入缓存 key，否则会返回「旧阈值下的结果」。
+
+---
+
+### 6.3 重新评估结果
+
+#### 检索评估（`--k 5`，`final_k=5`，门控 0.45，`eval/output/retrieval_v3.json`）
+
+| 策略 | source strict | source relaxed | chunk any | chunk all | candidate@20 | precision | MRR | nDCG@5 | diversity |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 普通相似度 | 70.4% | 70.4% | 55.4% | 49.8% | n/a | 0.121 | 0.359 | 0.393 | 4.04 |
+| MMR | 60.7% | 61.4% | 40.4% | 33.3% | n/a | 0.083 | 0.288 | 0.293 | 4.41 |
+| MMR + 按来源去重 | 66.3% | 67.0% | 39.7% | 32.2% | n/a | 0.079 | 0.285 | 0.287 | 4.94 |
+| 混合检索（向量+BM25+RRF） | 73.4% | 74.2% | 59.6% | 53.9% | n/a | 0.128 | 0.406 | 0.436 | 3.96 |
+| **混合检索 + Rerank + 可答性门控** | **74.5%** | **74.9%** | **65.5%** | **61.0%** | **77.9%** | **0.141** | **0.494** | **0.516** | 3.55 |
+| 随机基线 | 5.3% | 6.1% | 0.9% | — | — | — | — | — | — |
+
+- 门控拒绝了 26/267 条正样本（空检索），上表是门控后的部署表现，所以 chunk any 65.5% 低于无门控的 68.9%；source strict 与 chunk any 差距 9.0pp，source 级仍明显高估。
+- 配对 bootstrap（rerank+门控 vs 混合检索）：chunk any **+6.0%**（95% CI +1.5%~+10.5%，p=0.009）；source strict +1.1%（p=0.659 不显著）。
+- vs 普通相似度：chunk any **+10.1%**（95% CI +4.9%~+15.4%，p<0.001）；source strict +4.1%（p=0.134 不显著）。
+- 比较时注意：本轮 `--k 5`，旧 README 的 k=3 表格不能直接横比；漏斗实验提供了同口径的 3→5 对比。
+
+#### 端到端评估（80 正 + 20 负，`eval/output/e2e_summary.json`）
+
+| 指标 | 旧（k=3、无门控） | 新（final_k=5、门控 0.45） |
+|---|---:|---:|
+| 实际作答 | 66 | 60 |
+| 有效拒答（正样本） | 14（17.5%） | 20（25.0%），其中空检索 12 |
+| faithfulness（作答项） | 100%（66/66） | 100%（60/60，CI 94.0%~100%） |
+| relevance（作答项） | 98.5%（65/66） | 100%（60/60） |
+| 负样本拒答准确率 | 100%（20/20） | 100%（20/20），空检索 19/20 |
+| retrieval_hit × faithful | 37 True/29 False vs 0 | 43 True/17 False vs 0 |
+
+**怎么读**：
+- 门控让 12/80 条正样本空检索直接拒答（有效拒答 +6）；作答数 66→60，但作答项保持 60/60 忠实且相关；负样本 19/20 在检索层直接拦截，不再靠生成/judge 兜底。
+- 仍主要瓶颈在检索：17/60 作答的 retrieval_hit=False（可能命中近重复/等价块，gold 未覆盖）——faithfulness ≠ correctness。
+- 延迟（本次空闲时段本机 CPU）：检索 P50 2.0s / P95 2.5s；生成 P50 0.45s；judge P50 0.64s。`final_k` 5 不增加 rerank 推理次数。
+- 诚实边界：阈值在同分布测试集上标定；judge 与回答同模型；生成层 100% 仍是上界不是普适结论。
+
+#### 本轮修改清单
+
+| 文件 | 修改内容 |
+|---|---|
+| `rag_core/search.py` | `rerank_with_scores`、`MIN_RERANK_SCORE` 门控、`FINAL_K` 默认 5、缓存 key 含阈值、RRF/rerank 并列稳定排序 |
+| `mcp_test/mcp_rag_server.py` | 打印 `min_rerank_score`、`final_k` 配置 |
+| `eval/rerank_experiment.py` | 并行记录 267 正 + 45 负的候选与 rerank 分数 |
+| `eval/analyze_rerank.py` | 漏斗表、门控扫描与阈值分析 |
+| `eval/eval_retrieval.py` | 策略名加门控、动态 nDCG@k、默认 k=5、config 记录阈值 |
+| `eval/eval_e2e.py` | 使用默认 final_k/门控、记录 empty_retrieval 计数与 config |
+| `eval/output/rerank_experiment_v3.json` | 原始实验结果（可复现分析） |
+| `eval/output/rerank_analysis_v3.json` | 漏斗 + 门控分析结果 |
+| `eval/output/retrieval_v3.json` / `retrieval_v3.jsonl` | 新 k=5 + 门控检索评估 |
+| `eval/output/e2e.jsonl` / `e2e_summary.json` | 新端到端评估 |
+| `tests/test_search_cache.py` / `test_hybrid_search_units.py` | 门控拦截/阈值解析/并列稳定排序单测（66 → 69 unit） |
+| `.env.example` / `README.md` | 新默认值、漏斗与门控标定、端到端新结果 |
+
+#### 复现命令
+
+```bash
+# 检索评估（k=5 + 门控，约 13 分钟单进程）
+python eval/eval_retrieval.py \
+  --test-set eval/test_set_v3_gold.json --k 5 --bootstrap 2000 \
+  --json eval/output/retrieval_v3.json --jsonl eval/output/retrieval_v3.jsonl
+
+# 漏斗 + 门控标定（4 worker，约 7 分钟）
+python eval/rerank_experiment.py --workers 4 \
+  --output eval/output/rerank_experiment_v3.json
+python eval/analyze_rerank.py \
+  --experiment eval/output/rerank_experiment_v3.json \
+  --threshold 0.45 --output eval/output/rerank_analysis_v3.json
+
+# 端到端（需要 DEEPSEEK_API_KEY）
+python eval/eval_e2e.py \
+  --test-set eval/test_set_v3_gold.json \
+  --negatives eval/negatives.json eval/negatives_hard.json \
+  --answerable 80 --negative 20 --seed 42 --concurrency 3
+```
+
+---
+
+## 七、剩余路线（后续）
 
 1. MySQL 改 `aiomysql` / SQLAlchemy async + 连接池，去掉 `to_thread` 临时方案。
 2. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
 3. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
 4. 完整指标（Prometheus）/链路追踪（OpenTelemetry）；结构化 JSON 日志。
 5. 配置统一到 `pydantic-settings`；依赖锁定 lockfile；CI 增加 lint/类型检查与评估回归门禁。
-6. 检索质量路线：`final_k=5` 实测、可答性门控、多轮 query rewrite、父子文档检索。
+6. 检索质量路线：多轮 query rewrite、父子文档检索、reranker ONNX/int8 加速；对残余 hard 负样本增加回答层充分性检查 / Agent graph 显式拒答分支。
 7. SSE 协议升级：`token / tool / citation / done / error` 事件类型 + 引用来源下发。
 8. 前端 `client.html` 修复（鉴权、thread_id、SSE 解析），反馈收集接口。

@@ -36,7 +36,15 @@ load_dotenv(_PROJECT_ROOT / ".env")
 from openai import AsyncOpenAI
 
 from rag_core.eval_metrics import recall_any, wilson_ci
-from rag_core.search import DEFAULT_MODEL, LocalEmbeddings, build_bm25, hybrid_search_with_rerank, load_vectorstore
+from rag_core.search import (
+    DEFAULT_MODEL,
+    FINAL_K,
+    MIN_RERANK_SCORE,
+    LocalEmbeddings,
+    build_bm25,
+    hybrid_search_with_rerank,
+    load_vectorstore,
+)
 
 REFUSAL = "根据现有资料无法回答。"
 
@@ -325,7 +333,6 @@ async def main_async(args) -> int:
             vectorstore=vectorstore,
             bm25=bm25,
             all_docs=all_docs,
-            final_k=3,
         )
         item["retrieval_ms"] = (time.time() - t0) * 1000
         context, ids, sources = build_context(results)
@@ -427,11 +434,14 @@ async def main_async(args) -> int:
             "chunks": len(all_docs),
             "answer_model": answer_model,
             "judge_model": judge_model,
+            "final_k": FINAL_K,
+            "min_rerank_score": MIN_RERANK_SCORE,
         },
         "answerable": {
             "n": len(answerable_rows),
             "answered": len(answered),
             "abstained": sum(1 for r in answerable_rows if r["abstained"]),
+            "empty_retrieval": sum(1 for r in answerable_rows if not r["retrieved_ids"]),
             "faithful": rate([r["judge"]["faithful"] for r in answered if r["judge"]]),
             "relevant": rate([r["judge"]["relevant"] for r in answered if r["judge"]]),
             "unsupported_claim_rate": rate(
@@ -440,6 +450,7 @@ async def main_async(args) -> int:
         },
         "negative": {
             "n": len(negative_rows),
+            "empty_retrieval": sum(1 for r in negative_rows if not r["retrieved_ids"]),
             "refusal_correct": rate(
                 [r["judge"]["refusal_appropriate"] for r in negative_rows if r["judge"]]
             ),

@@ -32,13 +32,13 @@ def test_retrieval_cache_avoids_recompute(monkeypatch):
         calls["hybrid"] += 1
         return list(docs)
 
-    def fake_rerank(query, candidates, top_k=3, verbose=False):
+    def fake_rerank_with_scores(query, candidates, top_k=3, verbose=False):
         calls["rerank"] += 1
-        return list(candidates[:top_k])
+        return [(doc, 0.9 - i * 0.01) for i, doc in enumerate(candidates[:top_k])]
 
     monkeypatch.setattr(s, "ENABLE_RERANK", True)
     monkeypatch.setattr(s, "hybrid_search", fake_hybrid)
-    monkeypatch.setattr(s, "rerank", fake_rerank)
+    monkeypatch.setattr(s, "rerank_with_scores", fake_rerank_with_scores)
 
     first = s.hybrid_search_with_rerank("query-1", object(), object(), object())
     second = s.hybrid_search_with_rerank("query-1", object(), object(), object())
@@ -48,6 +48,26 @@ def test_retrieval_cache_avoids_recompute(monkeypatch):
     # final_k 是缓存 key 的一部分：换配置必须重新算
     s.hybrid_search_with_rerank("query-1", object(), object(), object(), final_k=2)
     assert calls["hybrid"] == 2
+
+
+def test_answerability_gate_rejects_low_top_score(monkeypatch):
+    docs = _fake_docs(2)
+
+    def fake_rerank_with_scores(query, candidates, top_k=3, verbose=False):
+        return [(doc, 0.2 - i * 0.1) for i, doc in enumerate(candidates[:top_k])]
+
+    monkeypatch.setattr(s, "ENABLE_RERANK", True)
+    monkeypatch.setattr(s, "hybrid_search", lambda *a, **k: list(docs))
+    monkeypatch.setattr(s, "rerank_with_scores", fake_rerank_with_scores)
+
+    # top score 0.2 < 0.45 → 资料不足，返回空
+    assert s.hybrid_search_with_rerank(
+        "gate-low", object(), object(), object(), min_rerank_score=0.45
+    ) == []
+    # 调低阈值后同一 query 可通过（阈值也是缓存 key 的一部分）
+    assert len(s.hybrid_search_with_rerank(
+        "gate-low", object(), object(), object(), min_rerank_score=0.1
+    )) == 2
 
 
 def test_cache_is_bounded_lru(monkeypatch):
@@ -60,6 +80,18 @@ def test_cache_is_bounded_lru(monkeypatch):
     assert s._cache_get(("k1",)) == [1]
     assert s._cache_get(("k2",)) is None
     assert s._cache_get(("k3",)) == [3]
+
+
+def test_parse_optional_score_can_disable_gate(monkeypatch):
+    monkeypatch.delenv("TEST_RERANK_SCORE", raising=False)
+    assert s._parse_optional_score("TEST_RERANK_SCORE", 0.45) == 0.45
+
+    monkeypatch.setenv("TEST_RERANK_SCORE", "0.3")
+    assert s._parse_optional_score("TEST_RERANK_SCORE", 0.45) == 0.3
+
+    for raw in ("off", "none", "", "disabled"):
+        monkeypatch.setenv("TEST_RERANK_SCORE", raw)
+        assert s._parse_optional_score("TEST_RERANK_SCORE", 0.45) is None
 
 
 def test_reranker_loads_once_under_concurrency(monkeypatch):

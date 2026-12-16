@@ -19,6 +19,7 @@ from rag_core.search import (
     RECALL_K,
     FINAL_K,
     ENABLE_RERANK,
+    MIN_RERANK_SCORE,
 )
 from rag_core.ingestion import ensure_index
 
@@ -42,7 +43,8 @@ print(f"[RAG Server] 索引就绪（{len(vectorstore.docstore._dict)} chunk）",
 bm25, all_docs = build_bm25(vectorstore)
 print(f"[RAG Server] BM25 索引构建完成，{len(all_docs)} 个 chunk", file=sys.stderr)
 print(
-    f"[RAG Server] 检索配置：recall_k={RECALL_K}, final_k={FINAL_K}, rerank={'on' if ENABLE_RERANK else 'off'}",
+    f"[RAG Server] 检索配置：recall_k={RECALL_K}, final_k={FINAL_K}, "
+    f"rerank={'on' if ENABLE_RERANK else 'off'}, min_rerank_score={MIN_RERANK_SCORE}",
     file=sys.stderr,
 )
 

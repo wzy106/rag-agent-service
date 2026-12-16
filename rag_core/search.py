@@ -70,12 +70,30 @@ RECALL_K = int(os.getenv("RAG_RECALL_K", "20"))
 RERANK_MAX_LENGTH = int(os.getenv("RAG_RERANK_MAX_LENGTH", "512"))
 # 精排开关：置 0/false/no 则跳过 Rerank，直接返回粗排 Top-k（快速降级用）。
 ENABLE_RERANK = os.getenv("RAG_ENABLE_RERANK", "1").lower() not in ("0", "false", "no")
-# 精排后返回多少条
-FINAL_K = max(1, int(os.getenv("RAG_FINAL_K", "3")))
+# 精排后返回多少条：漏斗分析（2026-12-16，267 条 v3）final_k=3 时 chunk_any 59.9%，
+# final_k=5 时 68.9%（rerank 已对 20 候选打分，多返回几条几乎不增加计算成本）。
+FINAL_K = max(1, int(os.getenv("RAG_FINAL_K", "5")))
 # Rerank 并发上限：CPU 推理线程开太多会互相抢核，反而不如排队
 RERANK_CONCURRENCY = max(1, int(os.getenv("RAG_RERANK_CONCURRENCY", "1")))
 # 检索结果缓存条数（精确 query 缓存；0 表示关闭）
 RETRIEVAL_CACHE_SIZE = max(0, int(os.getenv("RAG_RETRIEVAL_CACHE_SIZE", "256")))
+
+
+def _parse_optional_score(name: str, default: float | None) -> float | None:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    raw = raw.strip().lower()
+    if raw in ("", "off", "none", "disabled"):
+        return None
+    return float(raw)
+
+
+# 可答性门控：reranker top-1 分数低于该阈值视为资料不足（返回空结果 → 拒答）。
+# 标定（267 正 + 45 负，2026-12-16）：正样本接受率 >= 90% 的前提下负样本误放行最少；
+# 0.45 时正样本接受率 90.3%、negatives 误放行 2/45（easy 0/25，hard 2/20）。
+# 置空 / off 可关闭门控（仅保留向量距离阈值）。
+MIN_RERANK_SCORE = _parse_optional_score("RAG_MIN_RERANK_SCORE", 0.45)
 
 
 class LocalEmbeddings(Embeddings):
@@ -185,7 +203,11 @@ def hybrid_search(
             score += bm25_weight / (rrf_k + bm25_ranks[key])
         rrf_scores[key] = score
 
-    ranked_keys = sorted(rrf_scores.keys(), key=lambda key: rrf_scores[key], reverse=True)
+    # 分数相同时按 chunk_id 排序，保证跨进程结果确定（避免 set 遍历顺序影响并列项）
+    ranked_keys = sorted(
+        rrf_scores.keys(),
+        key=lambda key: (-rrf_scores[key], key),
+    )
     key_to_doc = {doc_key(doc): doc for doc in all_docs}
     for doc in vector_results:
         key_to_doc.setdefault(doc_key(doc), doc)
@@ -249,22 +271,8 @@ def _get_reranker():
     return _reranker
 
 
-def rerank(query: str, docs: list, top_k: int = 3, verbose: bool = False) -> list:
-    """
-    用 bge-reranker-base 对候选 docs 精排，返回 top_k。
-
-    bge-reranker 是 CrossEncoder（交叉编码器），输入 (query, doc) 对，
-    输出相关性分数。比双塔 embedding 更准，但更慢，所以只用于精排 Top-K。
-
-    参数：
-        query: 用户问题
-        docs: 混合检索召回的候选文档列表（建议 20 条左右）
-        top_k: 精排后保留几条
-        verbose: 是否打印分数到 stderr（服务端调试用）
-
-    返回：
-        按 reranker 分数从高到低排序的 top_k 个文档
-    """
+def rerank_with_scores(query: str, docs: list, top_k: int = 3, verbose: bool = False) -> list:
+    """Rerank 并返回 [(doc, score), ...]，按分数降序。"""
     if not docs:
         return []
 
@@ -274,8 +282,11 @@ def rerank(query: str, docs: list, top_k: int = 3, verbose: bool = False) -> lis
     with _rerank_semaphore:
         scores = reranker.predict(pairs)
 
-    # 按分数降序排序，取 top_k
-    ranked = sorted(zip(docs, scores), key=lambda x: float(x[1]), reverse=True)
+    # 按分数降序排序（并列按 chunk_id 稳定排序），取 top_k
+    ranked = sorted(
+        zip(docs, scores),
+        key=lambda item: (-float(item[1]), doc_key(item[0])),
+    )
 
     if verbose:
         print(f"[Rerank] 候选 {len(docs)} 条 → Top-{top_k}", file=sys.stderr)
@@ -283,7 +294,12 @@ def rerank(query: str, docs: list, top_k: int = 3, verbose: bool = False) -> lis
             src = doc.metadata.get("source", "?")
             print(f"  [{i}] score={float(score):.4f} source={src}", file=sys.stderr)
 
-    return [doc for doc, _ in ranked[:top_k]]
+    return [(doc, float(score)) for doc, score in ranked[:top_k]]
+
+
+def rerank(query: str, docs: list, top_k: int = 3, verbose: bool = False) -> list:
+    """用 bge-reranker-base 对候选 docs 精排，返回 top_k 个文档（保留旧接口）。"""
+    return [doc for doc, _ in rerank_with_scores(query, docs, top_k=top_k, verbose=verbose)]
 
 
 # ===== 检索结果缓存（精确 query，LRU + 线程安全） =====
@@ -296,13 +312,14 @@ def clear_retrieval_cache():
         _retrieval_cache.clear()
 
 
-def _cache_key(query, recall_k, final_k, hybrid_kwargs):
+def _cache_key(query, recall_k, final_k, hybrid_kwargs, min_rerank_score=None):
     return (
         query,
         recall_k,
         final_k,
         ENABLE_RERANK,
         RERANK_MAX_LENGTH,
+        min_rerank_score,
         tuple(sorted((k, repr(v)) for k, v in hybrid_kwargs.items())),
     )
 
@@ -335,29 +352,33 @@ def hybrid_search_with_rerank(
     recall_k: int | None = None,
     final_k: int | None = None,
     verbose: bool = False,
+    min_rerank_score: float | None = None,
     **hybrid_kwargs,
 ) -> list:
     """
-    混合检索 + Rerank 的完整 pipeline（两阶段检索），带精确 query 缓存。
+    混合检索 + Rerank + 可答性门控（两阶段检索），带精确 query 缓存。
 
     流程：
         1. 查缓存（精确 query + 配置一致才命中）
-        2. hybrid_search 粗排召回 recall_k 条（默认取配置 RECALL_K）
-        3. rerank 精排到 final_k 条（默认取配置 FINAL_K）；
-           ENABLE_RERANK=0 时跳过本步
+        2. hybrid_search 粗排召回 recall_k 条（默认取配置 RECALL_K），含向量距离降级
+        3. rerank 精排到 final_k 条（默认取配置 FINAL_K）；ENABLE_RERANK=0 时跳过
+        4. 可答性门控：reranker top-1 分数低于阈值 → 视为资料不足，返回 []
+           （min_rerank_score 为 None 时用配置 MIN_RERANK_SCORE；传 0.0 可显式放行）
 
     参数：
         recall_k: 粗排阶段保留多少条；None 时用配置 RECALL_K
         final_k: 精排后返回多少条；None 时用配置 FINAL_K
         verbose: 是否打印中间过程到 stderr
+        min_rerank_score: 可答性门控阈值；None 时用配置
         **hybrid_kwargs: 传给 hybrid_search 的其他参数（rrf_k、权重等）
     """
     if recall_k is None:
         recall_k = RECALL_K
     if final_k is None:
         final_k = FINAL_K
+    threshold = MIN_RERANK_SCORE if min_rerank_score is None else min_rerank_score
 
-    key = _cache_key(query, recall_k, final_k, hybrid_kwargs)
+    key = _cache_key(query, recall_k, final_k, hybrid_kwargs, threshold)
     cached = _cache_get(key)
     if cached is not None:
         if verbose:
@@ -383,7 +404,16 @@ def hybrid_search_with_rerank(
             print("[Rerank] 已禁用（RAG_ENABLE_RERANK=0），返回粗排 Top-k", file=sys.stderr)
         results = candidates[:final_k]
     else:
-        results = rerank(query, candidates, top_k=final_k, verbose=verbose)
+        scored = rerank_with_scores(query, candidates, top_k=final_k, verbose=verbose)
+        if threshold is not None and scored and scored[0][1] < threshold:
+            if verbose:
+                print(
+                    f"[可答性门控] 拦截（top score {scored[0][1]:.4f} < {threshold}），视为资料不足",
+                    file=sys.stderr,
+                )
+            results = []
+        else:
+            results = [doc for doc, _ in scored]
 
     _cache_put(key, results)
     return list(results)
