@@ -2,11 +2,11 @@
 
 > 本文记录项目三轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化（含重新评估）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 69 个、集成测试 4 个，全部通过：
+> 全部完成后：单元测试 70 个、集成测试 4 个，共 74 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 69 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 69 deselected
+pytest -m "not integration" -q   # 70 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 70 deselected
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -654,11 +654,11 @@ except pymysql.err.OperationalError as e:
 ```bash
 # 只跑单元测试（不需要模型/数据库）
 python -m pytest -m "not integration" -q
-# 69 passed, 4 deselected
+# 70 passed, 4 deselected
 
 # 集成测试（需要本地模型与索引）
 python -m pytest -m integration -q
-# 4 passed, 69 deselected
+# 4 passed, 70 deselected
 ```
 
 ---
@@ -1123,7 +1123,80 @@ python eval/eval_e2e.py \
 
 ---
 
-## 七、剩余路线（后续）
+## 七、CI 失败排查：Windows CRLF vs Linux LF
+
+### 哪里坏了
+
+GitHub Actions 上 P1（`227e6b4`）和 P2（`dcbd064`）两个提交的 CI 都是红色，但本地
+`pytest` 全部通过。两个失败 run 都只有一条有效 annotation：
+
+```text
+Process completed with exit code 1.   (.github:48，即 pytest 步骤)
+```
+
+因为公开仓库无管理员权限，`/actions/jobs/{id}/logs` 返回 403；改用公开的
+check-runs annotations 接口确认失败发生在 `pytest` 步骤，随后在本地复现并定位。
+
+**根因**：P1 引入了 `docs_fingerprint(docs_dir)`，直接对 `docs/**/*.md` 的**原始字节**做
+SHA-256，并把结果写进 `faiss_index/index_manifest.json` 提交。但：
+
+- 本地 Windows 的 git 配置 `core.autocrlf=true`：工作区文件是 **CRLF**；
+- Linux GitHub Actions 检出同一仓库是 **LF**；
+- 同一份文档内容语义相同，但字节不同 → 指纹不同。
+
+复现结果：
+
+```text
+Windows 工作区（CRLF）指纹 == 提交的 manifest：c92107ad0bd3d4ad...
+Linux 检出（LF）重算指纹：                        2c8f27690fc6428a...
+match: False
+```
+
+所以 `tests/test_manifest.py::test_committed_manifest_matches_current_docs`
+在 Linux CI 上必然失败——**本地绿、CI 红，是环境差异而不是逻辑错**。
+
+### 怎么修
+
+在指纹计算前统一换行符（CRLF/CR → LF）再哈希：
+
+```python
+content = md_file.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+digest.update(rel_path.encode("utf-8"))
+digest.update(b"\0")
+digest.update(content)
+digest.update(b"\0")
+```
+
+同时：
+
+1. 用新算法重新生成 `faiss_index/index_manifest.json`
+   （新指纹为 `2c8f2769...`，与 Linux LF 检出一致）；
+2. 新增回归测试 `test_fingerprint_is_line_ending_agnostic`：
+   两个目录一个写 `\n` 一个写 `\r\n`，断言指纹相等；
+3. 本地 `pytest` 74 passed，推送后 GitHub Actions `completed success`。
+
+### 涉及的知识点
+
+- **CRLF / LF 与 `core.autocrlf`**：Git 可以在索引里存 LF、Windows 工作区转 CRLF；
+  Linux CI 检出却是 LF。对文本做字节级哈希/比较前，必须先规范化换行符。
+- **内容寻址指纹的规范化**：hash 的输入应该是"语义表示"而不是"存储字节"；
+  类似地，文档指纹通常会做：统一换行、统一编码（UTF-8）、排序路径、
+  必要时剔除空白差异。也可用 `.gitattributes`（`* text=auto eol=lf`）统一换行以减少差异，
+  但代码自身做规范化更稳妥（用户本地配置不可控）。
+- **CI 与本地环境一致性**：跨平台项目的测试必须考虑路径分隔符、换行符、文件排序、
+  Python 版本、依赖平台（torch CPU/GPU wheel）差异；"本地过"不等于"CI 过"。
+- **无日志时怎么查 Actions**：公开仓库无权限下载原始日志时，可以：
+  1. `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` 找失败 job 与 annotations；
+  2. 看 annotation 定位到具体 step（例如 pytest）；
+  3. 在本地构造与 CI 相同的条件复现（本例：把 docs 转成 LF 再算指纹）。
+- **回归测试写法**：把"跨平台"属性变成可执行断言（LF 与 CRLF 指纹一致），
+  而不是只修代码不加测试。
+- **Lint 提示不等于失败**：`actions/checkout@v4` / `setup-python@v5` 的
+  Node.js 20 deprecation 只是 warning，真正让 job 失败的是 pytest 退出码 1。
+
+---
+
+## 八、剩余路线（后续）
 
 1. MySQL 改 `aiomysql` / SQLAlchemy async + 连接池，去掉 `to_thread` 临时方案。
 2. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
