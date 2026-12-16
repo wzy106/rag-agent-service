@@ -88,6 +88,9 @@ class _ScriptedChatModel(BaseChatModel):
             msg = AIMessage(content=self.second_answer)
         return ChatResult(generations=[ChatGeneration(message=msg)])
 
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        return self._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
 
 def _build_agent(tool_result: str, second_answer: str = "模型凭先验编的答案"):
     search = StructuredTool.from_function(
@@ -117,6 +120,58 @@ def test_graph_still_answers_when_tool_returns_results():
     result = agent.invoke({"messages": [{"role": "user", "content": "MMR 是什么？"}]})
     assert model.calls == 2
     assert result["messages"][-1].content == "基于资料的答案"
+
+
+def test_graph_async_sufficiency_false_refuses_without_model_call():
+    import asyncio
+
+    async def check(question, context):
+        assert "FastAPI 4.0 路线图" in question
+        assert "不相关资料" in context
+        return False
+
+    search = StructuredTool.from_function(
+        func=lambda query: "不相关资料",
+        name="search_knowledge",
+        description="search knowledge",
+    )
+    model = _ScriptedChatModel()
+    agent = create_agent(
+        model,
+        tools=[search],
+        middleware=[AnswerabilityMiddleware(sufficiency_check=check)],
+        system_prompt="system",
+    )
+    result = asyncio.run(
+        agent.ainvoke({"messages": [{"role": "user", "content": "FastAPI 4.0 路线图？"}]})
+    )
+    assert model.calls == 1
+    assert result["messages"][-1].content == REFUSAL_TEXT
+
+
+def test_graph_async_sufficiency_true_allows_answer():
+    import asyncio
+
+    async def check(question, context):
+        return True
+
+    search = StructuredTool.from_function(
+        func=lambda query: "MMR 资料",
+        name="search_knowledge",
+        description="search knowledge",
+    )
+    model = _ScriptedChatModel(second_answer="资料中的答案")
+    agent = create_agent(
+        model,
+        tools=[search],
+        middleware=[AnswerabilityMiddleware(sufficiency_check=check)],
+        system_prompt="system",
+    )
+    result = asyncio.run(
+        agent.ainvoke({"messages": [{"role": "user", "content": "MMR 是什么？"}]})
+    )
+    assert model.calls == 2
+    assert result["messages"][-1].content == "资料中的答案"
 
 
 # ---------- SSE 流：middleware 注入的拒答不走 token 流，从 state 兜底 ----------

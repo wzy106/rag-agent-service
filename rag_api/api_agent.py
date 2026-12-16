@@ -31,6 +31,7 @@ from rag_core.query_rewrite import (
     clean_rewrite_output,
     content_to_text,
 )
+from rag_core.sufficiency import check_sufficiency
 
 # 找 .env
 env_path = Path(__file__).resolve().parent.parent / ".env"
@@ -57,6 +58,13 @@ QUERY_REWRITE_MODEL = os.getenv("QUERY_REWRITE_MODEL", AGENT_MODEL)
 QUERY_REWRITE_TIMEOUT = float(os.getenv("QUERY_REWRITE_TIMEOUT", "5"))
 if QUERY_REWRITE_TIMEOUT <= 0:
     raise ValueError("QUERY_REWRITE_TIMEOUT 必须大于 0")
+
+# ===== 回答层充分性检查（工具返回非空资料后的二次判断）=====
+ENABLE_SUFFICIENCY_CHECK = os.getenv("ENABLE_SUFFICIENCY_CHECK", "1").lower() not in ("0", "false", "no")
+SUFFICIENCY_MODEL = os.getenv("SUFFICIENCY_MODEL", AGENT_MODEL)
+SUFFICIENCY_TIMEOUT = float(os.getenv("SUFFICIENCY_TIMEOUT", "5"))
+if SUFFICIENCY_TIMEOUT <= 0:
+    raise ValueError("SUFFICIENCY_TIMEOUT 必须大于 0")
 REFUSAL_TEXT = "根据现有资料无法回答。"
 EMPTY_RETRIEVAL_MARKER = "知识库中没有找到相关信息"
 SYSTEM_PROMPT = (
@@ -281,27 +289,39 @@ def _chunk_text(content) -> str:
 
 
 class AnswerabilityMiddleware(AgentMiddleware):
-    """Agent 路径的确定性拒答分支。
+    """Agent 路径的确定性拒答分支 + 回答层充分性检查。
 
-    检索工具返回“知识库中没有找到相关信息。”后，直接 jump 到结束并注入固定拒答，
-    不再进入下一次模型调用——避免模型无视空结果、凭先验继续编造。
+    1. 确定性分支：检索工具返回“知识库中没有找到相关信息。”后，直接 jump 到结束并注入固定拒答，
+       不再进入下一次模型调用——避免模型无视空结果、凭先验继续编造。
+    2. 回答层充分性（可选）：工具返回了非空资料时，在生成前调用 sufficiency_check
+       判断资料是否真的足以回答；不足则同样跳转拒答。检查失败/超时 fail-open 放行。
     只看「最后一条 human 之后」的工具消息，避免历史轮次的空结果误伤新问题。
     """
 
+    def __init__(self, sufficiency_check=None):
+        super().__init__()
+        self._sufficiency_check = sufficiency_check
+
     @staticmethod
-    def _all_tool_results_empty(messages) -> bool:
+    def _latest_question_and_tools(messages) -> tuple[str, list[str]]:
         last_human = -1
         for i in range(len(messages) - 1, -1, -1):
             if getattr(messages[i], "type", None) == "human":
                 last_human = i
                 break
         if last_human < 0:
-            return False
+            return "", []
+        question = content_to_text(getattr(messages[last_human], "content", "")).strip()
         tool_texts = [
             content_to_text(getattr(msg, "content", ""))
             for msg in messages[last_human + 1:]
             if getattr(msg, "type", None) == "tool"
         ]
+        return question, tool_texts
+
+    @classmethod
+    def _all_tool_results_empty(cls, messages) -> bool:
+        _, tool_texts = cls._latest_question_and_tools(messages)
         return bool(tool_texts) and all(
             EMPTY_RETRIEVAL_MARKER in text for text in tool_texts
         )
@@ -321,7 +341,27 @@ class AnswerabilityMiddleware(AgentMiddleware):
 
     @hook_config(can_jump_to=["end"])
     async def abefore_model(self, state, runtime):
-        return self._refuse(state)
+        decision = self._refuse(state)
+        if decision is not None:
+            return decision
+        if self._sufficiency_check is None:
+            return None
+        question, tool_texts = self._latest_question_and_tools(state.get("messages", []))
+        context = "\n\n".join(text for text in tool_texts if text.strip()).strip()
+        if not question or not context:
+            return None
+        try:
+            sufficient = await self._sufficiency_check(question, context)
+        except Exception as e:
+            # fail-open：检查器故障不能阻断主回答
+            print(f"[充分性] 检查失败，放行：{type(e).__name__}: {e}")
+            return None
+        if sufficient is False:
+            return {
+                "jump_to": "end",
+                "messages": [AIMessage(content=REFUSAL_TEXT)],
+            }
+        return None
 
 
 def _state_messages(state) -> list:
@@ -531,6 +571,22 @@ async def lifespan(app: FastAPI):
         if ENABLE_QUERY_REWRITE
         else None
     )
+    sufficiency_checker = None
+    if ENABLE_SUFFICIENCY_CHECK:
+        sufficiency_llm = ChatOpenAI(
+            model=SUFFICIENCY_MODEL,
+            api_key=os.getenv("DEEPSEEK_API_KEY"),
+            base_url=os.getenv("DEEPSEEK_BASE_URL"),
+            temperature=0,
+            max_tokens=128,
+        )
+
+        async def _sufficiency_check(question: str, context: str) -> bool:
+            return await check_sufficiency(
+                sufficiency_llm, question, context, timeout=SUFFICIENCY_TIMEOUT
+            )
+
+        sufficiency_checker = _sufficiency_check
 
     # checkpointer 持久化路径：优先用 DATA_DIR（容器里由 compose 设定），
     # 否则用 rag_api/data/（本地开发），避免 DB 文件散落在源码目录
@@ -551,8 +607,9 @@ async def lifespan(app: FastAPI):
                 model,
                 tools=tools,
                 middleware=[
-                    # 检索返回空结果时直接结束并注入拒答，不让模型凭先验继续生成
-                    AnswerabilityMiddleware(),
+                    # 检索返回空结果时直接结束并注入拒答，不让模型凭先验继续生成；
+                    # 非空资料时可选做回答层充分性检查
+                    AnswerabilityMiddleware(sufficiency_check=sufficiency_checker),
                     # 消息数达到阈值时摘要压缩较早历史，只保留最近 KEEP 条
                     SummarizationMiddleware(
                         model=model,
@@ -566,7 +623,8 @@ async def lifespan(app: FastAPI):
             print(
                 f"[启动] Agent 创建完成（持久化记忆 + 护栏：recursion_limit={RECURSION_LIMIT}, "
                 f"max_tokens={MAX_TOKENS}, 历史 {HISTORY_TRIGGER_MESSAGES} 条触发摘要、保留 {HISTORY_KEEP_MESSAGES} 条, "
-                f"query_rewrite={'on' if ENABLE_QUERY_REWRITE else 'off'}）"
+                f"query_rewrite={'on' if ENABLE_QUERY_REWRITE else 'off'}, "
+                f"sufficiency_check={'on' if ENABLE_SUFFICIENCY_CHECK else 'off'}）"
             )
 
             await asyncio.to_thread(ensure_table)

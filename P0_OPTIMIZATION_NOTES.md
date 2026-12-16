@@ -1,13 +1,13 @@
-# P0–P3 优化笔记：从「能跑」到「有依据地调优」
+# P0–P4 优化笔记：从「能跑」到「有依据地调优」
 
-> 本文记录项目四轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
-> P3 Agent 路径拒答 + 多轮 query rewrite + 多轮评估（含重新评估）。
+> 本文记录项目五轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
+> P3 Agent 路径拒答 + 多轮 query rewrite + 多轮评估、P4 Agent 全链路评估 + 回答层充分性。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 87 个、集成测试 4 个，共 91 个全部通过：
+> 全部完成后：单元测试 101 个、集成测试 4 个，共 105 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 87 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 87 deselected
+pytest -m "not integration" -q   # 101 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 101 deselected
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -655,11 +655,11 @@ except pymysql.err.OperationalError as e:
 ```bash
 # 只跑单元测试（不需要模型/数据库）
 python -m pytest -m "not integration" -q
-# 87 passed, 4 deselected
+# 101 passed, 4 deselected
 
 # 集成测试（需要本地模型与索引）
 python -m pytest -m integration -q
-# 4 passed, 87 deselected
+# 4 passed, 101 deselected
 ```
 
 ---
@@ -1416,14 +1416,119 @@ python eval/eval_multiturn.py \
 
 ---
 
-## 九、剩余路线（后续）
+## 九、P4：Agent 全链路评估 + 回答层充分性
 
-1. MySQL 改 `aiomysql` / SQLAlchemy async + 连接池，去掉 `to_thread` 临时方案。
-2. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
-3. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
-4. 完整指标（Prometheus）/链路追踪（OpenTelemetry）；结构化 JSON 日志。
-5. 配置统一到 `pydantic-settings`；依赖锁定 lockfile；CI 增加 lint/类型检查与评估回归门禁。
-6. 检索质量路线：父子文档检索、chunk 参数、reranker ONNX/int8 加速；对残余 hard 负样本增加回答层充分性检查（非空但资料不足）；Agent 全链路自动化评估（工具选择 + 多轮 + 拒答）。
-7. 多轮评估集扩充（人工标注/独立模型生成，增加指代多样性与多轮轮数）与改写延迟/成本评估。
-8. SSE 协议升级：`token / tool / citation / done / error` 事件类型 + 引用来源下发。
-9. 前端 `client.html` 修复（鉴权、thread_id、SSE 解析），反馈收集接口。
+P3 之后还剩两个验证/质量缺口：
+
+1. 评估覆盖：e2e 只测直接 RAG 链路，多轮只测检索命中，Agent 拒答只有假模型测试 + 人工冒烟；
+2. 残余 hard 负样本：P2 已经看到 2 条负样本通过了 reranker 门控（`FastAPI 4.0 路线图` 0.831、`RAGAS 0.3 faithfulness` 0.632），
+   非空但资料不足时目前只靠 system prompt（概率性约束），缺一层「资料是否真的能回答」的判断。
+
+### 9.1 回答层充分性检查（LLM-as-checker）
+
+#### 怎么修
+
+1. 新建 `rag_core/sufficiency.py`：
+   - `SUFFICIENCY_SYSTEM_PROMPT`：判决标准写清楚——资料含关键事实 → `sufficient=true`；只主题相关/缺少所需具体信息/对象版本不同/资料矛盾 → `false`；不确定判 false；
+   - `build_sufficiency_messages(question, context)`：context 截断到 4000 字；
+   - `parse_sufficiency_output(content, default=True)`：支持 JSON/fenced JSON/字符串 bool，解析失败返回 `default=True`（fail-open）；
+   - `check_sufficiency(llm, question, context, timeout)`：`asyncio.wait_for(llm.ainvoke(...))`。
+2. 扩展 `AnswerabilityMiddleware`：
+   - 构造参数 `sufficiency_check=None`（无检查器时行为不变）；
+   - `before_model`（同步）只做确定性空结果拒答；
+   - `abefore_model`（异步，线上 `ainvoke`/`astream` 走这里）：
+     1) 先判空结果（复用 `_all_tool_results_empty`）→ 直接拒答；
+     2) 非空资料 + 有 checker → 取 `_latest_question_and_tools()` 的问题与当前轮工具文本，调用 `await sufficiency_check(question, context)`；
+     3) `False` → 同样返回 `{"jump_to":"end","messages":[AIMessage(REFUSAL_TEXT)]}`（不进入模型生成）；
+     4) 抛异常/超时 → 打印日志并 **fail-open** 放行（检查器故障不能阻断主流程）。
+3. `api_agent.py` 启动时按 `ENABLE_SUFFICIENCY_CHECK`（默认 1）创建 `SUFFICIENCY_MODEL` 的 ChatOpenAI（max_tokens=128，temperature=0），
+   组装 `_sufficiency_check` 闭包注入 middleware；超时 `SUFFICIENCY_TIMEOUT=5`；启动日志打印开关状态。
+4. `mcp_rag_server.py` 的工具输出改为 `[source#chunk_id]`：一方面给 Agent 全链路评估解析检索命中/来源，另一方面为后续引用下发铺路。
+
+#### 涉及的知识点
+
+- **分层护栏**：确定性（空结果 jump）→ 语义级（LLM 充分性检查）→ 生成约束（system prompt）→ 离线 judge；
+  成本/可靠性从低到高逐层过滤，越靠前越便宜、越确定。
+- **LLM-as-checker 的代价**：每次工具返回非空资料都多一次 LLM 调用（延迟/费用），所以放在门控之后而非每请求；
+  必须显式超时（5s）并 fail-open，避免检查器成为新的可用性单点。
+- **输出解析的健壮性**：LLM 输出可能是 fenced JSON、带解释文本、字段是字符串 `"false"`；
+  解析失败要回退默认值（这里 true），不能因为格式问题误拒答。
+- **为什么不在直接 RAG 链路强制**：直接 RAG 的 e2e 指标与 Agent 路径解耦；本轮把检查放在 Agent middleware，
+  等 `eval_agent.py` 跑出结果后再对比开/关的接受率与拒答准确率。
+- **口径诚实**：离线 prompt 抽查遇到 API 402（余额不足），只拿到部分样本：60 条正样本中 57 条成功返回，
+  49 条 `sufficient`、8 条 `insufficient`（13.3% 潜在拒答）；hard 负样本只有前 2 条成功且均判 `insufficient`。
+  样本偏向 + 余额阻塞 → **尚未校准完成**，README 已明确标注。
+
+### 9.2 Agent 全链路评估脚本
+
+#### 设计（`eval/eval_agent.py`）
+
+1. 真实组件：`McpSessionManager` 启动 `mcp_rag_server.py`（stdio）→ 加载工具；
+   `create_agent` 挂载 `AnswerabilityMiddleware` + `InMemorySaver` + 真实 DeepSeek 模型；复用线上 `SYSTEM_PROMPT`。
+2. 三组样本：
+   - 单轮正样本（默认 20，来自 v3 gold）；
+   - 单轮负样本（easy 默认 10、hard 默认 20）；
+   - 多轮样本（默认 10，来自 `multiturn_test_set_v1.json`）。
+3. 多轮怎么跑：
+   - 用 `agent.aupdate_state(config, {"messages":[HumanMessage..., AIMessage...]})` 预置 history；
+   - 调线上同一个 `resolve_query(agent, rewriter_model, config, followup)` 得到改写查询；
+   - 再用改写后的查询 `agent.ainvoke`，保证测到「改写 + Agent 检索 + 回答」整条链路。
+4. 指标：
+   - 正样本：`tool_called`、从 ToolMessage 的 `[source#chunk_id]` 解析的 `retrieval_hit`、`refused`/`answered`、judge 的 `faithful/relevant`（复用 `eval_e2e.JUDGE_PROMPT`）；
+   - 负样本：`refused`、`refusal_correct`、`empty_retrieval`、`tool_called`；
+   - 多轮：`rewrite_changed`、`retrieval_hit`、`tool_called`、`answered/refused`、`relevant/faithful`；
+   - 所有比例给 Wilson CI；支持 `--no-sufficiency` / `--no-rewrite` 消融。
+5. 纯函数测试：`tests/test_agent_eval_helpers.py` 测工具引用解析、最终回答提取、当前轮工具提取、拒答判定、Wilson 速率。
+
+#### 当前验证状态（诚实记录）
+
+- 单元：101 passed，4 integration deselected（新增 `test_sufficiency.py` 7 个 + 图异步充分性 2 个 + eval helpers 5 个）。
+- `eval_agent.py --help` 可加载；用 1 条正样本做了接线冒烟：MCP/Agent 启动成功、单条结果落盘、API 402 错误被记录为 row error 而不是脚本崩溃。
+- **完整 Agent 全链路评估（约 60 条）尚未产出**：DeepSeek 账户返回
+  `402 Insufficient Balance`。余额恢复后运行：
+  ```bash
+  python eval/eval_agent.py \
+    --positives 20 --negatives-easy 10 --negatives-hard 20 --multiturn 10 \
+    --seed 42 --jsonl eval/output/agent_eval_v1.jsonl \
+    --summary eval/output/agent_eval_v1_summary.json
+  ```
+  并建议再跑 `--no-sufficiency` 与 `--no-rewrite` 做消融对比（注意双倍 API 成本）。
+
+### 9.3 涉及知识点（评估工程）
+
+- **全链路 vs 组件级评估**：直接 RAG e2e 隔离生成质量；检索评估隔离检索；Agent 评估需要真实工具选择/循环，三者不可互替。
+- **多轮状态预置**：`InMemorySaver` + `aupdate_state` 可以在不真跑前几轮 LLM 的情况下构造多轮上下文，
+  适合可控评估；注意每个样本用独立 `thread_id`，否则状态串台。
+- **工具输出可机读**：`[source#chunk_id]` 让离线评估能从 ToolMessage 反解检索命中，不必再跑一遍检索。
+- **API 故障的记录方式**：生产路径 fail-open；评估路径把错误写进 row 的 `error` 字段并计数，避免把 API 故障伪装成模型拒答。
+- **Wilson CI 与样本量**：默认 20 正样本的 95% CI 很宽；脚本是基线，正式结论需要扩大样本或人工标注集。
+- **成本控制**：sufficiency 与 rewrite 都是额外 LLM 调用；`--no-sufficiency` / `--no-rewrite` 开关与失败 fallback 是必要设计。
+
+### 9.4 本轮修改清单
+
+| 文件 | 修改内容 |
+|---|---|
+| `rag_core/sufficiency.py` | 充分性 prompt、消息构造、健壮 JSON 解析、超时检查 |
+| `rag_api/api_agent.py` | `AnswerabilityMiddleware(sufficiency_check=...)` 异步拦截 + fail-open；sufficiency 模型/环境变量；启动日志 |
+| `mcp_test/mcp_rag_server.py` | 工具输出改为 `[source#chunk_id]` |
+| `eval/eval_agent.py` | 真实 MCP + Agent 全链路评估脚本（正/负/多轮、多轮 rewrite、judge、Wilson CI、消融开关） |
+| `tests/test_sufficiency.py` | 充分性解析/调用/middleware false/true/fail-open/空结果短路（7 个） |
+| `tests/test_agent_refusal.py` | 异步 graph 充分性 false 拒答 / true 放行（2 个） |
+| `tests/test_agent_eval_helpers.py` | 评测脚本纯函数（5 个） |
+| `.env.example` / `README.md` | 新环境变量、功能/架构/已知不足与评估章节、402 状态说明 |
+
+---
+
+## 十、剩余路线（后续）
+
+1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--no-sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
+2. MySQL 改 `aiomysql` / SQLAlchemy async + 连接池，去掉 `to_thread` 临时方案。
+3. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
+4. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
+5. 完整指标（Prometheus）/链路追踪（OpenTelemetry）；结构化 JSON 日志。
+6. 配置统一到 `pydantic-settings`；依赖锁定 lockfile；CI 增加 lint/类型检查与评估回归门禁。
+7. 检索质量路线：父子文档检索、chunk 参数、reranker ONNX/int8 加速；
+   残余 hard 负样本的回答层充分性检查阈值/样本校准（当前 prompt 未完全标定）。
+8. 多轮评估集扩充（人工标注/独立模型生成，增加指代多样性与多轮轮数）与改写延迟/成本评估。
+9. SSE 协议升级：`token / tool / citation / done / error` 事件类型 + 引用来源下发。
+10. 前端 `client.html` 修复（鉴权、thread_id、SSE 解析），反馈收集接口。

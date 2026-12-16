@@ -30,6 +30,8 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
                             ↓
             工具返回空 → AnswerabilityMiddleware jump_to=end 固定拒答
                             ↓ 有资料
+            回答层充分性检查（LLM checker；false → 拒答，失败/超时 fail-open）
+                            ↓ 充分
                         DeepSeek 生成回答（资料不足时按 system prompt 拒答）
     ↓ SSE 流式返回
 客户端
@@ -76,7 +78,8 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **检索可配置**：候选数 `RAG_RECALL_K`（默认 20）、返回数 `RAG_FINAL_K`（默认 5）、可答性阈值 `RAG_MIN_RERANK_SCORE`（默认 0.45）、精排截断 `RAG_RERANK_MAX_LENGTH`、精排开关 `RAG_ENABLE_RERANK`、并发 `RAG_RERANK_CONCURRENCY`、缓存 `RAG_RETRIEVAL_CACHE_SIZE`
 - **SSE 流式输出**：逐 token 返回；按 chunk 语义过滤 ToolMessage / tool_call_chunks，直接回答也能真正流式（不依赖“是否调用过工具”的布尔状态机）
 - **多轮 query rewrite**：有历史时把指代/省略追问改写成独立检索查询（`ENABLE_QUERY_REWRITE`，默认开；首轮跳过、超时/失败回退原问题）；MySQL 展示层仍保存用户原话
-- **Agent 路径拒答**：`AnswerabilityMiddleware` 在检索工具返回空结果时 `jump_to=end` 直接注入「根据现有资料无法回答。」，不再调用模型；系统提示同时约束“资料不足不得凭先验回答”；流式从最终状态兜底取拒答
+- **Agent 路径拒答**：`AnswerabilityMiddleware` 在检索工具返回空结果时 `jump_to=end` 直接注入「根据现有资料无法回答。」，不再调用模型；工具返回非空资料时可用 LLM 充分性检查（`ENABLE_SUFFICIENCY_CHECK`，失败 fail-open）再拦一道；系统提示同时约束“资料不足不得凭先验回答”；流式从最终状态兜底取拒答
+- **MCP 工具输出带 chunk_id**：返回 `[source#chunk_id]`，便于 Agent 全链路评估解析检索命中与后续引用下发
 - **MySQL 展示层**：对话历史按「租户 + thread_id」持久化，`/history` 只能查到自己租户的记录
 - **Agent 护栏**：`recursion_limit`（默认 10）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸
 - **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
@@ -287,6 +290,9 @@ RATE_LIMIT_PER_MINUTE=20
 | `ENABLE_QUERY_REWRITE` | `1` | 置 `0` 关闭多轮 query rewrite（无历史/首轮自动跳过） |
 | `QUERY_REWRITE_MODEL` | 复用 `AGENT_MODEL` | 查询改写模型 |
 | `QUERY_REWRITE_TIMEOUT` | `5` | 查询改写超时（秒），超时回退原问题 |
+| `ENABLE_SUFFICIENCY_CHECK` | `1` | 置 `0` 关闭回答层充分性检查（工具返回资料后二次判断） |
+| `SUFFICIENCY_MODEL` | 复用 `AGENT_MODEL` | 充分性检查模型 |
+| `SUFFICIENCY_TIMEOUT` | `5` | 充分性检查超时（秒），超时/报错 fail-open 放行 |
 | `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数（越大越准越慢） |
 | `RAG_FINAL_K` | `5` | 精排后返回条数（漏斗实验：3→5 使 chunk any +9.0pp） |
 | `RAG_MIN_RERANK_SCORE` | `0.45` | 可答性门控：reranker top-1 分数低于此值视为资料不足；`off` 关闭 |
@@ -329,7 +335,8 @@ pytest                        # 全部
 | 单元（`test_search_cache.py`） | 检索缓存命中/LRU、Reranker 并发单例加载、Rerank 并发上限、可答性门控接收/拦截与阈值解析 | 否 |
 | 单元（`test_stream.py` / `test_health.py`） | SSE 过滤与渐进产出、输入校验、MySQL 合并写入、MCP session 重建、健康/就绪探针、请求 ID | 否 |
 | 单元（`test_query_rewrite.py` / `test_query_rewrite_api.py`） | 历史格式化/改写消息构造/输出清洗；多轮改写生效、首轮跳过、失败回退、流式使用改写、DB 存原话 | 否 |
-| 单元（`test_agent_refusal.py`） | middleware 空检索拒答、历史轮次不误伤、真实 `create_agent` 图跳转（假模型只调 1 次）、非空结果正常作答、流式从 state 兜底拒答 | 否 |
+| 单元（`test_agent_refusal.py`） | middleware 空检索拒答、历史轮次不误伤、真实 `create_agent` 图跳转（假模型只调 1 次）、非空结果正常作答、流式从 state 兜底拒答、异步充分性拦截/fail-open | 否 |
+| 单元（`test_sufficiency.py` / `test_agent_eval_helpers.py`） | 充分性 prompt 构造、JSON 解析与默认值、checker 调用、评估脚本的工具引用/最终回答/拒答判定/Wilson 速率计算 | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
@@ -415,7 +422,7 @@ pytest                        # 全部
 - 在这个自建语料 + 自生成问题的设定里，生成层几乎不编造；**主要瓶颈仍是检索**：17/60 的回答在检索未命中 gold 的情况下生成（可能是命中了近重复/等价 chunk，而 gold 标签没覆盖），faithfulness ≠ correctness。
 - 门控是“宁可少答也不乱答”的显式取舍：正样本接受率 90.3%，被拒绝的正样本里只有 9/26 在 `k=5` 时本可命中 gold。
 - 100% 是上界，不是普适结论：judge 默认与回答模型同为 DeepSeek，存在自评偏好；需要换 judge 模型并人工抽查。
-- 端到端评估是直接 RAG 链路，不包含 MCP 工具选择、多轮改写和 Agent 循环；多轮改写另有下方 `eval_multiturn.py` 评估，Agent 路径拒答有 middleware 单测 + 真实模型/ MCP 手工冒烟，但 Agent 全链路尚未自动化评估。
+- 端到端评估是直接 RAG 链路，不包含 MCP 工具选择、多轮改写和 Agent 循环；多轮改写另有下方 `eval_multiturn.py` 评估，Agent 路径拒答有 middleware 单测 + 真实模型/MCP 手工冒烟，Agent 全链路自动化评估脚本 `eval_agent.py` 已实现（见下方）。
 
 **延迟（本机 CPU，本次空闲时段实测）**：检索 P50 2.0s / P95 2.5s；生成 P50 0.45s；judge P50 0.64s。检索仍是主要延迟来源（Reranker）；`final_k` 3→5 不增加 rerank 推理次数（仍只对 20 个候选打分一次）。
 
@@ -450,6 +457,23 @@ pytest                        # 全部
 >   --test-set eval/multiturn_test_set_v1.json \
 >   --jsonl eval/output/multiturn_v1.jsonl \
 >   --summary eval/output/multiturn_v1_summary.json
+> ```
+
+### Agent 全链路评估（`eval/eval_agent.py`）
+
+之前的端到端评估是「直接 RAG 链路」；`eval/eval_agent.py` 改为跑**真实 MCP + Agent + middleware + 多轮 rewrite**，覆盖：
+
+- **单轮正样本**（默认 20）：`tool_called`、从 ToolMessage 的 `[source#chunk_id]` 解析出的 `retrieval_hit`、`refused`/`answered`、LLM judge `faithful/relevant`；
+- **单轮负样本**（easy 10 + hard 20）：`refused`、`refusal_correct`、空检索比例、工具调用率；
+- **多轮样本**（默认 10，来自 `multiturn_test_set_v1.json`）：用 `InMemorySaver` + `aupdate_state` 预置 history，再走 `resolve_query` 改写进入 Agent，统计改写变化/命中/回答/拒答；
+- 支持 `--no-sufficiency`、`--no-rewrite` 做消融；输出逐条 JSONL + 汇总 JSON（Wilson CI）。
+
+> 当前状态：已在 1 条样本上完成接线冒烟（能正常启动 MCP/Agent 并记录单条结果）；完整的 60 条评估**尚未产出**——本轮调用 DeepSeek 时返回 `402 Insufficient Balance`（余额耗尽）。余额恢复后执行：
+> ```bash
+> python eval/eval_agent.py \
+>   --positives 20 --negatives-easy 10 --negatives-hard 20 --multiturn 10 \
+>   --seed 42 --jsonl eval/output/agent_eval_v1.jsonl \
+>   --summary eval/output/agent_eval_v1_summary.json
 > ```
 
 ## 测试集自动生成
@@ -574,7 +598,8 @@ python eval/analyze_rerank.py \
 | **final_k 5** | **漏斗实验：候选@20 77.9% → final@3 59.9% → final@5 68.9%（无门控）；rerank 已打分，多返回几条几乎不增计算成本** |
 | **Rerank 并发上限** | **CPU 推理线程过多会互相抢核，排队反而更快** |
 | **健康探针分开** | **存活（liveness）看进程，就绪（readiness）看核心依赖；MySQL/Redis 非核心不阻断流量** |
-| **Agent 路径拒答** | **工具空结果时 middleware `jump_to=end` 注入固定拒答，确定性地阻止模型凭先验编造；非空但不足由 system prompt 约束** |
+| **Agent 路径拒答** | **工具空结果时 middleware `jump_to=end` 注入固定拒答；非空资料再过 LLM 充分性检查（fail-open）；非空但不足由 system prompt 约束** |
+| **回答层充分性** | **reranker 分数门控后仍可能放过 near-domain 资料；生成前用 LLM-as-checker 判资料是否包含关键事实，失败不阻断主流程** |
 | **多轮 query rewrite** | **指代/省略改写后才能检索命中（raw 37.5%→改写 85.0%）；有历史才触发、失败回退原问题；线上与评估共用 prompt** |
 | **开发期 volume 挂载** | **改代码不用 rebuild，迭代秒级** |
 | Docker 多阶段构建 | 镜像从 3.51 GB 降到 2.42 GB |
@@ -588,7 +613,8 @@ python eval/analyze_rerank.py \
 - 两级门控只 gate 检索，不 gate 生成：返回空时工具说“没有找到”，Agent 仍可能靠先验继续生成；真正拒答需要 graph 分支或回答层充分性检查。
 - 第一级距离阈值只看向量 top-1，且在 BM25/RRF 之前判断；关键词强相关但向量距离大的 query 会被提前拒绝。
 - 可答性阈值是在 267 正 + 45 负的同分布测试集上标定的（负样本量小）；换语料/换 reranker 需要重新标定。
-- 端到端评估是直接 RAG 链路（检索 + 生成 + judge）；多轮改写有独立检索命中评估（40 条、同模型生成），但 Agent 全链路（工具选择 + 多轮 + 拒答）仍缺自动化评估。
+- 端到端评估是直接 RAG 链路（检索 + 生成 + judge）；Agent 全链路评估脚本 `eval_agent.py` 已实现并通过接线冒烟，但本轮因 DeepSeek 余额耗尽（402）未产出完整结果；`sufficiency` prompt 的离线初步抽查也只跑了 57/60 正样本（8 条被判定不足）和 2/2 hard 负样本（均判不足），尚未完成校准。
+- 回答层充分性检查默认开启（`ENABLE_SUFFICIENCY_CHECK=1`），每次工具返回非空资料都会多一次 LLM 调用；检查失败/超时 fail-open 放行。若余额/延迟敏感可置 0 关闭。
 - 多轮 rewrite 每轮有历史时多一次 LLM 调用（首轮跳过）；改写后的查询进入 LangGraph 记忆，MySQL 展示层保存用户原话——两层内容可能不完全一致。
 - 多轮评估集 40 条由 LLM 基于同一知识库生成，存在自产自测/生成偏置；改写与评估同用 DeepSeek，外部效度有限。
 - LLM-as-judge 默认与回答模型同为 DeepSeek，存在自评偏好；可通过 `JUDGE_*` 环境变量换模型，并人工抽查校准。

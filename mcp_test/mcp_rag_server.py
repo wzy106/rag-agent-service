@@ -74,7 +74,8 @@ async def search_knowledge(query: str) -> str:
         return "知识库中没有找到相关信息。"
 
     return "\n\n".join(
-        f"[{doc.metadata['source']}]\n{doc.page_content}" for doc in results
+        f"[{doc.metadata['source']}#{doc.metadata.get('chunk_id', '')}]\n{doc.page_content}"
+        for doc in results
     )
 
 
