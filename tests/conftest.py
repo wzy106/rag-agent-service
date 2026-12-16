@@ -74,12 +74,10 @@ class _FakeRedis:
     def __init__(self):
         self.counts = {}
 
-    def incr(self, key):
+    async def eval(self, script, numkeys, key, *args):
         self.counts[key] = self.counts.get(key, 0) + 1
-        return self.counts[key]
-
-    def expire(self, key, ttl):
-        pass
+        ttl = int(args[0]) if args else 60
+        return [self.counts[key], ttl]
 
 
 @pytest.fixture

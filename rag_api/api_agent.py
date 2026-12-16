@@ -5,18 +5,21 @@ import hmac
 import hashlib
 import asyncio
 import pymysql
-import redis
+from redis import asyncio as aioredis
+from redis.exceptions import RedisError
 from typing import Annotated
 from datetime import timedelta
 from pathlib import Path
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi import FastAPI, HTTPException, Header, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, StringConstraints
 from langchain.agents import create_agent
+from langchain.agents.middleware import SummarizationMiddleware
 from langchain_openai import ChatOpenAI
+from langchain_core.tools import StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.tools import load_mcp_tools
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -28,13 +31,41 @@ load_dotenv(env_path)
 # ===== 护栏配置 =====
 RECURSION_LIMIT = 10
 MAX_TOKENS = 2000
+MAX_MESSAGE_CHARS = int(os.getenv("MAX_MESSAGE_CHARS", "8000"))
+
+# 记忆窗口：消息数达到 TRIGGER 时把较早历史摘要压缩，只保留最近 KEEP 条，
+# 避免多轮对话把完整历史无限带入模型（token/延迟/checkpoints.db 持续增长）。
+HISTORY_TRIGGER_MESSAGES = int(os.getenv("HISTORY_TRIGGER_MESSAGES", "20"))
+HISTORY_KEEP_MESSAGES = int(os.getenv("HISTORY_KEEP_MESSAGES", "10"))
+if HISTORY_KEEP_MESSAGES >= HISTORY_TRIGGER_MESSAGES:
+    raise ValueError("HISTORY_KEEP_MESSAGES 必须小于 HISTORY_TRIGGER_MESSAGES")
 
 # ===== API Key 鉴权（认证 + 租户识别）=====
 # 支持逗号分隔的多个 key：每个 key 是一个独立租户（principal）。
 # 只有一个 key 时，所有持有者属于同一租户——真正的多租户隔离需要一 key 一人。
-# 未配置 API_KEYS 时回退到单个 API_KEY（向后兼容）。
-_RAW_KEYS = os.getenv("API_KEYS") or os.getenv("API_KEY", "dev-key-change-me")
-_API_KEYS = [k.strip() for k in _RAW_KEYS.split(",") if k.strip()]
+# 未配置 API_KEYS 时回退到单个 API_KEY；
+# 开发环境允许用公开默认 key 启动，生产环境必须显式配置（fail-closed）。
+DEFAULT_API_KEY = "dev-key-change-me"
+_APP_ENV = os.getenv("APP_ENV", "development").lower()
+_ALLOW_INSECURE_DEFAULTS = _APP_ENV in ("dev", "development", "test")
+
+
+def _load_api_keys() -> list[str]:
+    raw = os.getenv("API_KEYS") or os.getenv("API_KEY")
+    if not raw:
+        if not _ALLOW_INSECURE_DEFAULTS:
+            raise RuntimeError("生产环境必须显式配置 API_KEY 或 API_KEYS")
+        raw = DEFAULT_API_KEY
+        print("[启动] 警告：未配置 API_KEY，使用开发默认 key（仅限本地开发）")
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    if not keys:
+        raise RuntimeError("API_KEY / API_KEYS 不能为空")
+    if not _ALLOW_INSECURE_DEFAULTS and DEFAULT_API_KEY in keys:
+        raise RuntimeError("生产环境禁止使用默认 API key（dev-key-change-me）")
+    return keys
+
+
+_API_KEYS = _load_api_keys()
 
 def principal_of(token: str) -> str:
     """把 API key 映射成稳定的、不含密钥本身的租户 id（用于隔离各租户数据）。"""
@@ -66,13 +97,27 @@ async def verify_key(authorization: str = Header(default="")) -> str:
 
 # ===== Redis 限流 =====
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "20"))
+RATE_LIMIT_WINDOW_SECONDS = 60
+
+# INCR 与 EXPIRE 必须是原子操作：若进程在两条命令之间崩溃，key 会没有 TTL，
+# 计数只增不减，该租户会被永久限流。Lua 脚本在 Redis 单线程里整体执行。
+# 返回 {当前计数, 剩余 TTL 秒}；TTL < 0 说明历史脏 key 丢了过期时间，这里补上。
+_RATE_LIMIT_LUA = """
+local current = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+if current == 1 or ttl < 0 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+    ttl = tonumber(ARGV[1])
+end
+return {current, ttl}
+"""
 
 _redis_client = None
 
 def _get_redis():
     global _redis_client
     if _redis_client is None:
-        _redis_client = redis.Redis(
+        _redis_client = aioredis.Redis(
             host=os.getenv("REDIS_HOST", "localhost"),
             port=int(os.getenv("REDIS_PORT", "6379")),
             decode_responses=True,
@@ -81,26 +126,38 @@ def _get_redis():
         )
     return _redis_client
 
-def rate_limit(principal: str):
+async def _close_redis():
+    global _redis_client
+    if _redis_client is not None:
+        try:
+            await _redis_client.aclose()
+        except Exception as e:
+            print(f"[关闭] Redis 连接关闭失败：{type(e).__name__}: {e}")
+        _redis_client = None
+
+async def rate_limit(principal: str):
     """固定窗口限流：每分钟最多 RATE_LIMIT_PER_MINUTE 次，按租户（API key）计。
 
-    Redis 不可用时放行（fail-open）——限流是保护措施，不能让它挂掉主流程。
+    异步客户端 + Lua 原子脚本（避免阻塞事件循环，也避免 incr/expire 非原子
+    导致 key 永久无 TTL）。Redis 不可用时放行（fail-open）——限流是保护措施，
+    不能让它挂掉主流程。
     """
     try:
         r = _get_redis()
         redis_key = f"rate:{principal}"
-        current = r.incr(redis_key)
-        if current == 1:
-            r.expire(redis_key, 60)
-        if current > RATE_LIMIT_PER_MINUTE:
+        current, ttl = await r.eval(
+            _RATE_LIMIT_LUA, 1, redis_key, RATE_LIMIT_WINDOW_SECONDS
+        )
+        if int(current) > RATE_LIMIT_PER_MINUTE:
             raise HTTPException(
                 status_code=429,
                 detail=f"请求过于频繁，每分钟最多 {RATE_LIMIT_PER_MINUTE} 次，请稍后再试",
+                headers={"Retry-After": str(max(int(ttl), 1))},
             )
     except HTTPException:
         # 限流本身触发，正常抛出
         raise
-    except redis.RedisError as e:
+    except RedisError as e:
         # Redis 挂了：放行，只打日志
         print(f"[限流] Redis 不可用，放行：{type(e).__name__}: {e}")
 
@@ -123,6 +180,7 @@ def friendly_error(e: Exception) -> str:
 
 # ===== MySQL 对话历史（展示层） =====
 def _connect():
+    # 所有超时都要设：MySQL 挂起时不能让请求线程/事件循环无限等待
     return pymysql.connect(
         host=os.getenv("MYSQL_HOST", "localhost"),
         port=int(os.getenv("MYSQL_PORT", "3306")),
@@ -130,19 +188,28 @@ def _connect():
         password=os.getenv("MYSQL_PASSWORD", "root123"),
         database=os.getenv("MYSQL_DATABASE", "agent"),
         charset="utf8mb4",
+        connect_timeout=5,
+        read_timeout=10,
+        write_timeout=10,
     )
 
-def save_conversation(owner: str, thread_id: str, role: str, content: str):
+def save_exchange(owner: str, thread_id: str, user_message: str, ai_message: str):
+    """一轮问答的 human + ai 两条记录合并成一次连接、一个事务、一条多行 INSERT。"""
     conn = _connect()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO conversations (owner, thread_id, role, content) VALUES (%s, %s, %s, %s)",
-                (owner, thread_id, role, content)
+                "INSERT INTO conversations (owner, thread_id, role, content) "
+                "VALUES (%s, %s, %s, %s), (%s, %s, %s, %s)",
+                (owner, thread_id, "human", user_message,
+                 owner, thread_id, "ai", ai_message),
             )
         conn.commit()
     finally:
         conn.close()
+
+# MySQL 错误码 1060/1061：Duplicate column / Duplicate key name（老库补列时幂等忽略）
+_MYSQL_DUP_DDL_ERRORS = {1060, 1061}
 
 def ensure_table():
     conn = _connect()
@@ -159,21 +226,141 @@ def ensure_table():
                     INDEX idx_owner_thread (owner, thread_id)
                 )
             """)
-            # 老库补 owner 列（幂等：列/索引已存在时报 1060/1061，忽略）
+            # 老库补 owner 列/索引：只忽略「列或索引已存在」，其他错误必须暴露
             for ddl in (
                 "ALTER TABLE conversations ADD COLUMN owner VARCHAR(32) NOT NULL DEFAULT ''",
                 "ALTER TABLE conversations ADD INDEX idx_owner_thread (owner, thread_id)",
             ):
                 try:
                     cur.execute(ddl)
-                except pymysql.err.OperationalError:
-                    pass
+                except pymysql.err.OperationalError as e:
+                    if e.args and e.args[0] in _MYSQL_DUP_DDL_ERRORS:
+                        continue
+                    raise
         conn.commit()
     finally:
         conn.close()
 
 # 全局 agent
 agent = None
+
+# ===== 消息内容归一化（str / content blocks 两种形态）=====
+def _chunk_text(content) -> str:
+    """把消息 content 归一化为纯文本；兼容字符串和 content blocks 列表。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+async def iter_answer_text(agent, message: str, config: dict):
+    """把 agent.astream 的消息流过滤成纯回答文本流。
+
+    - 跳过 ToolMessage（检索结果不是给用户看的）
+    - 跳过带 tool_call_chunks 的 AI chunk（工具调用参数增量，不是回答）
+    - 其余 AI 文本立即产出：不依赖"是否调用过工具"的布尔状态机，
+      因此直接回答也能真正逐 token 流式，工具调用前的说明文字也不会被丢弃
+    """
+    async for msg_chunk, _metadata in agent.astream(
+        {"messages": [{"role": "user", "content": message}]},
+        config=config,
+        stream_mode="messages",
+    ):
+        if getattr(msg_chunk, "type", None) == "tool":
+            continue
+        if getattr(msg_chunk, "tool_call_chunks", None):
+            continue
+        text = _chunk_text(getattr(msg_chunk, "content", ""))
+        if text:
+            yield text
+
+
+# ===== MCP session 管理（常驻 + 故障自动重建）=====
+class McpSessionManager:
+    """管理常驻 MCP stdio session。
+
+    MCP stdio 子进程一旦退出或读超时，旧 session 里的工具全部失效；只在
+    lifespan 建一次 session 的话，之后所有请求都会 500 直到重启服务。
+    这里让工具调用走代理：调用失败时重建 session 并重试一次。
+    """
+
+    def __init__(self, client: MultiServerMCPClient, server_name: str = "rag"):
+        self._client = client
+        self._server_name = server_name
+        self._session_cm = None
+        self._session = None
+        self._tools: dict[str, object] = {}
+        self._lock = asyncio.Lock()
+
+    async def _open(self):
+        self._session_cm = self._client.session(self._server_name)
+        self._session = await self._session_cm.__aenter__()
+        tools = await load_mcp_tools(self._session)
+        self._tools = {tool.name: tool for tool in tools}
+
+    async def _close(self):
+        cm, self._session_cm = self._session_cm, None
+        self._session = None
+        if cm is None:
+            return
+        try:
+            await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=5)
+        except Exception:
+            # 子进程可能已经死了，关闭失败不影响后续重建
+            pass
+
+    async def start(self):
+        await self._open()
+
+    async def reconnect(self):
+        async with self._lock:
+            await self._close()
+            await self._open()
+
+    async def close(self):
+        async with self._lock:
+            await self._close()
+
+    def _get(self, name: str):
+        tool = self._tools.get(name)
+        if tool is None:
+            raise KeyError(f"MCP 工具不存在：{name}")
+        return tool
+
+    async def call(self, name: str, args: dict):
+        tool = self._get(name)
+        try:
+            return await tool.ainvoke(args)
+        except Exception as e:
+            print(f"[MCP] 工具 {name} 调用失败，重建 session 后重试一次：{type(e).__name__}: {e}")
+            await self.reconnect()
+            return await self._get(name).ainvoke(args)
+
+    def as_langchain_tools(self) -> list[StructuredTool]:
+        """生成代理工具：schema/description 与原工具一致，调用时转发到当前 session。"""
+        proxies = []
+        for name, tool in self._tools.items():
+            async def _call(_name=name, **kwargs):
+                return await self.call(_name, kwargs)
+            proxies.append(
+                StructuredTool.from_function(
+                    coroutine=_call,
+                    name=tool.name,
+                    description=tool.description or tool.name,
+                    args_schema=tool.args_schema,
+                )
+            )
+        return proxies
+
 
 async def _prewarm(tools):
     """启动时跑一次检索，触发 MCP Server 里 Reranker 的懒加载，避免首个请求替我们付加载成本。"""
@@ -187,6 +374,7 @@ async def _prewarm(tools):
     except Exception as e:
         # 预热失败不阻断启动，首个真实请求再加载即可
         print(f"[启动] 预热失败（不影响启动）：{type(e).__name__}: {e}")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -216,30 +404,45 @@ async def lifespan(app: FastAPI):
     data_dir = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent / "data"))
     data_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = str(data_dir / "checkpoints.db")
+    mcp_manager = McpSessionManager(client)
     async with AsyncSqliteSaver.from_conn_string(checkpoint_path) as saver:
-        # 常驻 session：MCP Server 子进程整个服务生命周期只拉起一次，模型/索引也只加载一次。
-        # 注意不要用 client.get_tools()——它每次工具调用都会新建 session，
-        # 等于每次调用都重新 spawn 子进程 + 重载全部模型（实测 35~44s/次）。
-        async with client.session("rag") as session:
-            tools = await load_mcp_tools(session)
+        try:
+            # 常驻 session：MCP Server 子进程整个服务生命周期只拉起一次，模型/索引也只加载一次。
+            # 注意不要用 client.get_tools()——它每次工具调用都会新建 session，
+            # 等于每次调用都重新 spawn 子进程 + 重载全部模型（实测 35~44s/次）。
+            await mcp_manager.start()
+            tools = mcp_manager.as_langchain_tools()
             print(f"[启动] 从 MCP 加载了 {len(tools)} 个工具：{[t.name for t in tools]}")
 
             agent = create_agent(
                 model,
                 tools=tools,
+                middleware=[
+                    # 消息数达到阈值时摘要压缩较早历史，只保留最近 KEEP 条
+                    SummarizationMiddleware(
+                        model=model,
+                        trigger=("messages", HISTORY_TRIGGER_MESSAGES),
+                        keep=("messages", HISTORY_KEEP_MESSAGES),
+                    )
+                ],
                 checkpointer=saver,
                 system_prompt="你是一个知识助手，回答问题时优先调用 search_knowledge 工具查询知识库。"
             )
-            print(f"[启动] Agent 创建完成（持久化记忆 + 护栏：recursion_limit={RECURSION_LIMIT}, max_tokens={MAX_TOKENS}）")
+            print(
+                f"[启动] Agent 创建完成（持久化记忆 + 护栏：recursion_limit={RECURSION_LIMIT}, "
+                f"max_tokens={MAX_TOKENS}, 历史 {HISTORY_TRIGGER_MESSAGES} 条触发摘要、保留 {HISTORY_KEEP_MESSAGES} 条）"
+            )
 
-            ensure_table()
+            await asyncio.to_thread(ensure_table)
             print("[启动] MySQL 表检查完成")
 
             await _prewarm(tools)
 
             yield
-
-    print("[关闭] 服务停止")
+        finally:
+            await mcp_manager.close()
+            await _close_redis()
+            print("[关闭] 服务停止")
 
 # ===== FastAPI =====
 app = FastAPI(lifespan=lifespan)
@@ -252,14 +455,19 @@ app.add_middleware(
 )
 
 # thread_id 必填且限长：不设默认值，避免所有调用方不传时挤进同一个会话（串记忆/串历史）
-ThreadId = Annotated[str, Field(min_length=1, max_length=48, description="会话 id，同一租户内用于区分会话")]
+ThreadId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48)]
+# message 同样有边界：防止超长输入放大 token 成本/延迟
+Message = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_MESSAGE_CHARS)]
 
 class ChatRequest(BaseModel):
-    message: str
+    message: Message
     thread_id: ThreadId
 
 class ChatResponse(BaseModel):
     reply: str
+
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 @app.get("/")
 def root():
@@ -267,7 +475,7 @@ def root():
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
-    rate_limit(principal)
+    await rate_limit(principal)
     thread_id = payload.thread_id
     # 记忆按租户命名空间隔离：同一个 thread_id 在不同 key 下互不影响
     effective_thread = f"{principal}:{thread_id}"
@@ -282,31 +490,35 @@ async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
             {"messages": [{"role": "user", "content": payload.message}]},
             config=config
         )
-        answer = result["messages"][-1].content
+        answer = _chunk_text(result["messages"][-1].content)
     except Exception as e:
         print(f"[错误] {type(e).__name__}: {str(e)}")
         raise HTTPException(status_code=500, detail=friendly_error(e))
 
-    # 写 MySQL（展示层，失败不影响主流程）
+    # 写 MySQL（展示层，失败不影响主流程）；同步 DB 丢线程池，避免阻塞事件循环
     try:
-        save_conversation(principal, thread_id, "human", payload.message)
-        save_conversation(principal, thread_id, "ai", answer)
+        await asyncio.to_thread(save_exchange, principal, thread_id, payload.message, answer)
     except Exception as e:
         print(f"[MySQL 写入失败] {type(e).__name__}: {str(e)}")
 
     return ChatResponse(reply=answer)
 
 @app.get("/history")
-def get_history(thread_id: str, limit: int = 20, principal: str = Depends(verify_key)):
+def get_history(
+    thread_id: Annotated[str, Query(min_length=1, max_length=48)],
+    limit: int = 20,
+    principal: str = Depends(verify_key),
+):
     # 只返回「调用方自己租户」下的会话记录，避免越权读别人的历史
     limit = min(max(limit, 1), 100)
 
     conn = _connect()
     try:
         with conn.cursor() as cur:
+            # 同一秒内 human/ai 两条记录的 created_at 可能相同，必须用自增 id 兜底排序
             cur.execute(
                 "SELECT role, content, created_at FROM conversations "
-                "WHERE owner = %s AND thread_id = %s ORDER BY created_at DESC LIMIT %s",
+                "WHERE owner = %s AND thread_id = %s ORDER BY id DESC LIMIT %s",
                 (principal, thread_id, limit)
             )
             rows = cur.fetchall()
@@ -321,13 +533,9 @@ def get_history(thread_id: str, limit: int = 20, principal: str = Depends(verify
         ]
     }
 
-class StreamRequest(BaseModel):
-    message: str
-    thread_id: ThreadId
-
 @app.post("/chat/stream")
-async def chat_stream(payload: StreamRequest, principal: str = Depends(verify_key)):
-    rate_limit(principal)
+async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)):
+    await rate_limit(principal)
     start_time = time.time()
     thread_id = payload.thread_id
     effective_thread = f"{principal}:{thread_id}"
@@ -335,49 +543,24 @@ async def chat_stream(payload: StreamRequest, principal: str = Depends(verify_ke
 
     async def event_generator():
         try:
-            saw_tool = False
-            pending = []
-            started = False
-            full_answer = ""
-
             config = {
                 "configurable": {"thread_id": effective_thread},
                 "recursion_limit": RECURSION_LIMIT,
             }
 
-            async for chunk in agent.astream(
-                {"messages": [{"role": "user", "content": payload.message}]},
-                config=config,
-                stream_mode="messages"
-            ):
-                msg_chunk, metadata = chunk
-                if msg_chunk.type == "tool":
-                    saw_tool = True
-                    pending = []
-                    continue
-                if not msg_chunk.content:
-                    continue
-                if saw_tool:
-                    yield f"data: {json.dumps({'text': msg_chunk.content}, ensure_ascii=False)}\n\n"
-                    full_answer += msg_chunk.content
-                    started = True
-                else:
-                    pending.append(msg_chunk.content)
+            parts = []
+            async for text in iter_answer_text(agent, payload.message, config):
+                parts.append(text)
+                yield _sse({"text": text})
 
-            # 兜底：如果整个流程没输出任何文本，给个友好提示
-            if not started and pending:
-                for text in pending:
-                    yield f"data: {json.dumps({'text': text}, ensure_ascii=False)}\n\n"
-                    full_answer += text
-            elif not started and not pending:
-                fallback = "抱歉，我无法生成回答。"
-                yield f"data: {json.dumps({'text': fallback}, ensure_ascii=False)}\n\n"
-                full_answer = fallback
+            full_answer = "".join(parts)
+            if not full_answer:
+                full_answer = "抱歉，我无法生成回答。"
+                yield _sse({"text": full_answer})
 
-            # 写 MySQL（展示层，失败不影响主流程）
+            # 写 MySQL（展示层，失败不影响主流程）；同步 DB 丢线程池
             try:
-                save_conversation(principal, thread_id, "human", payload.message)
-                save_conversation(principal, thread_id, "ai", full_answer)
+                await asyncio.to_thread(save_exchange, principal, thread_id, payload.message, full_answer)
             except Exception as e:
                 print(f"[MySQL 写入失败] {type(e).__name__}: {str(e)}")
 
@@ -389,10 +572,17 @@ async def chat_stream(payload: StreamRequest, principal: str = Depends(verify_ke
             raise
         except Exception as e:
             print(f"[错误] {type(e).__name__}: {str(e)}")
-            yield f"data: {json.dumps({'error': friendly_error(e)}, ensure_ascii=False)}\n\n"
+            yield _sse({"error": friendly_error(e)})
             yield "data: [DONE]\n\n"
         finally:
             elapsed = time.time() - start_time
             print(f"[请求] 耗时 {elapsed:.2f} 秒")
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

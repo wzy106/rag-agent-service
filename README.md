@@ -36,14 +36,16 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - 认证 ≠ 授权：`verify_key` 只负责认证并返回租户 id（principal），具体能读到哪些数据由各接口按 principal 过滤
 
 限流层：
-- Redis 固定窗口限流（incr + expire）
-- 按 API Key 限流，默认 20 次/分钟
+- Redis 固定窗口限流（Lua 原子脚本，`INCR` + `EXPIRE` 整体执行，避免 key 丢 TTL 后永久限流）
+- `redis.asyncio` 异步客户端，不阻塞事件循环
+- 按 API Key 限流，默认 20 次/分钟；429 带 `Retry-After`
 - Redis 不可用时放行（fail-open），限流不能成为新的单点故障
 
 记忆层：
 - LangGraph checkpointer（唯一真相源）
 - AsyncSqliteSaver 持久化到 SQLite 文件（重启不丢）
 - checkpoints.db 挂载到宿主机 ./data/，容器重建也不丢
+- SummarizationMiddleware：消息数达到阈值时摘要压缩较早历史，只保留最近 N 条，防止无限增长
 - MySQL 只做展示层（给 /history 接口用）
 
 缓存层：
@@ -55,16 +57,16 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 
 - **持久化记忆**：LangGraph checkpointer + AsyncSqliteSaver，服务重启/容器重建不丢历史
 - **API Key 鉴权**：`/chat`、`/chat/stream`、`/history` 都需要 Bearer token（仅 `/` 健康检查公开）；支持多 key，每个 key 一个租户，会话与历史互相隔离
-- **Redis 限流**：按 API Key 限流，20 次/分钟（`incr + expire` 固定窗口，fail-open）
+- **Redis 限流**：按 API Key 限流，20 次/分钟（Lua 原子脚本固定窗口 + `redis.asyncio`，fail-open）
 - **RAG 检索增强**：本地 embedding（BAAI/bge-small-zh-v1.5）+ FAISS 持久化
 - **两阶段检索**：混合检索召回 Top-N（`RAG_RECALL_K`，默认 20）→ Rerank 精排 Top-3
 - **混合检索**：向量 + BM25 + 加权 RRF（向量 0.7 / BM25 0.3）
 - **Rerank 精排**：bge-reranker-base（CrossEncoder）；效果按 candidate recall@20 / final recall@3 分阶段评估（见「RAG 评估」）
 - **公共检索模块**：`rag_core/search.py`，服务端和评估脚本共用同一份 `hybrid_search`
 - **降级策略**：向量距离阈值（0.96）；注意它只 gate 检索，不 gate 生成（见「已知不足」）
-- **MCP 工具解耦**：工具独立成 Server，跨进程 stdio 通信；**常驻 session**（`client.session()` + `load_mcp_tools`，子进程只拉起一次，模型不重复加载）
+- **MCP 工具解耦**：工具独立成 Server，跨进程 stdio 通信；**常驻 session + 断线自动重建**（子进程只拉起一次，模型不重复加载；调用失败时重建 session 并重试一次）
 - **检索可配置**：候选数 `RAG_RECALL_K`（默认 20）、精排截断 `RAG_RERANK_MAX_LENGTH`、精排开关 `RAG_ENABLE_RERANK`
-- **SSE 流式输出**：逐 token 返回，中间步骤过滤
+- **SSE 流式输出**：逐 token 返回；按 chunk 语义过滤 ToolMessage / tool_call_chunks，直接回答也能真正流式（不依赖“是否调用过工具”的布尔状态机）
 - **MySQL 展示层**：对话历史按「租户 + thread_id」持久化，`/history` 只能查到自己租户的记录
 - **Agent 护栏**：`recursion_limit=10` + `max_tokens=2000`，防止死循环和 Token 爆炸
 - **友好错误处理**：异常映射为可读提示，不泄漏 API key、路径等内部信息
@@ -127,7 +129,10 @@ docker compose up -d
 # 4. 查看日志
 docker compose logs -f agent-api
 
-# 5. 停止
+# 5. 停止（保留容器，最快下次启动）
+docker compose stop
+
+# 6. 彻底清理（删容器和网络，保留数据卷）
 docker compose down
 ```
 
@@ -258,6 +263,10 @@ RATE_LIMIT_PER_MINUTE=20
 | `MYSQL_PASSWORD` | `root123` | MySQL 密码 |
 | `API_KEY` | `dev-key-change-me` | 接口鉴权用的 Bearer token（单租户） |
 | `API_KEYS` | — | 逗号分隔的多个 key，每个 key 一个独立租户；设置后优先于 `API_KEY` |
+| `APP_ENV` | `development` | `production` 下拒绝使用默认 key 启动（fail-closed） |
+| `MAX_MESSAGE_CHARS` | `8000` | 单条用户消息最大长度（超出返回 422） |
+| `HISTORY_TRIGGER_MESSAGES` | `20` | 历史消息达到该数时触发摘要压缩 |
+| `HISTORY_KEEP_MESSAGES` | `10` | 摘要后保留最近多少条消息（必须小于触发阈值） |
 | `RATE_LIMIT_PER_MINUTE` | `20` | 每分钟限流配额（按租户计） |
 | `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数（越大越准越慢） |
 | `RAG_RERANK_MAX_LENGTH` | `512` | Reranker 输入截断长度（token） |
@@ -465,12 +474,10 @@ python eval/calibrate_distance.py \
 - 阈值只看向量 top-1，且在 BM25/RRF 之前判断；关键词强相关但向量距离大的 query 会被提前拒绝。
 - 端到端评估是直接 RAG 链路（检索 + 生成 + judge），不覆盖 MCP 工具选择、多轮改写和 Agent 循环。
 - LLM-as-judge 默认与回答模型同为 DeepSeek，存在自评偏好；可通过 `JUDGE_*` 环境变量换模型，并人工抽查校准。
-- pymysql 是**同步客户端**，在 async 路径上会阻塞事件循环（生产应换 `aiomysql`）
-- `save_conversation` 每次请求新建 MySQL 连接，无连接池
-- 流式状态机用布尔变量表达，边界情况可能出错，且没有自动化测试覆盖
+- pymysql 仍是**同步客户端**：已加超时、合并写入并通过 `asyncio.to_thread` 移出事件循环，但仍无连接池（生产建议换 `aiomysql` / SQLAlchemy async）
 - 依赖只有下界、没有 lockfile；干净环境复现仍需验证
 - **Rerank 单次精排 CPU 上约 2~7 秒**（20 候选，本机实测，负载高时可达十几秒）
-- **测试未覆盖 Agent 编排与流式**：`create_agent` 主流程和 SSE 状态机没有自动化测试
+- 流式过滤、错误路径、MCP session 重建有假对象单测覆盖，但未用真实模型跑流式集成测试；`create_agent` 主流程仍依赖集成/手工验证
 
 ## 学习路径
 

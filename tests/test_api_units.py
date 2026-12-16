@@ -13,12 +13,10 @@ class _FakeRedis:
     def __init__(self):
         self.counts = {}
 
-    def incr(self, key):
+    async def eval(self, script, numkeys, key, *args):
         self.counts[key] = self.counts.get(key, 0) + 1
-        return self.counts[key]
-
-    def expire(self, key, ttl):
-        pass
+        ttl = int(args[0]) if args else 60
+        return [self.counts[key], ttl]
 
 
 # ---------- 友好错误映射 ----------
@@ -49,33 +47,58 @@ def test_rate_limit_blocks_after_quota(monkeypatch):
     monkeypatch.setattr(m, "RATE_LIMIT_PER_MINUTE", 3)
     monkeypatch.setattr(m, "_get_redis", lambda: fake)
     for _ in range(3):
-        m.rate_limit("tenant-a")               # 配额内放行
+        asyncio.run(m.rate_limit("tenant-a"))   # 配额内放行
     with pytest.raises(HTTPException) as ei:
-        m.rate_limit("tenant-a")
+        asyncio.run(m.rate_limit("tenant-a"))
     assert ei.value.status_code == 429
+    assert ei.value.headers["Retry-After"] == "60"
 
 
 def test_rate_limit_is_per_tenant(monkeypatch):
     fake = _FakeRedis()
     monkeypatch.setattr(m, "RATE_LIMIT_PER_MINUTE", 1)
     monkeypatch.setattr(m, "_get_redis", lambda: fake)
-    m.rate_limit("tenant-a")
-    m.rate_limit("tenant-b")                   # 不同租户各有配额，不应抛
+    asyncio.run(m.rate_limit("tenant-a"))
+    asyncio.run(m.rate_limit("tenant-b"))       # 不同租户各有配额，不应抛
     with pytest.raises(HTTPException):
-        m.rate_limit("tenant-a")
+        asyncio.run(m.rate_limit("tenant-a"))
 
 
 def test_rate_limit_fails_open_when_redis_down(monkeypatch):
     class _BrokenRedis:
-        def incr(self, key):
+        async def eval(self, *args):
             raise redis.exceptions.ConnectionError("redis down")
 
     monkeypatch.setattr(m, "_get_redis", lambda: _BrokenRedis())
-    m.rate_limit("tenant-a")                   # Redis 挂了应放行，不抛异常
+    asyncio.run(m.rate_limit("tenant-a"))       # Redis 挂了应放行，不抛异常
 
 
 def test_rate_limit_key_does_not_leak_secret(monkeypatch):
     fake = _FakeRedis()
     monkeypatch.setattr(m, "_get_redis", lambda: fake)
-    m.rate_limit(m.principal_of("key_alice"))
+    asyncio.run(m.rate_limit(m.principal_of("key_alice")))
     assert all("key_alice" not in key for key in fake.counts)
+
+
+# ---------- 生产默认密钥 fail-closed ----------
+
+def test_api_keys_fail_closed_in_production(monkeypatch):
+    monkeypatch.setattr(m, "_ALLOW_INSECURE_DEFAULTS", False)
+    monkeypatch.delenv("API_KEYS", raising=False)
+    monkeypatch.delenv("API_KEY", raising=False)
+    with pytest.raises(RuntimeError):
+        m._load_api_keys()
+
+    monkeypatch.setenv("API_KEY", "dev-key-change-me")
+    with pytest.raises(RuntimeError):
+        m._load_api_keys()
+
+    monkeypatch.setenv("API_KEY", "real-secret")
+    assert m._load_api_keys() == ["real-secret"]
+
+
+def test_api_keys_allow_dev_default_in_development(monkeypatch):
+    monkeypatch.setattr(m, "_ALLOW_INSECURE_DEFAULTS", True)
+    monkeypatch.delenv("API_KEYS", raising=False)
+    monkeypatch.delenv("API_KEY", raising=False)
+    assert m._load_api_keys() == ["dev-key-change-me"]

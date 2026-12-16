@@ -6,7 +6,8 @@ services:
     ports:
       - "3306:3306"
     environment:
-      MYSQL_ROOT_PASSWORD: root123
+      # 与宿主机 .env 的 MYSQL_PASSWORD 保持一致，避免改了密码后 API 连不上
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-root123}
       MYSQL_DATABASE: agent
     volumes:
       - mysql_data:/var/lib/mysql
@@ -50,6 +51,8 @@ services:
       - API_KEYS=${API_KEYS:-}
       # 限流配额：每分钟最多多少次（按 API Key 计）
       - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-20}
+      # 运行环境：production 下拒绝使用默认 API key 启动
+      - APP_ENV=${APP_ENV:-development}
     volumes:
       # 模型缓存挂载到宿主机，避免每次重建都重新下载
       - ./hf_cache:/root/.cache/huggingface
