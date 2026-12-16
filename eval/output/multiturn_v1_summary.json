@@ -1,0 +1,42 @@
+{
+  "config": {
+    "test_set": "eval/multiturn_test_set_v1.json",
+    "n": 40,
+    "rewrite_model": "deepseek-chat",
+    "rewrite_error": 0,
+    "rewrite_changed": 40,
+    "recall_k": 20,
+    "final_k": 5,
+    "enable_rerank": true,
+    "min_rerank_score": 0.45,
+    "bootstrap": 2000
+  },
+  "raw_hit": {
+    "hits": 15,
+    "n": 40,
+    "value": 0.375,
+    "wilson_low": 0.2422277353579172,
+    "wilson_high": 0.529678399454681
+  },
+  "rewritten_hit": {
+    "hits": 34,
+    "n": 40,
+    "value": 0.85,
+    "wilson_low": 0.7092737396097997,
+    "wilson_high": 0.9293890829149256
+  },
+  "paired_diff_rewritten_minus_raw": {
+    "mean_diff": 0.475,
+    "ci_low": 0.325,
+    "ci_high": 0.625,
+    "p_value": 0.0
+  },
+  "counts": {
+    "both": 15,
+    "only_raw": 0,
+    "only_rewritten": 19,
+    "neither": 6,
+    "raw_empty": 15,
+    "rewritten_empty": 2
+  }
+}

@@ -1,12 +1,13 @@
-# P0 / P1 / P2 优化笔记：从「能跑」到「有依据地调优」
+# P0–P3 优化笔记：从「能跑」到「有依据地调优」
 
-> 本文记录项目三轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化（含重新评估）。
+> 本文记录项目四轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
+> P3 Agent 路径拒答 + 多轮 query rewrite + 多轮评估（含重新评估）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 70 个、集成测试 4 个，共 74 个全部通过：
+> 全部完成后：单元测试 87 个、集成测试 4 个，共 91 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 70 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 70 deselected
+pytest -m "not integration" -q   # 87 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 87 deselected
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -654,11 +655,11 @@ except pymysql.err.OperationalError as e:
 ```bash
 # 只跑单元测试（不需要模型/数据库）
 python -m pytest -m "not integration" -q
-# 70 passed, 4 deselected
+# 87 passed, 4 deselected
 
 # 集成测试（需要本地模型与索引）
 python -m pytest -m integration -q
-# 4 passed, 70 deselected
+# 4 passed, 87 deselected
 ```
 
 ---
@@ -1196,13 +1197,233 @@ digest.update(b"\0")
 
 ---
 
-## 八、剩余路线（后续）
+## 八、P3：Agent 路径拒答 + 多轮 query rewrite + 多轮评估
+
+前两轮解决的是「检索结果准不准、该不该拒」，这一轮解决两个新缺口：
+
+1. **Agent 路径**：工具返回空结果时，模型是否真的会拒答，还是无视工具结果凭先验编？
+2. **多轮对话**：用户追问带“它/这个/那……”时，直接检索还能不能命中？评估集里没有多轮样本。
+
+### 8.1 Agent 路径拒答：middleware 图分支，而不是只靠 prompt
+
+#### 哪里坏了
+
+- 旧版 `system_prompt` 只有一句“优先调用 search_knowledge”，没有规定工具返回空时怎么办；
+- MCP 工具在门控拦截时返回 `"知识库中没有找到相关信息。"`，这只是**一段普通 ToolMessage 文本**：
+  Agent 完全可以在下一轮模型调用中忽略它，凭参数化知识继续回答；
+- 端到端评估只测直接 RAG 链路，不测 Agent 的工具选择/循环，所以这个问题之前没暴露。
+
+#### 通俗理解
+
+检索员说“库里没查到”，但老板（模型）可以直接无视这句话继续自由发挥。
+只写一句“没查到就别乱说”是口头约定（prompt），最稳的是**流程规则**：
+老板刚收到“库里没有”的报告，流程直接终止并盖章“无法回答”，连第二次开口的机会都没有。
+
+#### 怎么修
+
+1. 自定义 `AnswerabilityMiddleware(AgentMiddleware)`，用 LangChain 1.4 的
+   `@hook_config(can_jump_to=["end"])` 挂在 `before_model`：
+
+```python
+class AnswerabilityMiddleware(AgentMiddleware):
+    @staticmethod
+    def _all_tool_results_empty(messages) -> bool:
+        # 只看最后一条 human 之后，避免历史轮次的空结果误伤新问题
+        last_human = max(
+            (i for i, m in enumerate(messages) if getattr(m, "type", None) == "human"),
+            default=-1,
+        )
+        if last_human < 0:
+            return False
+        tool_texts = [
+            content_to_text(getattr(m, "content", ""))
+            for m in messages[last_human + 1:]
+            if getattr(m, "type", None) == "tool"
+        ]
+        return bool(tool_texts) and all(EMPTY_RETRIEVAL_MARKER in t for t in tool_texts)
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state, runtime):
+        if self._all_tool_results_empty(state.get("messages", [])):
+            return {
+                "jump_to": "end",
+                "messages": [AIMessage(content=REFUSAL_TEXT)],
+            }
+        return None
+```
+
+   同时提供 `abefore_model`；中间件注册在 `SummarizationMiddleware` 之前
+   （避免拒答前还触发一次摘要 LLM 调用）。
+2. 强化 `SYSTEM_PROMPT`：
+   - 只依据 `search_knowledge` 返回的资料回答；
+   - 工具返回“没有找到”或资料不足时，只回复「根据现有资料无法回答。」；
+   - 非空但不足（门控放行了不相关结果）由 prompt 与模型判断兜底。
+3. 流式兜底：middleware 注入的 `AIMessage` 不走 LLM token 流，`stream_mode="messages"`
+   可能没有输出；在流式结束后若没有 token，调用 `_last_state_answer()` 从最终状态取最后一条 AI 消息
+   （只有最后一条是 `ai` 才取，避免拿到历史旧答案）。
+4. 真实冒烟（DeepSeek + MCP）：
+   - `FastAPI 4.0 的路线图是什么？`（hard 负样本）→ `types: human, ai(tool_call), tool, ai`，回答 `根据现有资料无法回答。`
+   - `MCP 是什么？` → 正常基于检索资料作答。
+   - 注意：第一条 reranker 分数 0.891 过门控，工具返回了不相关资料，模型是**依据强化后的 prompt 拒答**；
+     middleware 负责的是工具返回“没有找到”的确定性分支——两层互补。
+
+#### 涉及的知识点
+
+- **确定性护栏 vs 概率性护栏**：prompt 是软约束（可能被忽略）；graph 分支/middleware 是硬约束
+  （工具空 → 必然拒答）。能确定性判断的就别交给模型自由裁量。
+- **LangGraph middleware 的 jump 机制**：`@hook_config(can_jump_to=["end"])` 声明该钩子可以跳到 end；
+  返回 `{"jump_to": "end", "messages": [...]}`（等价于内置 `ModelCallLimitMiddleware` 的做法）
+  即可在当前节点后直接结束，不再进入模型节点。
+- **在 state 里定位当前轮**：必须用「最后一条 human 之后」的 ToolMessage 判断，
+  否则上一轮的拒答记录会让下一轮新问题也直接被拒。
+- **流式与状态注入的差异**：`stream_mode="messages"` 主要产出 LLM token；中间件注入的消息不经过
+  LLM 回调，所以流式需要从最终 state 取答案；取最后一条 `ai` 可避免历史旧答案串台。
+- **假模型图测试**：用自定义 `BaseChatModel` 脚本化第一轮 tool_call、第二轮“若被调用就编造”，
+  断言 `model.calls == 1` 且最后是拒答；再测非空工具结果时 `calls == 2`。不花 API 钱也能验证图结构。
+
+---
+
+### 8.2 多轮 query rewrite：把“它/这个”改写成独立检索查询
+
+#### 哪里坏了
+
+多轮对话里用户常问：
+
+- 第 1 轮：“MMR 是什么？”
+- 第 2 轮：“它和普通相似度检索有什么区别？”
+
+第 2 轮单独送进 `hybrid_search` 没有主语“MMR”，向量/BM25 都可能偏掉；
+旧评估集全部是单轮独立问题，完全测不到这一退化。把改写完全指望 Agent 的 LLM
+自发重写也不可控——不同请求、不同模型版本行为都会漂。
+
+#### 怎么修
+
+1. 新建 `rag_core/query_rewrite.py`，**线上与评估共用**同一份 prompt/格式化/清洗：
+   - `format_history(messages)`：只取最近 6 条 human/ai（跳过 tool/system），每条截 400 字；
+   - `build_rewrite_messages(question, history)`：没有历史 → 返回 `None`（首轮不调 LLM）；
+   - `clean_rewrite_output()`：取第一行、去“独立检索查询：”前缀/引号；空或超过 300 字回退原问题。
+2. API 接入 `resolve_query(agent, rewriter, config, message)`：
+   - 通过 `agent.aget_state(config)` 读取该 thread 的历史消息；
+   - 有历史才调用改写模型 `QUERY_REWRITE_MODEL`（默认复用 `AGENT_MODEL`）；
+   - `asyncio.wait_for` 给读状态 2s、改写 5s 超时；读取失败/超时/模型报错全部 **fail-open 回退原问题**；
+   - `/chat` 与 `/chat/stream` 都把改写后的查询作为本轮 user 消息送入 Agent；
+   - **MySQL 展示层仍保存用户原话**（payload.message），保证 `/history` 看到的是用户真实输入。
+3. 配置：`ENABLE_QUERY_REWRITE`（默认 1）、`QUERY_REWRITE_MODEL`、`QUERY_REWRITE_TIMEOUT`。
+
+#### 涉及的知识点
+
+- **query rewriting / 指代消解**：多轮检索的核心是把依赖上下文的追问（coreference / ellipsis）
+  改写为 self-contained query；改写只影响检索，不改变用户看到的原话。
+- **“有历史才触发”**：首轮没有上下文，改写没有意义；跳过可省一次 LLM 调用。
+- **fail-open 与超时预算**：改写是增强项，失败必须回退原问题而不是让请求 500；
+  外部依赖都要显式超时（2s/5s）。
+- **记忆层 vs 展示层**：改写后的查询进入 LangGraph checkpointer（影响后续历史），
+  用户原话进入 MySQL 展示层——二者可能不完全一致，需要知道这是有意的取舍。
+- **评估与线上同源**：`rag_core/query_rewrite.py` 被 API 和 `eval/eval_multiturn.py` 共用，
+  防止“评估的 prompt”和“线上的 prompt”漂移。
+
+---
+
+### 8.3 多轮评估集与结果
+
+#### 怎么构造（不会凭空编多轮数据）
+
+`scripts/generate_multiturn_testset.py`：
+
+1. 从 `eval/test_set_v3_gold.json` 抽样候选（45 条）；
+2. 从 `faiss_index/index.pkl` 取 gold chunk 原文作为 evidence；
+3. 让 DeepSeek 生成一轮前置对话（user+assistant）和一条 **必须含指代/省略** 的追问：
+   - 校验 history 恰好两条且 role 合法；
+   - 追问必须包含“它/这个/这种/该/那/此/上述……”等上下文标记；
+   - 追问不能等于原问题/前置问题，长度 6~80；
+4. 保留原独立问题为 `resolved_query` 参考，金标沿用原 `gold_chunk_ids/gold_sources`；
+5. 45 条候选生成 40 条有效样本 → `eval/multiturn_test_set_v1.json`。
+
+样例：
+
+| 历史（user → assistant） | 追问 | 改写后 |
+|---|---|---|
+| LangGraph Agent 为什么容易 Token 爆炸？ → 因为单次输出没上限… | 那它为什么会陷在反复调用工具里出不来？ | LangGraph 中的 Agent 为什么会陷入反复调用工具、无法退出的循环？ |
+| MMR 在精确匹配任务上的召回率怎么样？ → 41.0%，低于相似度… | 那它能不能保证检索结果来自不同文档呢？ | MMR 能否保证检索结果来自不同文档？ |
+| Windows 下载 wheel 的问题 → 下载的是 Windows 平台包… | 那我刚才下的这些 wheel 直接丢进 Linux 容器里能装吗？ | 在 Windows 上用 pip download 下载的 wheel 文件能否直接安装到 Linux 容器中 |
+
+#### 评估结果（`eval/eval_multiturn.py`，final_k=5、门控 0.45、40 条）
+
+| 检索查询 | 命中率（chunk any） | 95% Wilson CI |
+|---|---:|---:|
+| raw 追问（原样检索） | **37.5%**（15/40） | 24.2% ~ 53.0% |
+| 改写后独立查询 | **85.0%**（34/40） | 70.9% ~ 92.9% |
+
+- **配对 bootstrap**：改写 - raw = **+47.5%**（95% CI +32.5% ~ +62.5%，p<0.001）。
+- 结构：both=15，only_raw=0，only_rewritten=19，neither=6；raw 空检索 15 → 改写后空检索 2。
+- 改写 API 失败 0 次、40/40 都发生改写（说明不是“没改写成功所以没变化”）。
+- 样例：`那它为什么会陷在反复调用工具里出不来？` → `LangGraph 中的 Agent 为什么会陷入反复调用工具、无法退出的循环？`
+
+#### 怎么读 / 边界
+
+- 证明的是「多轮指代直接检索退化严重、改写能把检索命中补回来」；**不是**最终回答质量。
+- 40 条小样本，CI 约 ±13~15pp；数据集和改写出自同一模型家族，存在生成偏置/自产自测风险。
+- 6 条 neither 未命中可能来自门控/金标覆盖/生成问题本身，不是改写逻辑缺陷。
+- 改写会增加一次 LLM 调用（仅多轮且开启时）；本次未单独测改写延迟。
+
+#### 涉及的知识点
+
+- **多轮评估设计**：要同时保留 raw 与 rewritten 两个条件做配对比较，而不是只看改写后的绝对值；
+  paired bootstrap 消除样本间差异。
+- **二分类指标报告**：命中率 + Wilson CI；`only_raw/only_rewritten` 分解能看出改动是“净赚”还是“互相抵消”。
+- **生成式测试集的外部效度**：LLM 生成的多轮问题可能带出原始关键词（让 raw 也容易命中）或过于简单；
+  40 条只是基线，后续需要人工标注 / 独立模型生成集交叉验证。
+- **评估复用线上逻辑**：改写 prompt、清洗、检索 pipeline 完全共用，避免评估结果不可迁移。
+
+---
+
+### 8.4 本轮修改清单与验证
+
+| 文件 | 修改内容 |
+|---|---|
+| `rag_core/query_rewrite.py` | 共享改写 prompt / history 格式化 / 输出清洗 |
+| `rag_api/api_agent.py` | `AnswerabilityMiddleware`（图跳转拒答）、强化 system prompt、流式 state 兜底；`rewriter_model` + `resolve_query`（多轮改写、超时、fail-open）；`/chat` 与 `/chat/stream` 接入 |
+| `.env.example` | `ENABLE_QUERY_REWRITE` / `QUERY_REWRITE_MODEL` / `QUERY_REWRITE_TIMEOUT` |
+| `scripts/generate_multiturn_testset.py` | 40 条多轮测试集生成（前置对话 + 指代追问校验） |
+| `eval/multiturn_test_set_v1.json` | 40 条多轮样本（含 resolved_query 与金标） |
+| `eval/eval_multiturn.py` | raw vs rewritten 检索评估、配对 bootstrap、Wilson CI |
+| `eval/output/multiturn_v1.jsonl` / `multiturn_v1_summary.json` | 多轮评估结果 |
+| `tests/test_query_rewrite.py` | history 格式化 / 改写消息构造 / 清洗回退（4 个） |
+| `tests/test_query_rewrite_api.py` | 改写生效、首轮跳过、失败回退、流式使用改写、DB 存原话、关闭开关（6 个） |
+| `tests/test_agent_refusal.py` | middleware 空结果拒答/历史不误伤/混合工具结果；真实 `create_agent` 假模型图测试（拒答调用 1 次、正常调用 2 次）；流式 state 拒答兜底（7 个） |
+| `README.md` | 架构、功能、环境变量、测试表、多轮评估章节、已知不足、设计决策 |
+
+验证：
+
+```bash
+# 单元测试（新增 17 个：4 + 6 + 7）
+python -m pytest -m "not integration" -q   # 87 passed, 4 deselected
+
+# 集成测试
+python -m pytest -m integration -q         # 4 passed, 87 deselected
+
+# 多轮测试集 + 评估（需要 DEEPSEEK_API_KEY）
+python scripts/generate_multiturn_testset.py \
+  --input eval/test_set_v3_gold.json --output eval/multiturn_test_set_v1.json \
+  --n 40 --seed 42
+python eval/eval_multiturn.py \
+  --test-set eval/multiturn_test_set_v1.json \
+  --jsonl eval/output/multiturn_v1.jsonl \
+  --summary eval/output/multiturn_v1_summary.json
+
+# 真实模型 + MCP 冒烟（手工）：hard 负样本 → 固定拒答；正常问题 → 基于资料作答
+```
+
+---
+
+## 九、剩余路线（后续）
 
 1. MySQL 改 `aiomysql` / SQLAlchemy async + 连接池，去掉 `to_thread` 临时方案。
 2. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
 3. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
 4. 完整指标（Prometheus）/链路追踪（OpenTelemetry）；结构化 JSON 日志。
 5. 配置统一到 `pydantic-settings`；依赖锁定 lockfile；CI 增加 lint/类型检查与评估回归门禁。
-6. 检索质量路线：多轮 query rewrite、父子文档检索、reranker ONNX/int8 加速；对残余 hard 负样本增加回答层充分性检查 / Agent graph 显式拒答分支。
-7. SSE 协议升级：`token / tool / citation / done / error` 事件类型 + 引用来源下发。
-8. 前端 `client.html` 修复（鉴权、thread_id、SSE 解析），反馈收集接口。
+6. 检索质量路线：父子文档检索、chunk 参数、reranker ONNX/int8 加速；对残余 hard 负样本增加回答层充分性检查（非空但资料不足）；Agent 全链路自动化评估（工具选择 + 多轮 + 拒答）。
+7. 多轮评估集扩充（人工标注/独立模型生成，增加指代多样性与多轮轮数）与改写延迟/成本评估。
+8. SSE 协议升级：`token / tool / citation / done / error` 事件类型 + 引用来源下发。
+9. 前端 `client.html` 修复（鉴权、thread_id、SSE 解析），反馈收集接口。

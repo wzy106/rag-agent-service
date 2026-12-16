@@ -1,6 +1,6 @@
 # RAG Agent 服务
 
-基于 LangChain + LangGraph + MCP + RAG 的 Agent 服务，支持 SSE 流式输出、多轮记忆持久化、API Key 多租户鉴权、Redis 限流、Docker 部署，并自带一套可复现的评估体系（267 条 v3 测试集：evidence chunk + 多金标 + source/chunk 双粒度 + 端到端 LLM-as-judge）。
+基于 LangChain + LangGraph + MCP + RAG 的 Agent 服务，支持 SSE 流式输出、多轮记忆持久化、多轮 query rewrite、Agent 路径拒答、API Key 多租户鉴权、Redis 限流、Docker 部署，并自带一套可复现的评估体系（267 条 v3 测试集：evidence chunk + 多金标 + source/chunk 双粒度 + 端到端 LLM-as-judge + 40 条多轮改写测试集）。
 
 ## 架构
 
@@ -10,8 +10,9 @@
 FastAPI（api_agent.py）
     ↓ verify_key 鉴权通过
     ↓ rate_limit 限流检查
-    ↓ agent.astream()
-LangChain Agent（ReAct 循环）
+    ↓ 有历史时 resolve_query 多轮改写（指代/省略 → 独立查询；失败回退原问题）
+    ↓ agent.astream() / ainvoke()
+LangChain Agent（ReAct 循环 + 护栏中间件）
     ↓ 工具调用
 MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
                             ↓
@@ -27,7 +28,9 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
                             ↓ 通过
                     检索结果返回给 Agent
                             ↓
-                        DeepSeek 生成回答
+            工具返回空 → AnswerabilityMiddleware jump_to=end 固定拒答
+                            ↓ 有资料
+                        DeepSeek 生成回答（资料不足时按 system prompt 拒答）
     ↓ SSE 流式返回
 客户端
 
@@ -72,6 +75,8 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **MCP 工具解耦**：工具独立成 Server，跨进程 stdio 通信；**常驻 session + 断线自动重建**（子进程只拉起一次，模型不重复加载；调用失败时重建 session 并重试一次）
 - **检索可配置**：候选数 `RAG_RECALL_K`（默认 20）、返回数 `RAG_FINAL_K`（默认 5）、可答性阈值 `RAG_MIN_RERANK_SCORE`（默认 0.45）、精排截断 `RAG_RERANK_MAX_LENGTH`、精排开关 `RAG_ENABLE_RERANK`、并发 `RAG_RERANK_CONCURRENCY`、缓存 `RAG_RETRIEVAL_CACHE_SIZE`
 - **SSE 流式输出**：逐 token 返回；按 chunk 语义过滤 ToolMessage / tool_call_chunks，直接回答也能真正流式（不依赖“是否调用过工具”的布尔状态机）
+- **多轮 query rewrite**：有历史时把指代/省略追问改写成独立检索查询（`ENABLE_QUERY_REWRITE`，默认开；首轮跳过、超时/失败回退原问题）；MySQL 展示层仍保存用户原话
+- **Agent 路径拒答**：`AnswerabilityMiddleware` 在检索工具返回空结果时 `jump_to=end` 直接注入「根据现有资料无法回答。」，不再调用模型；系统提示同时约束“资料不足不得凭先验回答”；流式从最终状态兜底取拒答
 - **MySQL 展示层**：对话历史按「租户 + thread_id」持久化，`/history` 只能查到自己租户的记录
 - **Agent 护栏**：`recursion_limit`（默认 10）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸
 - **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
@@ -279,6 +284,9 @@ RATE_LIMIT_PER_MINUTE=20
 | `AGENT_MODEL` | `deepseek-chat` | Agent 使用的对话模型 |
 | `RECURSION_LIMIT` | `10` | Agent 最大递归步数（防死循环） |
 | `MAX_TOKENS` | `2000` | 单次生成最大 token 数 |
+| `ENABLE_QUERY_REWRITE` | `1` | 置 `0` 关闭多轮 query rewrite（无历史/首轮自动跳过） |
+| `QUERY_REWRITE_MODEL` | 复用 `AGENT_MODEL` | 查询改写模型 |
+| `QUERY_REWRITE_TIMEOUT` | `5` | 查询改写超时（秒），超时回退原问题 |
 | `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数（越大越准越慢） |
 | `RAG_FINAL_K` | `5` | 精排后返回条数（漏斗实验：3→5 使 chunk any +9.0pp） |
 | `RAG_MIN_RERANK_SCORE` | `0.45` | 可答性门控：reranker top-1 分数低于此值视为资料不足；`off` 关闭 |
@@ -320,6 +328,8 @@ pytest                        # 全部
 | 单元（`test_index_consistency.py` / `test_manifest.py`） | 提交的 FAISS 索引与 docs chunk_id 集合一致；manifest 指纹/模型校验与当前 docs 一致 | 否 |
 | 单元（`test_search_cache.py`） | 检索缓存命中/LRU、Reranker 并发单例加载、Rerank 并发上限、可答性门控接收/拦截与阈值解析 | 否 |
 | 单元（`test_stream.py` / `test_health.py`） | SSE 过滤与渐进产出、输入校验、MySQL 合并写入、MCP session 重建、健康/就绪探针、请求 ID | 否 |
+| 单元（`test_query_rewrite.py` / `test_query_rewrite_api.py`） | 历史格式化/改写消息构造/输出清洗；多轮改写生效、首轮跳过、失败回退、流式使用改写、DB 存原话 | 否 |
+| 单元（`test_agent_refusal.py`） | middleware 空检索拒答、历史轮次不误伤、真实 `create_agent` 图跳转（假模型只调 1 次）、非空结果正常作答、流式从 state 兜底拒答 | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
@@ -405,7 +415,7 @@ pytest                        # 全部
 - 在这个自建语料 + 自生成问题的设定里，生成层几乎不编造；**主要瓶颈仍是检索**：17/60 的回答在检索未命中 gold 的情况下生成（可能是命中了近重复/等价 chunk，而 gold 标签没覆盖），faithfulness ≠ correctness。
 - 门控是“宁可少答也不乱答”的显式取舍：正样本接受率 90.3%，被拒绝的正样本里只有 9/26 在 `k=5` 时本可命中 gold。
 - 100% 是上界，不是普适结论：judge 默认与回答模型同为 DeepSeek，存在自评偏好；需要换 judge 模型并人工抽查。
-- 端到端评估是直接 RAG 链路，不包含 MCP 工具选择、多轮改写和 Agent 循环。
+- 端到端评估是直接 RAG 链路，不包含 MCP 工具选择、多轮改写和 Agent 循环；多轮改写另有下方 `eval_multiturn.py` 评估，Agent 路径拒答有 middleware 单测 + 真实模型/ MCP 手工冒烟，但 Agent 全链路尚未自动化评估。
 
 **延迟（本机 CPU，本次空闲时段实测）**：检索 P50 2.0s / P95 2.5s；生成 P50 0.45s；judge P50 0.64s。检索仍是主要延迟来源（Reranker）；`final_k` 3→5 不增加 rerank 推理次数（仍只对 20 个候选打分一次）。
 
@@ -415,6 +425,31 @@ pytest                        # 全部
 >   --test-set eval/test_set_v3_gold.json \
 >   --negatives eval/negatives.json eval/negatives_hard.json \
 >   --answerable 80 --negative 20 --seed 42 --concurrency 3
+> ```
+
+### 多轮 query rewrite 评估（40 条）
+
+`scripts/generate_multiturn_testset.py` 用 DeepSeek 从 v3 测试项生成 **40 条多轮样本**：每条含前置 `history`（user/assistant 一轮）和依赖上下文的 `followup_question`（必须含指代/省略，如“那它为什么……”），并保留原独立问题为 `resolved_query` 及原金标。结果在 `eval/output/multiturn_v1_summary.json` / `multiturn_v1.jsonl`（`final_k=5`、门控 0.45）：
+
+| 检索查询 | 命中率（chunk any） | 95% CI |
+|---|---:|---|
+| raw 追问（单独检索） | **37.5%**（15/40） | 24.2% ~ 53.0% |
+| 改写后独立查询 | **85.0%**（34/40） | 70.9% ~ 92.9% |
+
+- **配对 bootstrap**：改写后 - raw = **+47.5%**（95% CI +32.5% ~ +62.5%，p<0.001）。
+- 结构：both=15，only_raw=0，only_rewritten=19，neither=6；改写 API 失败 0 次，40/40 条都产生改写；空检索 15→2。
+- 改写使用与线上相同的 `rag_core/query_rewrite.py` prompt 与清洗逻辑；改写模型 `deepseek-chat`。
+- **怎么读**：这证明“多轮指代直接检索会大幅退化、改写能补回来”；它只评估检索命中，不评估改写后的最终回答质量；测试集与改写出自同一模型家族，存在生成偏置；样本 40 条，CI 仍宽（±13~15pp）。
+
+> **可复现**：
+> ```bash
+> python scripts/generate_multiturn_testset.py \
+>   --input eval/test_set_v3_gold.json \
+>   --output eval/multiturn_test_set_v1.json --n 40 --seed 42
+> python eval/eval_multiturn.py \
+>   --test-set eval/multiturn_test_set_v1.json \
+>   --jsonl eval/output/multiturn_v1.jsonl \
+>   --summary eval/output/multiturn_v1_summary.json
 > ```
 
 ## 测试集自动生成
@@ -539,6 +574,8 @@ python eval/analyze_rerank.py \
 | **final_k 5** | **漏斗实验：候选@20 77.9% → final@3 59.9% → final@5 68.9%（无门控）；rerank 已打分，多返回几条几乎不增计算成本** |
 | **Rerank 并发上限** | **CPU 推理线程过多会互相抢核，排队反而更快** |
 | **健康探针分开** | **存活（liveness）看进程，就绪（readiness）看核心依赖；MySQL/Redis 非核心不阻断流量** |
+| **Agent 路径拒答** | **工具空结果时 middleware `jump_to=end` 注入固定拒答，确定性地阻止模型凭先验编造；非空但不足由 system prompt 约束** |
+| **多轮 query rewrite** | **指代/省略改写后才能检索命中（raw 37.5%→改写 85.0%）；有历史才触发、失败回退原问题；线上与评估共用 prompt** |
 | **开发期 volume 挂载** | **改代码不用 rebuild，迭代秒级** |
 | Docker 多阶段构建 | 镜像从 3.51 GB 降到 2.42 GB |
 | CPU 版 torch | 下载量从 5 GB 降到 600 MB |
@@ -551,7 +588,9 @@ python eval/analyze_rerank.py \
 - 两级门控只 gate 检索，不 gate 生成：返回空时工具说“没有找到”，Agent 仍可能靠先验继续生成；真正拒答需要 graph 分支或回答层充分性检查。
 - 第一级距离阈值只看向量 top-1，且在 BM25/RRF 之前判断；关键词强相关但向量距离大的 query 会被提前拒绝。
 - 可答性阈值是在 267 正 + 45 负的同分布测试集上标定的（负样本量小）；换语料/换 reranker 需要重新标定。
-- 端到端评估是直接 RAG 链路（检索 + 生成 + judge），不覆盖 MCP 工具选择、多轮改写和 Agent 循环。
+- 端到端评估是直接 RAG 链路（检索 + 生成 + judge）；多轮改写有独立检索命中评估（40 条、同模型生成），但 Agent 全链路（工具选择 + 多轮 + 拒答）仍缺自动化评估。
+- 多轮 rewrite 每轮有历史时多一次 LLM 调用（首轮跳过）；改写后的查询进入 LangGraph 记忆，MySQL 展示层保存用户原话——两层内容可能不完全一致。
+- 多轮评估集 40 条由 LLM 基于同一知识库生成，存在自产自测/生成偏置；改写与评估同用 DeepSeek，外部效度有限。
 - LLM-as-judge 默认与回答模型同为 DeepSeek，存在自评偏好；可通过 `JUDGE_*` 环境变量换模型，并人工抽查校准。
 - pymysql 仍是**同步客户端**：已加超时、合并写入并通过 `asyncio.to_thread` 移出事件循环，但仍无连接池（生产建议换 `aiomysql` / SQLAlchemy async）
 - 依赖只有下界、没有 lockfile；干净环境复现仍需验证

@@ -18,12 +18,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, StringConstraints
 from langchain.agents import create_agent
-from langchain.agents.middleware import SummarizationMiddleware
+from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware, hook_config
 from langchain_openai import ChatOpenAI
+from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.tools import load_mcp_tools
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+from rag_core.query_rewrite import (
+    build_rewrite_messages,
+    clean_rewrite_output,
+    content_to_text,
+)
 
 # 找 .env
 env_path = Path(__file__).resolve().parent.parent / ".env"
@@ -43,6 +50,23 @@ HISTORY_TRIGGER_MESSAGES = int(os.getenv("HISTORY_TRIGGER_MESSAGES", "20"))
 HISTORY_KEEP_MESSAGES = int(os.getenv("HISTORY_KEEP_MESSAGES", "10"))
 if HISTORY_KEEP_MESSAGES >= HISTORY_TRIGGER_MESSAGES:
     raise ValueError("HISTORY_KEEP_MESSAGES 必须小于 HISTORY_TRIGGER_MESSAGES")
+
+# ===== 多轮 query rewrite 与 Agent 路径拒答 =====
+ENABLE_QUERY_REWRITE = os.getenv("ENABLE_QUERY_REWRITE", "1").lower() not in ("0", "false", "no")
+QUERY_REWRITE_MODEL = os.getenv("QUERY_REWRITE_MODEL", AGENT_MODEL)
+QUERY_REWRITE_TIMEOUT = float(os.getenv("QUERY_REWRITE_TIMEOUT", "5"))
+if QUERY_REWRITE_TIMEOUT <= 0:
+    raise ValueError("QUERY_REWRITE_TIMEOUT 必须大于 0")
+REFUSAL_TEXT = "根据现有资料无法回答。"
+EMPTY_RETRIEVAL_MARKER = "知识库中没有找到相关信息"
+SYSTEM_PROMPT = (
+    "你是一个知识助手，回答问题时优先调用 search_knowledge 工具查询知识库。\n"
+    "规则：\n"
+    "1. 只依据 search_knowledge 返回的资料回答，禁止使用资料以外的知识或猜测。\n"
+    "2. 如果工具返回“知识库中没有找到相关信息。”或资料不足以回答，"
+    "只回复“根据现有资料无法回答。”。\n"
+    "3. 不要编造来源，回答简洁。"
+)
 
 # ===== API Key 鉴权（认证 + 租户识别）=====
 # 支持逗号分隔的多个 key：每个 key 是一个独立租户（principal）。
@@ -245,25 +269,114 @@ def ensure_table():
     finally:
         conn.close()
 
-# 全局 agent / MCP 管理器
+# 全局 agent / MCP 管理器 / 改写模型
 agent = None
 mcp_manager = None
+rewriter_model = None
 
 # ===== 消息内容归一化（str / content blocks 两种形态）=====
 def _chunk_text(content) -> str:
-    """把消息 content 归一化为纯文本；兼容字符串和 content blocks 列表。"""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
+    """兼容旧调用：委托给 rag_core.query_rewrite.content_to_text。"""
+    return content_to_text(content)
+
+
+class AnswerabilityMiddleware(AgentMiddleware):
+    """Agent 路径的确定性拒答分支。
+
+    检索工具返回“知识库中没有找到相关信息。”后，直接 jump 到结束并注入固定拒答，
+    不再进入下一次模型调用——避免模型无视空结果、凭先验继续编造。
+    只看「最后一条 human 之后」的工具消息，避免历史轮次的空结果误伤新问题。
+    """
+
+    @staticmethod
+    def _all_tool_results_empty(messages) -> bool:
+        last_human = -1
+        for i in range(len(messages) - 1, -1, -1):
+            if getattr(messages[i], "type", None) == "human":
+                last_human = i
+                break
+        if last_human < 0:
+            return False
+        tool_texts = [
+            content_to_text(getattr(msg, "content", ""))
+            for msg in messages[last_human + 1:]
+            if getattr(msg, "type", None) == "tool"
+        ]
+        return bool(tool_texts) and all(
+            EMPTY_RETRIEVAL_MARKER in text for text in tool_texts
+        )
+
+    def _refuse(self, state):
+        messages = state.get("messages", [])
+        if self._all_tool_results_empty(messages):
+            return {
+                "jump_to": "end",
+                "messages": [AIMessage(content=REFUSAL_TEXT)],
+            }
+        return None
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state, runtime):
+        return self._refuse(state)
+
+    @hook_config(can_jump_to=["end"])
+    async def abefore_model(self, state, runtime):
+        return self._refuse(state)
+
+
+def _state_messages(state) -> list:
+    values = getattr(state, "values", state)
+    if isinstance(values, dict):
+        return values.get("messages", []) or []
+    getter = getattr(values, "get", None)
+    if callable(getter):
+        return getter("messages", []) or []
+    return []
+
+
+async def resolve_query(agent, rewriter, config: dict, message: str) -> str:
+    """多轮查询改写：结合最近对话把指代性追问改写成独立查询。
+
+    任何失败（读取历史失败/改写超时/模型报错）都回退原问题，不影响主流程。
+    """
+    if not ENABLE_QUERY_REWRITE or rewriter is None:
+        return message
+    aget_state = getattr(agent, "aget_state", None)
+    if aget_state is None:
+        return message
+    try:
+        state = await asyncio.wait_for(aget_state(config), timeout=2)
+        prompt_messages = build_rewrite_messages(message, _state_messages(state))
+    except Exception as e:
+        print(f"[改写] 读取历史失败，使用原问题：{type(e).__name__}: {e}")
+        return message
+    if prompt_messages is None:
+        return message
+    try:
+        resp = await asyncio.wait_for(
+            rewriter.ainvoke(prompt_messages), timeout=QUERY_REWRITE_TIMEOUT
+        )
+        rewritten = clean_rewrite_output(getattr(resp, "content", resp), message)
+    except Exception as e:
+        print(f"[改写] 失败，使用原问题：{type(e).__name__}: {e}")
+        return message
+    if rewritten and rewritten != message:
+        print(f"[改写] {message!r} → {rewritten!r}")
+    return rewritten or message
+
+
+async def _last_state_answer(agent, config: dict) -> str:
+    """读取最后一条 AI 消息（用于 middle 注入的拒答等未走 token 流的情况）。"""
+    aget_state = getattr(agent, "aget_state", None)
+    if aget_state is None:
+        return ""
+    try:
+        state = await asyncio.wait_for(aget_state(config), timeout=2)
+        messages = _state_messages(state)
+        if messages and getattr(messages[-1], "type", None) == "ai":
+            return content_to_text(getattr(messages[-1], "content", "")).strip()
+    except Exception:
+        return ""
     return ""
 
 
@@ -387,7 +500,7 @@ async def _prewarm(tools):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global agent, mcp_manager
+    global agent, mcp_manager, rewriter_model
     print("[启动] 正在连接 MCP Server...")
 
     client = MultiServerMCPClient({
@@ -406,6 +519,17 @@ async def lifespan(app: FastAPI):
         base_url=os.getenv("DEEPSEEK_BASE_URL"),
         temperature=0,
         max_tokens=MAX_TOKENS,
+    )
+    rewriter_model = (
+        ChatOpenAI(
+            model=QUERY_REWRITE_MODEL,
+            api_key=os.getenv("DEEPSEEK_API_KEY"),
+            base_url=os.getenv("DEEPSEEK_BASE_URL"),
+            temperature=0,
+            max_tokens=256,
+        )
+        if ENABLE_QUERY_REWRITE
+        else None
     )
 
     # checkpointer 持久化路径：优先用 DATA_DIR（容器里由 compose 设定），
@@ -427,6 +551,8 @@ async def lifespan(app: FastAPI):
                 model,
                 tools=tools,
                 middleware=[
+                    # 检索返回空结果时直接结束并注入拒答，不让模型凭先验继续生成
+                    AnswerabilityMiddleware(),
                     # 消息数达到阈值时摘要压缩较早历史，只保留最近 KEEP 条
                     SummarizationMiddleware(
                         model=model,
@@ -435,11 +561,12 @@ async def lifespan(app: FastAPI):
                     )
                 ],
                 checkpointer=saver,
-                system_prompt="你是一个知识助手，回答问题时优先调用 search_knowledge 工具查询知识库。"
+                system_prompt=SYSTEM_PROMPT
             )
             print(
                 f"[启动] Agent 创建完成（持久化记忆 + 护栏：recursion_limit={RECURSION_LIMIT}, "
-                f"max_tokens={MAX_TOKENS}, 历史 {HISTORY_TRIGGER_MESSAGES} 条触发摘要、保留 {HISTORY_KEEP_MESSAGES} 条）"
+                f"max_tokens={MAX_TOKENS}, 历史 {HISTORY_TRIGGER_MESSAGES} 条触发摘要、保留 {HISTORY_KEEP_MESSAGES} 条, "
+                f"query_rewrite={'on' if ENABLE_QUERY_REWRITE else 'off'}）"
             )
 
             await asyncio.to_thread(ensure_table)
@@ -452,6 +579,7 @@ async def lifespan(app: FastAPI):
             if mcp_manager is not None:
                 await mcp_manager.close()
             mcp_manager = None
+            rewriter_model = None
             await _close_redis()
             print("[关闭] 服务停止")
 
@@ -567,8 +695,9 @@ async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
     }
 
     try:
+        resolved_message = await resolve_query(agent, rewriter_model, config, payload.message)
         result = await agent.ainvoke(
-            {"messages": [{"role": "user", "content": payload.message}]},
+            {"messages": [{"role": "user", "content": resolved_message}]},
             config=config
         )
         answer = _chunk_text(result["messages"][-1].content)
@@ -629,14 +758,17 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
                 "recursion_limit": RECURSION_LIMIT,
             }
 
+            resolved_message = await resolve_query(agent, rewriter_model, config, payload.message)
             parts = []
-            async for text in iter_answer_text(agent, payload.message, config):
+            async for text in iter_answer_text(agent, resolved_message, config):
                 parts.append(text)
                 yield _sse({"text": text})
 
             full_answer = "".join(parts)
             if not full_answer:
-                full_answer = "抱歉，我无法生成回答。"
+                # 中间件注入的拒答（jump_to=end）不走 token 流，从最终状态取最后一条 AI 消息
+                state_answer = await _last_state_answer(agent, config)
+                full_answer = state_answer or "抱歉，我无法生成回答。"
                 yield _sse({"text": full_answer})
 
             # 写 MySQL（展示层，失败不影响主流程）；同步 DB 丢线程池
