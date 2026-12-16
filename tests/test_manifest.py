@@ -36,6 +36,16 @@ def test_fingerprint_changes_with_content_and_path(tmp_path):
     assert docs_fingerprint(docs) != fp1
 
 
+def test_fingerprint_is_line_ending_agnostic(tmp_path):
+    docs_lf = tmp_path / "lf"
+    docs_crlf = tmp_path / "crlf"
+    docs_lf.mkdir()
+    docs_crlf.mkdir()
+    (docs_lf / "a.md").write_bytes(b"line1\nline2\n")
+    (docs_crlf / "a.md").write_bytes(b"line1\r\nline2\r\n")
+    assert docs_fingerprint(docs_lf) == docs_fingerprint(docs_crlf)
+
+
 def test_manifest_roundtrip_and_freshness(tmp_path):
     docs = tmp_path / "docs"
     _make_docs(docs, {"a.md": "hello"})

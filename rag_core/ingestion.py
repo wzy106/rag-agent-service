@@ -23,14 +23,19 @@ MANIFEST_FILE = "index_manifest.json"
 
 
 def docs_fingerprint(docs_dir: str | Path) -> str:
-    """docs/ 全量内容的确定性指纹（相对路径 + 原文），用于检测索引漂移。"""
+    """docs/ 全量内容的确定性指纹（相对路径 + 原文），用于检测索引漂移。
+
+    统一把 CRLF/CR 归一为 LF 再哈希：Windows 检出（git autocrlf）与 Linux CI
+    检出的字节不同，但内容语义相同，不能用换行差异触发误报。
+    """
     docs_dir = Path(docs_dir)
     digest = hashlib.sha256()
     for md_file in sorted(docs_dir.rglob("*.md")):
         rel_path = md_file.relative_to(docs_dir).as_posix()
+        content = md_file.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         digest.update(rel_path.encode("utf-8"))
         digest.update(b"\0")
-        digest.update(md_file.read_bytes())
+        digest.update(content)
         digest.update(b"\0")
     return digest.hexdigest()
 
