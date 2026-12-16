@@ -17,7 +17,6 @@ import argparse
 import json
 import pickle
 import re
-from collections import defaultdict
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent

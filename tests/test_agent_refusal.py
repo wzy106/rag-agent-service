@@ -7,7 +7,6 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
 
-from rag_api import api_agent as m
 from rag_api.api_agent import AnswerabilityMiddleware, EMPTY_RETRIEVAL_MARKER, REFUSAL_TEXT
 
 

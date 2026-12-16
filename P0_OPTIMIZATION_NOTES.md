@@ -1,14 +1,16 @@
-# P0–P5 优化笔记：从「能跑」到「有依据地调优」
+# P0–P6 优化笔记：从「能跑」到「有依据地调优」
 
-> 本文记录项目六轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
+> 本文记录项目七轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
 > P3 Agent 路径拒答 + 多轮 query rewrite + 多轮评估、P4 Agent 全链路评估 + 回答层充分性、
-> P5 SSE 事件协议/引用/反馈 + MySQL 异步连接池 + Reranker 延迟基准。
+> P5 SSE 事件协议/引用/反馈 + MySQL 异步连接池 + Reranker 延迟基准、
+> P6 配置/部署安全硬化 + 可观测性 + 引用校验与反馈回流。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 108 个、集成测试 4 个，共 112 个全部通过：
+> 全部完成后：单元测试 119 个、集成测试 4 个，共 123 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 108 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 108 deselected
+pytest -m "not integration" -q   # 119 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 119 deselected
+ruff check .                     # All checks passed!
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -656,11 +658,11 @@ except pymysql.err.OperationalError as e:
 ```bash
 # 只跑单元测试（不需要模型/数据库）
 python -m pytest -m "not integration" -q
-# 108 passed, 4 deselected
+# 119 passed, 4 deselected
 
 # 集成测试（需要本地模型与索引）
 python -m pytest -m integration -q
-# 4 passed, 108 deselected
+# 4 passed, 119 deselected
 ```
 
 ---
@@ -1667,13 +1669,150 @@ python -m pytest -m integration -q         # 4 passed, 108 deselected
 
 ---
 
-## 十一、剩余路线（后续）
+## 十一、P6：配置/部署硬化 + 可观测性 + 引用校验/反馈回流
+
+### 11.1 配置统一、部署安全硬化与依赖/CI 门禁
+
+#### 哪里坏了
+
+- 配置分散在 `api_agent.py` 的几十个 `os.getenv`，启动期只校验了少数几个数字；
+- CORS 是 `allow_origins=["*"]`；
+- Docker 容器以 root 运行、无 `HEALTHCHECK`，HF 缓存目录 `/root/.cache/huggingface` 也绑定在 root home；
+- compose 把 MySQL/Redis 端口暴露到 `0.0.0.0`，且 `depends_on` 不等待服务就绪；
+- 依赖只有下界没有 lockfile（`torch` 未显式固定 CPU 版本），CI 没有 lint。
+
+#### 怎么修
+
+1. **`rag_api/settings.py`（pydantic-settings）**：
+   - `Settings` 统一定义 `APP_ENV / DEEPSEEK_* / AGENT_MODEL / 护栏 / 历史窗口 / rewrite / sufficiency / 限流 / MySQL 池 / Redis / DATA_DIR / CORS_ORIGINS`；
+   - `Field(ge=1)`、`gt=0`、`model_validator` 校验 `HISTORY_KEEP_MESSAGES < HISTORY_TRIGGER_MESSAGES`；
+   - `cors_origin_list` 属性：production 下拒绝空或 `*`；`rewrite_model_name/sufficiency_model_name` 做模型回退；
+   - `api_agent.py` 改为从 `settings` 派生模块常量（保留模块级名字以便测试 monkeypatch 与兼容）。
+2. **CORS 白名单**：`CORS_ORIGINS` 默认 `http://localhost:8000,http://127.0.0.1:8000`；`CORSMiddleware(allow_origins=CORS_ORIGINS)`；
+   测试覆盖允许的 Origin 返回 `Access-Control-Allow-Origin`、未列入的 Origin 不返回。
+3. **Docker / Compose 硬化**：
+   - `Dockerfile`：创建 `app` 用户（uid 10001），`HOME=/home/app`、`HF_HOME=/home/app/.cache/huggingface`，`/app` 与缓存目录 `chown app:app`，`USER app`；
+     增加 `HEALTHCHECK` 请求 `/healthz`；复制 `rag_api/settings.py`、`client.html`；
+   - `docker-compose.yml` / `docker-compose.db.yml`：MySQL/Redis 端口改为 `127.0.0.1:...`；添加 `healthcheck`（`mysqladmin ping` / `redis-cli ping`）；
+     `agent-api` 的 `depends_on` 改为 `condition: service_healthy`；`HF_HOME`/volume 改到 `/home/app/.cache/huggingface`；
+   - 文档说明 Linux 宿主机需 `chown -R 10001:10001 hf_cache data`。
+4. **依赖锁定与 CI**：
+   - `requirements.lock` 固定全部直接依赖版本（含 `torch==2.14.1+cpu`）；Docker 使用 `-r requirements.lock`；
+   - `requirements-dev.txt` 继承 lock 并固定 `pytest==9.1.1 / httpx==0.28.1 / ruff==0.15.21`；
+   - `pyproject.toml` 配置 ruff（line-length 120、排除旧实验目录、忽略合理的 E402），CI 增加 `ruff check .` 步骤。
+   - `pydantic-settings>=2.0` 加入 requirements。
+
+#### 涉及的知识点
+
+- **配置即模型（pydantic-settings）**：类型/范围/关系在启动期一次性校验；属性做派生与安全策略（生产 CORS 禁止通配）。
+- **CORS 是浏览器策略不是鉴权**：`*` 会让任意站点脚本调用 API，生产应白名单；同源 `/demo` 不受 CORS 限制。
+- **非 root 容器**：最小权限原则；代价是 bind mount 目录 UID/GID 权限需要宿主机配合，`HOME`/缓存路径不能再依赖 `/root`。
+- **HEALTHCHECK 与依赖就绪**：容器健康探针看 `/healthz`，compose `depends_on: condition: service_healthy` 避免应用启动时 DB/Redis 尚未就绪。
+- **本地端口最小暴露**：DB/Redis 只绑定 `127.0.0.1`，避免 LAN 暴露；服务间走 Docker 内网服务名。
+- **直接依赖锁定 vs 全量 lock**：锁定直接依赖+CPU torch 能消除主要版本漂移，但传递依赖仍由解析器决定；全量哈希锁定是下一步。
+- **Lint 门禁**：统一风格/发现未使用导入与明显 bug（ruff --fix 清理 5 处）；E402 对脚本 `sys.path` 注入场景需要显式豁免。
+
+### 11.2 可观测性：结构化日志 + Prometheus 指标
+
+#### 哪里坏了
+
+- 全部 `print` 文本日志，难以被日志系统解析/检索，也没有统一 request 字段；
+- 没有任何指标：不知道请求量/延迟分布、限流命中、rewrite 成功率、门控/充分性拦截量、引用/反馈情况。
+
+#### 怎么修
+
+1. **`rag_core/logging_utils.py`**：`log_event(event, level="info", **fields)` 输出单行 JSON 到 stderr
+   （`ts` ISO UTC、`level`、`event` + 自定义字段）；`elapsed_ms(start)` 辅助；
+   `request_context` 中间件输出 `http_request` 事件（method/path/status/elapsed_ms/request_id）。
+2. **`rag_core/metrics.py`**：零第三方依赖的线程安全 `MetricsRegistry`：
+   - `inc(name, amount, **labels)` 计数器；
+   - `observe(name, value, **labels)` 直方图（固定 buckets `0.005 ~ 60s` + `+Inf`，累计输出 `_bucket/_sum/_count`）；
+   - `render()` 生成 Prometheus 文本格式（`# TYPE` + labels 转义）。
+3. **`GET /metrics`** 暴露 `METRICS.render()`。
+4. 埋点：
+   - middleware：`rag_http_requests_total{method,path,status}`、`rag_http_request_duration_seconds` 直方图；
+   - 限流：`rag_rate_limited_total`、`rag_redis_fail_open_total`；
+   - 对话：`rag_chat_requests_total{channel}`、`rag_stream_chunks_total`；
+   - 多轮改写：`rag_query_rewrite_total`、`rag_query_rewrite_changed_total`、`rag_query_rewrite_failed_total`；
+   - 充分性：`rag_sufficiency_checks_total`、`rag_sufficiency_insufficient_total`、`rag_sufficiency_errors_total`；
+   - 引用/反馈：`rag_citations_returned_total`、`rag_invalid_citations_total`、`rag_feedback_total{rating}`。
+5. 测试：`test_observability.py` 验证直方图累计/格式、JSON 日志字段、`/metrics` 指标出现。
+
+#### 涉及的知识点
+
+- **可观测性三支柱**：logs（离散事件，JSON 易采集）、metrics（聚合趋势/告警）、traces（请求链路）；本轮补齐 logs+metrics，OTel tracing 留后续。
+- **Prometheus 文本协议**：counter 用 `_total`、histogram 需要累计 bucket + `le` + `_sum/_count`；标签要低基数（避免 thread_id/query 这类高基数标签）。
+- **单行 JSON 日志**：`request_id` 可把一次请求的多条日志串起来，字段化避免正则解析；stderr 与 stdout 分离避免污染响应。
+- **线程安全指标**：FastAPI/线程池并发更新必须加锁；进程内指标在多个 worker 下各自独立，如需全局聚合要上 Prometheus multiprocess 模式或外部采集。
+- **指标≠监控系统**：暴露 `/metrics` 后需要 Prometheus/Grafana 抓取与告警规则，这一步属于部署侧。
+
+### 11.3 引用校验 + 反馈回流 + 前端多轮历史
+
+#### 哪里坏了
+
+- 系统提示没有要求模型在回答中标注来源；API 只返回本轮检索到的全部 citations，无法区分“回答真的引用了”和“只是候选”；
+- 模型可能编造 `[source#id]`，之前没有检测；
+- `/feedback` 只落库，没有导出回评估集的链路；
+- 演示页只能看单次回答，无法展示多轮上下文。
+
+#### 怎么修
+
+1. **系统提示**：`SYSTEM_PROMPT` 增加规则 3——在结论后标注 `[source#chunk_id]`（使用工具返回的方括号标记），只引用工具结果中出现过的来源。
+2. **引用校验** `rag_core/citations.py`：
+   - `extract_refs_from_answer(answer)` 提取回答正文中的 `[source#chunk_id]`（去重保序）；
+   - `validate_citations(tool_texts, answer)` 返回 `(citations, invalid_citations)`，citations 每项带 `cited: bool`；
+     invalid 是回答里出现但不在本轮检索结果中的引用。
+   - `/chat` 响应新增 `invalid_citations`；SSE `citations` 事件 payload 为 `{"items": [...cited...], "invalid_refs": [...]}`；
+     并埋点 `rag_citations_returned_total` / `rag_invalid_citations_total`。
+3. **反馈回流**：
+   - `rag_core/feedback_export.py::feedback_row_to_badcase` 纯函数；
+   - `scripts/export_feedback_badcases.py` 从 `feedback` 表按 `rating` 导出 JSONL（默认 `down`，含 owner/thread/question/answer/comment/created_at/status=needs_review）。
+4. **前端 `client.html`**：
+   - citations 列表标记“回答已引用/检索候选未显式引用”，有 invalid refs 时展示红色警告；
+   - 新增「加载历史」：`GET /history` 带 Bearer token，展示多轮记录；回答完成后自动刷新历史。
+5. 测试：cited/invalid 校验、chat/SSE 协议、反馈导出纯函数、前端 `/demo` 可达。
+
+#### 涉及的知识点
+
+- **引用审计 ≠ 事实验证**：只能检查引用的 `source#chunk_id` 是否存在/在检索集合内，以及哪些候选被显式引用；
+  无法判断引用内容是否真的支撑结论（需要 NLI/LLM 逐句核验）。
+- **引用标记的设计**：让模型复用工具输出里的 `[source#chunk_id]`，避免再维护“编号→来源”映射表，也便于前端直接渲染。
+- **反馈闭环（feedback flywheel）**：线上差评 → bad case JSONL → 人工复核 → 加入评估集/回归测试，比离线自造数据更贴近真实分布。
+- **反馈数据敏感性与授权**：导出脚本只读库、不自动删除线上数据（硬删除会让历史缺失）；JSONL 含用户问题/回答，需脱敏后入评估集。
+- **历史与多轮展示**：`/history` 返回按 `id DESC` 最近记录，前端反转后按时间展示；历史展示与 LangGraph 记忆分属展示层/状态层，不要求逐条一致。
+
+### 11.4 本轮修改清单与验证
+
+| 文件 | 修改内容 |
+|---|---|
+| `rag_api/settings.py` | pydantic-settings 统一配置/校验/CORS 生产约束 |
+| `rag_api/api_agent.py` | settings 派生配置；CORS 白名单；metrics 埋点 + `/metrics`；JSON 访问日志；引用校验/invalid_citations；SSE citations payload；复用 settings 的 MySQL/Redis/模型配置 |
+| `rag_core/citations.py` | `extract_refs_from_answer`、`validate_citations`（cited/invalid） |
+| `rag_core/logging_utils.py` / `rag_core/metrics.py` | JSON 日志、Prometheus 文本指标注册表 |
+| `rag_core/feedback_export.py` / `scripts/export_feedback_badcases.py` | 反馈行→bad case 映射与导出脚本 |
+| `rag_api/client.html` | 引用 cited/invalid 展示、加载历史按钮/多轮历史展示 |
+| `Dockerfile` / `docker-compose.yml` / `docker-compose.db.yml` | 非 root uid 10001、HF_HOME 路径、HEALTHCHECK、DB/Redis 绑定 127.0.0.1、健康检查与 depends_on 条件 |
+| `requirements.lock` / `requirements-dev.txt` / `requirements.txt` / `pyproject.toml` / `.github/workflows/ci.yml` | 直接依赖锁定（CPU torch）、ruff 配置与 CI lint 步骤、pydantic-settings 依赖 |
+| `.env.example` / `README.md` | CORS/MYSQL_POOL_SIZE/新路径、Metric/日志/引用校验/反馈导出、安全硬化与设计决策 |
+| `tests/test_observability.py` / `tests/test_stream.py` / `tests/test_api_units.py` / `tests/test_health.py` | 指标/日志/CORS/Settings/引用校验/反馈导出测试；SSE citations 字段更新等 |
+
+验证：
+
+```bash
+python -m pytest -m "not integration" -q   # 119 passed, 4 deselected
+python -m pytest -m integration -q         # 4 passed, 119 deselected
+ruff check .                               # All checks passed!
+```
+
+---
+
+## 十二、剩余路线（后续）
 
 1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--no-sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
 2. MCP Server 拆独立 HTTP 服务，API 侧超时/重试/熔断。
 3. checkpoint 过期线程清理；多 worker 部署时换 Postgres checkpointer。
-4. 完整指标（Prometheus）/链路追踪（OpenTelemetry）；结构化 JSON 日志。
-5. 配置统一到 `pydantic-settings`；依赖锁定 lockfile；CI 增加 lint/类型检查与评估回归门禁。
+4. 链路追踪（OpenTelemetry）与指标外部采集/告警（Prometheus/Grafana）；多 worker 指标聚合。
+5. 类型检查（mypy/pyright）接入 CI；传递依赖全量哈希锁定。
 6. 检索质量路线：父子文档检索、chunk 参数；残余 hard 负样本的回答层充分性阈值/样本校准（当前 prompt 未完全标定）。
 7. 多轮评估集扩充（人工标注/独立模型生成，增加指代多样性与多轮轮数）与改写延迟/成本评估。
-8. 安全/部署收尾：CORS 白名单、容器非 root、DB/Redis 端口部署收敛、Docker HEALTHCHECK。
+8. 反馈数据人工复核流程与自动并入评估集；引用语义核验（引用是否真的支撑结论）。

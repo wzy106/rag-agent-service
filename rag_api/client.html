@@ -21,6 +21,11 @@
     .citation { font-size: 13px; padding: 4px 8px; margin: 4px 0; background: #f6f8fa; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
     .feedback { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .muted { color: #57606a; font-size: 13px; }
+    .history { margin-top: 8px; font-size: 13px; white-space: pre-wrap; }
+    .history-turn { padding: 6px 0; border-bottom: 1px dashed #eaeef2; }
+    .history-role { font-weight: 600; margin-right: 6px; }
+    .citation.cited { background: #dafbe1; }
+    .citation-warning { font-size: 13px; color: #cf222e; margin-top: 6px; }
   </style>
 </head>
 <body>
@@ -60,6 +65,14 @@
     <span id="feedbackStatus" class="muted"></span>
   </div>
 
+  <div class="panel">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <span class="muted">对话历史（多轮上下文）</span>
+      <button id="historyBtn" class="secondary">加载历史</button>
+    </div>
+    <div id="history" class="history"></div>
+  </div>
+
   <script>
     const $ = (id) => document.getElementById(id);
     const baseUrlEl = $("baseUrl");
@@ -73,6 +86,8 @@
     const feedbackPanel = $("feedbackPanel");
     const commentEl = $("comment");
     const feedbackStatus = $("feedbackStatus");
+    const historyEl = $("history");
+    const historyBtn = $("historyBtn");
 
     if (location.origin && location.origin.startsWith("http")) {
       baseUrlEl.value = location.origin;
@@ -89,19 +104,29 @@
       answerEl.textContent = currentAnswer;
     }
 
-    function renderCitations(items) {
+    function renderCitations(items, invalidRefs) {
       citationsEl.innerHTML = "";
-      if (!items || !items.length) return;
-      const title = document.createElement("div");
-      title.className = "muted";
-      title.textContent = "引用来源";
-      citationsEl.appendChild(title);
-      items.forEach((item) => {
+      if (!items || !items.length) {
+        if (!invalidRefs || !invalidRefs.length) return;
+      } else {
+        const title = document.createElement("div");
+        title.className = "muted";
+        title.textContent = "引用来源";
+        citationsEl.appendChild(title);
+      }
+      (items || []).forEach((item) => {
         const div = document.createElement("div");
-        div.className = "citation";
-        div.textContent = item.ref || `${item.source}#${item.chunk_id}`;
+        div.className = "citation" + (item.cited ? " cited" : "");
+        const suffix = item.cited ? "（回答已引用）" : "（检索候选，回答未显式引用）";
+        div.textContent = (item.ref || `${item.source}#${item.chunk_id}`) + suffix;
         citationsEl.appendChild(div);
       });
+      if (invalidRefs && invalidRefs.length) {
+        const warn = document.createElement("div");
+        warn.className = "citation-warning";
+        warn.textContent = "回答引用了本轮检索中不存在的来源：" + invalidRefs.map((r) => r.ref || `${r.source}#${r.chunk_id}`).join("，");
+        citationsEl.appendChild(warn);
+      }
     }
 
     function handleSseEvent(raw) {
@@ -124,7 +149,7 @@
         const p = payload || {};
         setStatus(`工具 ${p.name || "unknown"} 调用 ${p.calls ?? "-"} 次` + (p.empty ? "（未找到结果）" : ""));
       } else if (eventName === "citations") {
-        renderCitations((payload && payload.items) || []);
+        renderCitations((payload && payload.items) || [], (payload && payload.invalid_refs) || []);
       } else if (eventName === "error") {
         setStatus(`错误：${(payload && payload.error) || "未知错误"}`);
       } else if (eventName === "done") {
@@ -134,6 +159,7 @@
         if (!p.error) {
           feedbackPanel.hidden = false;
           feedbackStatus.textContent = "";
+          loadHistory();
         }
       }
     }
@@ -229,7 +255,48 @@
       }
     }
 
+    async function loadHistory() {
+      const base = baseUrlEl.value.trim().replace(/\/+$/, "");
+      const key = apiKeyEl.value.trim();
+      const threadId = threadIdEl.value.trim();
+      if (!base || !key || !threadId) {
+        historyEl.textContent = "请先填写 API 地址、API Key 和 thread_id";
+        return;
+      }
+      historyEl.textContent = "加载中...";
+      try {
+        const resp = await fetch(
+          `${base}/history?thread_id=${encodeURIComponent(threadId)}&limit=20`,
+          { headers: { Authorization: `Bearer ${key}` } }
+        );
+        if (!resp.ok) {
+          historyEl.textContent = `加载失败（HTTP ${resp.status}）`;
+          return;
+        }
+        const data = await resp.json();
+        const messages = (data.messages || []).slice().reverse();
+        historyEl.innerHTML = "";
+        if (!messages.length) {
+          historyEl.textContent = "暂无历史记录";
+          return;
+        }
+        messages.forEach((msg) => {
+          const div = document.createElement("div");
+          div.className = "history-turn";
+          const role = document.createElement("span");
+          role.className = "history-role";
+          role.textContent = msg.role === "human" ? "用户" : "助手";
+          div.appendChild(role);
+          div.appendChild(document.createTextNode(msg.content || ""));
+          historyEl.appendChild(div);
+        });
+      } catch (err) {
+        historyEl.textContent = `加载失败：${err}`;
+      }
+    }
+
     sendBtn.addEventListener("click", sendMessage);
+    historyBtn.addEventListener("click", loadHistory);
     $("upBtn").addEventListener("click", () => sendFeedback("up"));
     $("downBtn").addEventListener("click", () => sendFeedback("down"));
     messageEl.addEventListener("keydown", (e) => {

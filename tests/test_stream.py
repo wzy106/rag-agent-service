@@ -169,10 +169,23 @@ def test_chat_stream_emits_tool_and_citations_events(api, client):
     tool_events = [payload for event, payload in events if event == "tool"]
     assert tool_events == [{"name": "search_knowledge", "calls": 1, "empty": False}]
     citation_events = [payload for event, payload in events if event == "citations"]
-    assert citation_events[0]["items"] == [
-        {"source": "docs/a.md", "chunk_id": "0123456789abcdef", "ref": "docs/a.md#0123456789abcdef"},
-        {"source": "docs/b.md", "chunk_id": "fedcba9876543210", "ref": "docs/b.md#fedcba9876543210"},
-    ]
+    assert citation_events[0] == {
+        "items": [
+            {
+                "source": "docs/a.md",
+                "chunk_id": "0123456789abcdef",
+                "ref": "docs/a.md#0123456789abcdef",
+                "cited": False,
+            },
+            {
+                "source": "docs/b.md",
+                "chunk_id": "fedcba9876543210",
+                "ref": "docs/b.md#fedcba9876543210",
+                "cited": False,
+            },
+        ],
+        "invalid_refs": [],
+    }
     assert events[-1][0] == "done"
 
 
@@ -202,7 +215,45 @@ def test_chat_response_includes_citations_and_thread_id(api, client):
     assert body["reply"] == "根据资料回答"
     assert body["thread_id"] == "t1"
     assert body["citations"] == [
-        {"source": "docs/a.md", "chunk_id": "0123456789abcdef", "ref": "docs/a.md#0123456789abcdef"}
+        {
+            "source": "docs/a.md",
+            "chunk_id": "0123456789abcdef",
+            "ref": "docs/a.md#0123456789abcdef",
+            "cited": False,
+        }
+    ]
+    assert body["invalid_citations"] == []
+
+
+class _CitedChatAgentWithRefs:
+    async def ainvoke(self, payload, config=None):
+        from types import SimpleNamespace
+
+        return {
+            "messages": [
+                SimpleNamespace(type="human", content="问题"),
+                SimpleNamespace(
+                    type="tool",
+                    content="[docs/a.md#0123456789abcdef]\n检索资料",
+                ),
+                SimpleNamespace(
+                    type="ai",
+                    content="结论见 [docs/a.md#0123456789abcdef] 和 [docs/x.md#ffffffffffffffff]",
+                ),
+            ]
+        }
+
+
+def test_chat_response_validates_cited_and_invalid_refs(api, client):
+    module, _ = api
+    module.agent = _CitedChatAgentWithRefs()
+
+    r = client.post("/chat", json={"message": "问题", "thread_id": "t1"}, headers=ALICE)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["citations"][0]["cited"] is True
+    assert body["invalid_citations"] == [
+        {"source": "docs/x.md", "chunk_id": "ffffffffffffffff", "ref": "docs/x.md#ffffffffffffffff"}
     ]
 
 

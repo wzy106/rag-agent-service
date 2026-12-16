@@ -82,7 +82,10 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **MCP 工具输出带 chunk_id**：返回 `[source#chunk_id]`，非流式 `/chat` 返回 `citations`，流式在 `citations` 事件下发
 - **MySQL 展示层（异步连接池）**：`aiomysql` 连接池（`MYSQL_POOL_SIZE`，默认 5）承载对话历史与反馈；`/history` 只查自己租户的记录；写历史失败只记日志不阻断回答
 - **反馈闭环**：`POST /feedback` 按租户记录 `up/down`、问题、回答与评论，供后续 bad case 回流评估集
-- **可用的演示页**：`rag_api/client.html` 支持配置 API 地址/Key/thread_id、SSE 流式渲染、工具状态、引用来源展示与反馈提交
+- **可用的演示页**：`rag_api/client.html` 支持配置 API 地址/Key/thread_id、SSE 流式渲染、工具状态、引用来源展示、加载多轮历史与反馈提交
+- **引用校验**：系统提示要求回答标注 `[source#chunk_id]`；API 返回 `citations[*].cited` 与 `invalid_citations`（引用不存在来源的标记）
+- **可观测性**：结构化 JSON 访问日志（`event=http_request`）+ `/metrics` Prometheus 指标（HTTP 请求/耗时、限流命中、rewrite/sufficiency 计数、引用/反馈计数）
+- **部署安全硬化**：CORS 白名单（production 禁止 `*`）、容器非 root（uid 10001）、MySQL/Redis 仅绑定 `127.0.0.1`、Docker `HEALTHCHECK`、`pydantic-settings` 启动校验、`requirements.lock` 直接依赖锁定
 - **Agent 护栏**：`recursion_limit`（默认 10）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸
 - **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
 - **友好错误处理**：异常映射为可读提示，不泄漏 API key、路径等内部信息
@@ -158,7 +161,7 @@ docker compose down
 
 ```yaml
 volumes:
-  - ./hf_cache:/root/.cache/huggingface
+  - ./hf_cache:/home/app/.cache/huggingface
   - ./data:/app/data
   - ./rag_api:/app/rag_api
   - ./mcp_test:/app/mcp_test
@@ -166,6 +169,8 @@ volumes:
   - ./docs:/app/docs
   - ./faiss_index:/app/faiss_index
 ```
+
+> 镜像以非 root 用户 `app`（uid 10001）运行，并带 `HEALTHCHECK`（探测 `/healthz`）；Linux 宿主机需确保挂载目录可写：`sudo chown -R 10001:10001 hf_cache data`。MySQL/Redis 端口只在 `127.0.0.1` 暴露；`.env` 配置 `CORS_ORIGINS` 白名单（production 下禁止 `*`）。容器使用 `requirements.lock` 安装已锁定版本的直接依赖（含 `torch==2.14.1+cpu`）。
 
 好处：**改代码不用 rebuild**。改完 `rag_api/api_agent.py` 只要：
 
@@ -185,6 +190,7 @@ docker compose restart agent-api
 | GET | `/healthz` | 否 | 否 | 存活探针（进程能响应即 ok） |
 | GET | `/readyz` | 否 | 否 | 就绪探针：Agent/MCP 不可用返回 503；MySQL/Redis 只报告不阻断 |
 | GET | `/demo` | 否 | 否 | 同源演示页（`client.html`） |
+| GET | `/metrics` | 否 | 否 | Prometheus 文本格式指标 |
 | POST | `/chat` | ✅ Bearer token | 20/分钟 | 普通对话（thread_id 必填） |
 | POST | `/chat/stream` | ✅ Bearer token | 20/分钟 | 流式对话（SSE） |
 | GET | `/history` | ✅ Bearer token | 否 | 查看对话历史（只返回**自己租户**的记录） |
@@ -272,7 +278,7 @@ event: tool
 data: {"name": "search_knowledge", "calls": 1, "empty": false}
 
 event: citations
-data: {"items": [{"source": "notes/01.md", "chunk_id": "0123456789abcdef", "ref": "notes/01.md#0123456789abcdef"}]}
+data: {"items": [{"source": "notes/01.md", "chunk_id": "0123456789abcdef", "ref": "notes/01.md#0123456789abcdef", "cited": true}], "invalid_refs": []}
 
 event: done
 data: {"thread_id": "user_001", "elapsed_ms": 1234.5}
@@ -284,8 +290,9 @@ event: done
 data: {"thread_id": "user_001", "elapsed_ms": 12.3, "error": true}
 ```
 
-- `/chat` 非流式响应为 `{"reply": "...", "thread_id": "...", "citations": [...]}`，引用同样来自工具输出 `[source#chunk_id]`。
-- 演示页：服务启动后打开 `http://127.0.0.1:8000/demo`（或本地直接打开 `rag_api/client.html`），填写 API 地址、API Key、thread_id 即可流式对话、查看引用并提交 `up/down` 反馈（写入 `feedback` 表）。
+- `/chat` 非流式响应为 `{"reply": "...", "thread_id": "...", "citations": [...], "invalid_citations": [...]}`。系统提示要求回答在结论后用 `[source#chunk_id]` 标注来源；`citations[*].cited` 表示回答正文是否显式引用了该检索结果，`invalid_citations` 是回答里出现但不在本轮检索结果中的引用。
+- 演示页：服务启动后打开 `http://127.0.0.1:8000/demo`（或本地直接打开 `rag_api/client.html`），填写 API 地址、API Key、thread_id 即可流式对话、查看引用并提交 `up/down` 反馈；支持「加载历史」查看 `thread_id` 的多轮上下文。
+- 反馈回流：`python scripts/export_feedback_badcases.py --rating down --limit 100 --output eval/output/feedback_badcases.jsonl` 把差评导出为待人工复核的 bad case JSONL。
 - 反馈接口示例：
 
 ```bash
@@ -318,7 +325,8 @@ RATE_LIMIT_PER_MINUTE=20
 | `MYSQL_PASSWORD` | `root123` | MySQL 密码 |
 | `API_KEY` | `dev-key-change-me` | 接口鉴权用的 Bearer token（单租户） |
 | `API_KEYS` | — | 逗号分隔的多个 key，每个 key 一个独立租户；设置后优先于 `API_KEY` |
-| `APP_ENV` | `development` | `production` 下拒绝使用默认 key 启动（fail-closed） |
+| `APP_ENV` | `development` | `production` 下拒绝默认 key 启动且 CORS 禁止 `*` |
+| `CORS_ORIGINS` | `http://localhost:8000,http://127.0.0.1:8000` | CORS 允许来源（逗号分隔；production 必须显式白名单） |
 | `MAX_MESSAGE_CHARS` | `8000` | 单条用户消息最大长度（超出返回 422） |
 | `HISTORY_TRIGGER_MESSAGES` | `20` | 历史消息达到该数时触发摘要压缩 |
 | `HISTORY_KEEP_MESSAGES` | `10` | 摘要后保留最近多少条消息（必须小于触发阈值） |
@@ -348,7 +356,7 @@ RATE_LIMIT_PER_MINUTE=20
 | `MYSQL_HOST` | `mysql` | 容器内用服务名，不用 localhost |
 | `REDIS_HOST` | `redis` | 容器内用服务名，本地开发用 `localhost` |
 | `REDIS_PORT` | `6379` | Redis 端口 |
-| `HF_HOME` | `/root/.cache/huggingface` | 模型缓存目录 |
+| `HF_HOME` | `/home/app/.cache/huggingface` | 模型缓存目录 |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | 国内镜像 |
 | `HF_HUB_OFFLINE` | `1` | 离线模式 |
 | `TRANSFORMERS_OFFLINE` | `1` | 离线模式 |
@@ -377,6 +385,7 @@ pytest                        # 全部
 | 单元（`test_query_rewrite.py` / `test_query_rewrite_api.py`） | 历史格式化/改写消息构造/输出清洗；多轮改写生效、首轮跳过、失败回退、流式使用改写、DB 存原话 | 否 |
 | 单元（`test_agent_refusal.py`） | middleware 空检索拒答、历史轮次不误伤、真实 `create_agent` 图跳转（假模型只调 1 次）、非空结果正常作答、流式从 state 兜底拒答、异步充分性拦截/fail-open | 否 |
 | 单元（`test_sufficiency.py` / `test_agent_eval_helpers.py`） | 充分性 prompt 构造、JSON 解析与默认值、checker 调用、评估脚本的工具引用/最终回答/拒答判定/Wilson 速率计算 | 否 |
+| 单元（`test_observability.py`） | 指标注册表/Prometheus 文本渲染、JSON 结构化日志、`/metrics`、CORS 白名单、Settings 生产校验、引用校验、反馈导出 | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
@@ -661,6 +670,10 @@ python eval/analyze_rerank.py \
 | **反馈接口** | **`POST /feedback` + `feedback` 表按租户存储，bad case 可回流评估集；前端演示页支持一键反馈** |
 | **MySQL 异步连接池** | **`aiomysql.create_pool` 懒加载，替换同步 pymysql + `to_thread`；`MYSQL_POOL_SIZE` 可配** |
 | **Reranker 基准负结果** | **ONNX/INT8/降 max_length/降线程实测均无收益或分数漂移，保持 torch 默认并记录基准** |
+| **pydantic-settings 配置** | **环境变量统一建模与启动期校验（范围/关系/CORS 生产约束），减少分散的 os.getenv** |
+| **非 root + HEALTHCHECK + 端口收敛** | **容器以 uid 10001 运行，DB/Redis 只绑 127.0.0.1，镜像自带 /healthz 探针** |
+| **可观测性** | **结构化 JSON 访问日志 + `/metrics`（HTTP 延迟直方图、限流/改写/充分性/引用/反馈指标）** |
+| **引用校验 + 反馈回流** | **系统提示要求 `[source#chunk_id]`；API 校验 cited/invalid_citations；`export_feedback_badcases.py` 导出差评** |
 | **Agent 路径拒答** | **工具空结果时 middleware `jump_to=end` 注入固定拒答；非空资料再过 LLM 充分性检查（fail-open）；非空但不足由 system prompt 约束** |
 | **回答层充分性** | **reranker 分数门控后仍可能放过 near-domain 资料；生成前用 LLM-as-checker 判资料是否包含关键事实，失败不阻断主流程** |
 | **多轮 query rewrite** | **指代/省略改写后才能检索命中（raw 37.5%→改写 85.0%）；有历史才触发、失败回退原问题；线上与评估共用 prompt** |
@@ -682,7 +695,10 @@ python eval/analyze_rerank.py \
 - 多轮评估集 40 条由 LLM 基于同一知识库生成，存在自产自测/生成偏置；改写与评估同用 DeepSeek，外部效度有限。
 - LLM-as-judge 默认与回答模型同为 DeepSeek，存在自评偏好；可通过 `JUDGE_*` 环境变量换模型，并人工抽查校准。
 - MySQL 已切 `aiomysql` 异步连接池（`MYSQL_POOL_SIZE=5`）；历史/反馈仍属展示与采集层，写失败只记日志不影响问答
-- 依赖只有下界、没有 lockfile；干净环境复现仍需验证
+- `requirements.lock` 锁定直接依赖版本（含 `torch==2.14.1+cpu`）；传递依赖仍由 pip 解析，尚未做全量哈希锁定
+- SSE 协议已从旧版 `data: {"text"}` + `[DONE]` 改为具名事件（`token/tool/citations/error/done`），旧客户端需要同步适配
+- 引用校验只能发现“回答引用了不存在的来源”，不能保证每条结论都被引用或引用与结论语义一致
+- 反馈导出只做 JSONL 导出，尚未自动合并进评估集/标注流程
 - **Rerank 基准**（`eval/benchmark_rerank.py`，6 条样本×20 候选）：torch 14 线程/512 约 1.45s/query；降 `max_length` 无收益（文本未触及截断），降线程更慢；ONNX FP32 0.80x、INT8 0.98x 且 INT8 分数漂移（top5 重合 4.33/5）→ 未采用，保持 torch 默认与现有阈值
 - **Rerank 单次精排 CPU 上约 2~7 秒**（20 候选，不同机器/负载实测）；精确 query 缓存命中时跳过粗排与精排；首次/未命中仍承担该耗时
 - 检索缓存是**进程内精确匹配**，不跨进程共享；多副本部署时各自预热

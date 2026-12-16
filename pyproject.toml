@@ -9,3 +9,22 @@ filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore:pkg_resources is deprecated:UserWarning",
 ]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = [
+    "first_test",
+    "langchain_test",
+    "langgraph_test",
+    "stream_test",
+    "hf_cache",
+    "data",
+    ".venv",
+    ".venv-test",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+# E402：脚本/测试为了先注入项目根到 sys.path 再 import 本地模块，属有意为之
+ignore = ["E402"]

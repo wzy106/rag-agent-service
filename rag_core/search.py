@@ -270,7 +270,7 @@ def _get_reranker():
                 from sentence_transformers import CrossEncoder
                 print(f"[Reranker] 加载 {RERANKER_MODEL}（max_length={RERANK_MAX_LENGTH}）...", file=sys.stderr)
                 _reranker = CrossEncoder(RERANKER_MODEL, max_length=RERANK_MAX_LENGTH)
-                print(f"[Reranker] 加载完成", file=sys.stderr)
+                print("[Reranker] 加载完成", file=sys.stderr)
     return _reranker
 
 

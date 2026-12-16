@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Depends, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware, hook_config
@@ -33,40 +33,37 @@ from rag_core.query_rewrite import (
     content_to_text,
 )
 from rag_core.sufficiency import check_sufficiency
-from rag_core.citations import extract_citations
+from rag_core.citations import validate_citations
+from rag_core.logging_utils import log_event
+from rag_core.metrics import METRICS
+from rag_api.settings import settings
 
-# 找 .env
+# 找 .env（供仍直接读 os.getenv 的少数位置使用；数值/开关统一由 Settings 校验）
 env_path = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(env_path)
 
-# ===== 护栏配置 =====
-AGENT_MODEL = os.getenv("AGENT_MODEL", "deepseek-chat")
-RECURSION_LIMIT = int(os.getenv("RECURSION_LIMIT", "10"))
-MAX_TOKENS = int(os.getenv("MAX_TOKENS", "2000"))
-MAX_MESSAGE_CHARS = int(os.getenv("MAX_MESSAGE_CHARS", "8000"))
-if RECURSION_LIMIT < 1 or MAX_TOKENS < 1:
-    raise ValueError("RECURSION_LIMIT 和 MAX_TOKENS 必须为正整数")
+# ===== 配置（pydantic-settings 统一校验）=====
+AGENT_MODEL = settings.agent_model
+DEEPSEEK_API_KEY = settings.deepseek_api_key
+DEEPSEEK_BASE_URL = settings.deepseek_base_url
+RECURSION_LIMIT = settings.recursion_limit
+MAX_TOKENS = settings.max_tokens
+MAX_MESSAGE_CHARS = settings.max_message_chars
 
 # 记忆窗口：消息数达到 TRIGGER 时把较早历史摘要压缩，只保留最近 KEEP 条，
 # 避免多轮对话把完整历史无限带入模型（token/延迟/checkpoints.db 持续增长）。
-HISTORY_TRIGGER_MESSAGES = int(os.getenv("HISTORY_TRIGGER_MESSAGES", "20"))
-HISTORY_KEEP_MESSAGES = int(os.getenv("HISTORY_KEEP_MESSAGES", "10"))
-if HISTORY_KEEP_MESSAGES >= HISTORY_TRIGGER_MESSAGES:
-    raise ValueError("HISTORY_KEEP_MESSAGES 必须小于 HISTORY_TRIGGER_MESSAGES")
+HISTORY_TRIGGER_MESSAGES = settings.history_trigger_messages
+HISTORY_KEEP_MESSAGES = settings.history_keep_messages
 
 # ===== 多轮 query rewrite 与 Agent 路径拒答 =====
-ENABLE_QUERY_REWRITE = os.getenv("ENABLE_QUERY_REWRITE", "1").lower() not in ("0", "false", "no")
-QUERY_REWRITE_MODEL = os.getenv("QUERY_REWRITE_MODEL", AGENT_MODEL)
-QUERY_REWRITE_TIMEOUT = float(os.getenv("QUERY_REWRITE_TIMEOUT", "5"))
-if QUERY_REWRITE_TIMEOUT <= 0:
-    raise ValueError("QUERY_REWRITE_TIMEOUT 必须大于 0")
+ENABLE_QUERY_REWRITE = settings.enable_query_rewrite
+QUERY_REWRITE_MODEL = settings.rewrite_model_name
+QUERY_REWRITE_TIMEOUT = settings.query_rewrite_timeout
 
 # ===== 回答层充分性检查（工具返回非空资料后的二次判断）=====
-ENABLE_SUFFICIENCY_CHECK = os.getenv("ENABLE_SUFFICIENCY_CHECK", "1").lower() not in ("0", "false", "no")
-SUFFICIENCY_MODEL = os.getenv("SUFFICIENCY_MODEL", AGENT_MODEL)
-SUFFICIENCY_TIMEOUT = float(os.getenv("SUFFICIENCY_TIMEOUT", "5"))
-if SUFFICIENCY_TIMEOUT <= 0:
-    raise ValueError("SUFFICIENCY_TIMEOUT 必须大于 0")
+ENABLE_SUFFICIENCY_CHECK = settings.enable_sufficiency_check
+SUFFICIENCY_MODEL = settings.sufficiency_model_name
+SUFFICIENCY_TIMEOUT = settings.sufficiency_timeout
 REFUSAL_TEXT = "根据现有资料无法回答。"
 EMPTY_RETRIEVAL_MARKER = "知识库中没有找到相关信息"
 SYSTEM_PROMPT = (
@@ -75,8 +72,24 @@ SYSTEM_PROMPT = (
     "1. 只依据 search_knowledge 返回的资料回答，禁止使用资料以外的知识或猜测。\n"
     "2. 如果工具返回“知识库中没有找到相关信息。”或资料不足以回答，"
     "只回复“根据现有资料无法回答。”。\n"
-    "3. 不要编造来源，回答简洁。"
+    "3. 引用资料时在对应结论后标注来源 [source#chunk_id]（使用工具返回的方括号标记），"
+    "只引用工具结果里出现过的来源，不要编造来源。\n"
+    "4. 回答简洁，不要输出无关解释。"
 )
+
+# ===== 数据库 / 限流 / CORS 配置 =====
+MYSQL_HOST = settings.mysql_host
+MYSQL_PORT = settings.mysql_port
+MYSQL_USER = settings.mysql_user
+MYSQL_PASSWORD = settings.mysql_password
+MYSQL_DATABASE = settings.mysql_database
+MYSQL_POOL_MIN_SIZE = 1
+MYSQL_POOL_MAX_SIZE = settings.mysql_pool_size
+REDIS_HOST = settings.redis_host
+REDIS_PORT = settings.redis_port
+RATE_LIMIT_PER_MINUTE = settings.rate_limit_per_minute
+CORS_ORIGINS = settings.cors_origin_list
+DATA_DIR = settings.data_dir
 
 # ===== API Key 鉴权（认证 + 租户识别）=====
 # 支持逗号分隔的多个 key：每个 key 是一个独立租户（principal）。
@@ -84,8 +97,8 @@ SYSTEM_PROMPT = (
 # 未配置 API_KEYS 时回退到单个 API_KEY；
 # 开发环境允许用公开默认 key 启动，生产环境必须显式配置（fail-closed）。
 DEFAULT_API_KEY = "dev-key-change-me"
-_APP_ENV = os.getenv("APP_ENV", "development").lower()
-_ALLOW_INSECURE_DEFAULTS = _APP_ENV in ("dev", "development", "test")
+_APP_ENV = settings.app_env.lower()
+_ALLOW_INSECURE_DEFAULTS = settings.allow_insecure_defaults
 
 
 def _load_api_keys() -> list[str]:
@@ -134,7 +147,6 @@ async def verify_key(authorization: str = Header(default="")) -> str:
     return principal_of(matched)
 
 # ===== Redis 限流 =====
-RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "20"))
 RATE_LIMIT_WINDOW_SECONDS = 60
 
 # INCR 与 EXPIRE 必须是原子操作：若进程在两条命令之间崩溃，key 会没有 TTL，
@@ -156,8 +168,8 @@ def _get_redis():
     global _redis_client
     if _redis_client is None:
         _redis_client = aioredis.Redis(
-            host=os.getenv("REDIS_HOST", "localhost"),
-            port=int(os.getenv("REDIS_PORT", "6379")),
+            host=REDIS_HOST,
+            port=REDIS_PORT,
             decode_responses=True,
             socket_connect_timeout=2,
             socket_timeout=2,
@@ -187,6 +199,7 @@ async def rate_limit(principal: str):
             _RATE_LIMIT_LUA, 1, redis_key, RATE_LIMIT_WINDOW_SECONDS
         )
         if int(current) > RATE_LIMIT_PER_MINUTE:
+            METRICS.inc("rag_rate_limited_total")
             raise HTTPException(
                 status_code=429,
                 detail=f"请求过于频繁，每分钟最多 {RATE_LIMIT_PER_MINUTE} 次，请稍后再试",
@@ -197,6 +210,7 @@ async def rate_limit(principal: str):
         raise
     except RedisError as e:
         # Redis 挂了：放行，只打日志
+        METRICS.inc("rag_redis_fail_open_total")
         print(f"[限流] Redis 不可用，放行：{type(e).__name__}: {e}")
 
 # ===== 友好错误提示 =====
@@ -217,8 +231,6 @@ def friendly_error(e: Exception) -> str:
     return "服务暂时不可用，请稍后再试"
 
 # ===== MySQL 对话历史/反馈（展示层，aiomysql 异步连接池） =====
-MYSQL_POOL_MIN_SIZE = 1
-MYSQL_POOL_MAX_SIZE = max(1, int(os.getenv("MYSQL_POOL_SIZE", "5")))
 _mysql_pool = None
 _mysql_pool_lock = asyncio.Lock()
 
@@ -230,11 +242,11 @@ async def _get_pool():
         async with _mysql_pool_lock:
             if _mysql_pool is None:
                 _mysql_pool = await aiomysql.create_pool(
-                    host=os.getenv("MYSQL_HOST", "localhost"),
-                    port=int(os.getenv("MYSQL_PORT", "3306")),
-                    user=os.getenv("MYSQL_USER", "root"),
-                    password=os.getenv("MYSQL_PASSWORD", "root123"),
-                    db=os.getenv("MYSQL_DATABASE", "agent"),
+                    host=MYSQL_HOST,
+                    port=MYSQL_PORT,
+                    user=MYSQL_USER,
+                    password=MYSQL_PASSWORD,
+                    db=MYSQL_DATABASE,
                     charset="utf8mb4",
                     minsize=MYSQL_POOL_MIN_SIZE,
                     maxsize=MYSQL_POOL_MAX_SIZE,
@@ -457,19 +469,23 @@ async def resolve_query(agent, rewriter, config: dict, message: str) -> str:
         state = await asyncio.wait_for(aget_state(config), timeout=2)
         prompt_messages = build_rewrite_messages(message, _state_messages(state))
     except Exception as e:
+        METRICS.inc("rag_query_rewrite_failed_total")
         print(f"[改写] 读取历史失败，使用原问题：{type(e).__name__}: {e}")
         return message
     if prompt_messages is None:
         return message
+    METRICS.inc("rag_query_rewrite_total")
     try:
         resp = await asyncio.wait_for(
             rewriter.ainvoke(prompt_messages), timeout=QUERY_REWRITE_TIMEOUT
         )
         rewritten = clean_rewrite_output(getattr(resp, "content", resp), message)
     except Exception as e:
+        METRICS.inc("rag_query_rewrite_failed_total")
         print(f"[改写] 失败，使用原问题：{type(e).__name__}: {e}")
         return message
     if rewritten and rewritten != message:
+        METRICS.inc("rag_query_rewrite_changed_total")
         print(f"[改写] {message!r} → {rewritten!r}")
     return rewritten or message
 
@@ -651,16 +667,16 @@ async def lifespan(app: FastAPI):
 
     model = ChatOpenAI(
         model=AGENT_MODEL,
-        api_key=os.getenv("DEEPSEEK_API_KEY"),
-        base_url=os.getenv("DEEPSEEK_BASE_URL"),
+        api_key=DEEPSEEK_API_KEY,
+        base_url=DEEPSEEK_BASE_URL,
         temperature=0,
         max_tokens=MAX_TOKENS,
     )
     rewriter_model = (
         ChatOpenAI(
             model=QUERY_REWRITE_MODEL,
-            api_key=os.getenv("DEEPSEEK_API_KEY"),
-            base_url=os.getenv("DEEPSEEK_BASE_URL"),
+            api_key=DEEPSEEK_API_KEY,
+            base_url=DEEPSEEK_BASE_URL,
             temperature=0,
             max_tokens=256,
         )
@@ -671,22 +687,32 @@ async def lifespan(app: FastAPI):
     if ENABLE_SUFFICIENCY_CHECK:
         sufficiency_llm = ChatOpenAI(
             model=SUFFICIENCY_MODEL,
-            api_key=os.getenv("DEEPSEEK_API_KEY"),
-            base_url=os.getenv("DEEPSEEK_BASE_URL"),
+            api_key=DEEPSEEK_API_KEY,
+            base_url=DEEPSEEK_BASE_URL,
             temperature=0,
             max_tokens=128,
         )
 
         async def _sufficiency_check(question: str, context: str) -> bool:
-            return await check_sufficiency(
-                sufficiency_llm, question, context, timeout=SUFFICIENCY_TIMEOUT
-            )
+            METRICS.inc("rag_sufficiency_checks_total")
+            try:
+                ok = await check_sufficiency(
+                    sufficiency_llm, question, context, timeout=SUFFICIENCY_TIMEOUT
+                )
+            except Exception:
+                METRICS.inc("rag_sufficiency_errors_total")
+                raise
+            if not ok:
+                METRICS.inc("rag_sufficiency_insufficient_total")
+            return ok
 
         sufficiency_checker = _sufficiency_check
 
     # checkpointer 持久化路径：优先用 DATA_DIR（容器里由 compose 设定），
     # 否则用 rag_api/data/（本地开发），避免 DB 文件散落在源码目录
-    data_dir = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent / "data"))
+    data_dir = (
+        Path(DATA_DIR) if DATA_DIR else Path(__file__).resolve().parent / "data"
+    )
     data_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = str(data_dir / "checkpoints.db")
     mcp_manager = McpSessionManager(client)
@@ -743,23 +769,42 @@ app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 @app.middleware("http")
 async def request_context(request: Request, call_next):
-    """为每个请求透传/生成 request_id，并记录非探针请求的耗时（流式为到达响应头耗时）。"""
+    """为每个请求透传/生成 request_id，记录结构化访问日志与 Prometheus 指标。"""
     request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
     start = time.perf_counter()
     response = await call_next(request)
+    duration = time.perf_counter() - start
     response.headers["X-Request-ID"] = request_id
-    if request.url.path not in ("/", "/healthz", "/readyz"):
-        elapsed_ms = (time.perf_counter() - start) * 1000
-        print(
-            f"[访问] {request.method} {request.url.path} -> {response.status_code} "
-            f"{elapsed_ms:.1f}ms request_id={request_id}"
+    path = request.url.path
+    status = response.status_code
+    if path != "/metrics":
+        METRICS.inc(
+            "rag_http_requests_total",
+            method=request.method,
+            path=path,
+            status=status,
+        )
+        METRICS.observe(
+            "rag_http_request_duration_seconds",
+            duration,
+            method=request.method,
+            path=path,
+        )
+    if path not in ("/", "/healthz", "/readyz", "/metrics"):
+        log_event(
+            "http_request",
+            method=request.method,
+            path=path,
+            status=status,
+            elapsed_ms=round(duration * 1000, 1),
+            request_id=request_id,
         )
     return response
 
@@ -776,6 +821,7 @@ class ChatResponse(BaseModel):
     reply: str
     thread_id: str | None = None
     citations: list[dict] = Field(default_factory=list)
+    invalid_citations: list[dict] = Field(default_factory=list)
 
 
 class FeedbackRequest(BaseModel):
@@ -792,6 +838,15 @@ def _sse(event: str, payload: dict) -> str:
 @app.get("/")
 def root():
     return {"message": "Agent API is running"}
+
+
+@app.get("/metrics")
+async def metrics_endpoint():
+    """Prometheus 文本格式指标（无第三方依赖）。"""
+    return PlainTextResponse(
+        METRICS.render(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.get("/demo")
@@ -858,6 +913,7 @@ async def readyz():
 @app.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
     await rate_limit(principal)
+    METRICS.inc("rag_chat_requests_total", channel="json")
     thread_id = payload.thread_id
     # 记忆按租户命名空间隔离：同一个 thread_id 在不同 key 下互不影响
     effective_thread = f"{principal}:{thread_id}"
@@ -874,10 +930,17 @@ async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
             config=config
         )
         answer = _chunk_text(result["messages"][-1].content)
-        citations = extract_citations(_turn_tool_texts(result["messages"]))
+        citations, invalid_citations = validate_citations(
+            _turn_tool_texts(result["messages"]), answer
+        )
     except Exception as e:
         print(f"[错误] {type(e).__name__}: {str(e)}")
         raise HTTPException(status_code=500, detail=friendly_error(e))
+
+    if citations:
+        METRICS.inc("rag_citations_returned_total", len(citations))
+    if invalid_citations:
+        METRICS.inc("rag_invalid_citations_total", len(invalid_citations))
 
     # 写 MySQL（展示层，失败不影响主流程）；已使用 aiomysql 异步连接池
     try:
@@ -885,7 +948,12 @@ async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
     except Exception as e:
         print(f"[MySQL 写入失败] {type(e).__name__}: {str(e)}")
 
-    return ChatResponse(reply=answer, thread_id=thread_id, citations=citations)
+    return ChatResponse(
+        reply=answer,
+        thread_id=thread_id,
+        citations=citations,
+        invalid_citations=invalid_citations,
+    )
 
 
 @app.get("/history")
@@ -915,6 +983,7 @@ async def get_history(
 @app.post("/feedback")
 async def feedback(payload: FeedbackRequest, principal: str = Depends(verify_key)):
     await rate_limit(principal)
+    METRICS.inc("rag_feedback_total", rating=payload.rating)
     try:
         await save_feedback(
             principal,
@@ -932,6 +1001,7 @@ async def feedback(payload: FeedbackRequest, principal: str = Depends(verify_key
 @app.post("/chat/stream")
 async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)):
     await rate_limit(principal)
+    METRICS.inc("rag_chat_requests_total", channel="stream")
     start_time = time.time()
     thread_id = payload.thread_id
     effective_thread = f"{principal}:{thread_id}"
@@ -948,6 +1018,7 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
             parts = []
             async for text in iter_answer_text(agent, resolved_message, config):
                 parts.append(text)
+                METRICS.inc("rag_stream_chunks_total")
                 yield _sse("token", {"text": text})
 
             full_answer = "".join(parts)
@@ -969,9 +1040,16 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
                         ),
                     },
                 )
-            citations = extract_citations(tool_texts)
-            if citations:
-                yield _sse("citations", {"items": citations})
+            citations, invalid_citations = validate_citations(tool_texts, full_answer)
+            if citations or invalid_citations:
+                if citations:
+                    METRICS.inc("rag_citations_returned_total", len(citations))
+                if invalid_citations:
+                    METRICS.inc("rag_invalid_citations_total", len(invalid_citations))
+                yield _sse(
+                    "citations",
+                    {"items": citations, "invalid_refs": invalid_citations},
+                )
 
             # 写 MySQL（展示层，失败不影响主流程）；aiomysql 异步连接池
             try:

@@ -21,5 +21,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
+      - name: Lint（ruff）
+        run: ruff check .
+
       - name: 单元测试（跳过需要本地模型的集成测试）
         run: pytest -m "not integration"
