@@ -14,10 +14,6 @@ filterwarnings = [
 line-length = 120
 target-version = "py312"
 extend-exclude = [
-    "first_test",
-    "langchain_test",
-    "langgraph_test",
-    "stream_test",
     "hf_cache",
     "data",
     ".venv",
