@@ -1934,7 +1934,26 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 
 ---
 
-## 十三、剩余路线（后续）
+## 十三、仓库清理：移除早期学习与临时脚本
+
+**问题**：仓库里还残留学习阶段的原型代码和一次性手动脚本，与生产链路无关，却需要靠 `ruff` exclude / `.dockerignore` 单独排除；`mcp_test/test_db.py` 还包含硬编码的 MySQL 密码。它们会让读者误判项目结构和安全意识。
+
+**方案**：
+
+- 删除 `first_test/`（手写 ReAct 原型）、`langchain_test/`（LangChain 入门练习）、`langgraph_test/`（状态图练习）、`stream_test/`（流式实验）；
+- `mcp_test/` 只保留生产入口 `mcp_rag_server.py`（`api_agent.py`、`Dockerfile`、`eval/eval_agent.py` 引用它）；删除 `mcp_server.py`、`mcp_client_test.py`、`mcp_rag_test.py`、`check_chunks.py`、`test_db.py`、`test_fallback.py`、`test_fallback_e2e.py`、`test_query.py`、`test_split.py`；
+- 删除 `rag_api/test/`（hello-world 与早期 RAG 原型，已由 `tests/` + `rag_core/` 取代）；
+- 删除 `usage_log.md`（临时使用记录，有效数据已在 `README.md` 与 `eval/output/`）；
+- 清理 `.dockerignore`、`pyproject.toml` 中对应的失效排除项。
+- **保留**：`docs/`（RAG 语料，与 `faiss_index/index_manifest.json` 指纹绑定）、`LESSONS_LEARNED.md` / `PROJECT_NOTES.md`（`scripts/split_notes.py` 的拆分来源）、`P0_OPTIMIZATION_NOTES.md`（工程记录）。`docs/readme/03_目录结构.md` 是语料快照，本次不修改——改 `docs/` 必须重建 `faiss_index` 并重跑评估，不能只改文档。
+
+**知识点**：仓库本身也是作品集的一部分；死代码应当删除而不是靠 exclude/ignore 藏起来。当文档同时充当 RAG 语料时，`docs/` 与索引、manifest、评估产物是绑定关系，清理文档需要走完整的「改语料 → 重建索引 → 重跑评估」链路。
+
+**验证**：`ruff check .`、`mypy`（8 个核心模块）、`python -m pytest -m "not integration" -q` 全部通过（121 passed, 4 deselected）；提交 `58acf52`。
+
+---
+
+## 十四、剩余路线（后续）
 
 1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
 2. **MCP 独立 HTTP 服务**：与 API 拆分，补超时/重试/熔断，并把 MCP 侧检索/rerank 指标与 span 接入主监控。

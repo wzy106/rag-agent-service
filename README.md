@@ -102,7 +102,7 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 |---|---|
 | `rag_api/` | FastAPI + Agent 服务（核心） |
 | `rag_core/search.py` | 公共检索模块（含 Rerank，服务端 + 评估脚本共用） |
-| `mcp_test/mcp_rag_server.py` | RAG MCP Server |
+| `mcp_test/mcp_rag_server.py` | RAG MCP Server（`mcp_test/` 仅保留该生产入口） |
 | `docs/` | 知识库文档（98 篇 markdown，按主题分 5 个子目录） |
 | `docs/langchain/` | LangChain 组件教程（12 篇） |
 | `docs/notes/` | 项目笔记（15 篇） |
