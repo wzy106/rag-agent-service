@@ -18,6 +18,8 @@ mypy                             # Success: no issues found in 8 source files
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
 > 改动它会导致提交的 FAISS 索引与文档不一致（CI 的 `test_index_consistency` 会失败），
 > 还会改变评估集对应关系。这篇笔记属于工程记录，不进检索语料。
+>
+> 配套文档：`PROJECT_NOTES.md`（当前全景口径与高频问答）、`LESSONS_LEARNED.md`（踩坑故事库，含 P0–P7 补编故事 36–47）、`INTERVIEW_DRILL.md`（闭卷自测 28 问，本地 gitignored）、`CLAUDE.md`（AI 助手约定，本地未跟踪）。
 
 ---
 

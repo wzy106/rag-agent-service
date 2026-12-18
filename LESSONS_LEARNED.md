@@ -2,17 +2,50 @@
 
 > 记录项目开发过程中遇到的问题、分析过程和解决方案。
 > 每个故事按"问题 → 分析 → 方案 → 收获"结构。
-> 最后更新：2026-10-17（评估可信度修复：617 chunk + chunk_id；v3 evidence chunk + 多金标；source/chunk 双粒度；端到端 LLM-as-judge；阈值 FPR/FDR）
+> **文档定位**：踩坑故事库 + 面试主线话术（回答"你是怎么一步步改好的"）。
+> 配套：`PROJECT_NOTES.md`（全景手册/当前口径）、`P0_OPTIMIZATION_NOTES.md`（P0–P7 工程迭代日志，最新事实依据）、`INTERVIEW_DRILL.md`（闭卷自测）。
+> 最后更新：2026-12-18（对齐 P0–P7 + 仓库清理；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控）。
 
-## 2026-10-17 最新评估口径（先看这里）
+## 2026-12-18 最新状态（先看这里）
 
-这一轮把“只评 source 级检索”升级成三层评估，面试时建议按这三个故事讲：
+> 下方故事 1–35 保留当时语境（很多数字是 v2/早期口径，例如 57.0%、249 条、583 chunk、"幻觉率 1%"），作为迭代记录；**当前事实以本节 + `P0_OPTIMIZATION_NOTES.md` + `README.md` + `eval/output/*.json` 为准**。
 
-1. **source 级高估 9.4 个点**：Rerank source 69.3% vs chunk 59.9%。只报 source 会高估；单金标又会因为语料近重复而低估，所以用 evidence chunk + 近重复多金标，同时报 source/chunk。
-2. **距离阈值不是幻觉率**：0.96 下 easy 负样本 FPR 4%（1/25），hard 负样本 FPR 95%（19/20）。阈值只能拦明显离题，近域但库外的问题会漏过去；真正的拒答需要生成层充分性判断或 graph 分支。
-3. **faithfulness 100% 不等于回答正确**：80 正 + 20 负里，66 作答、14 有效拒答；作答项 faithfulness 100%、relevance 98.5%，但 2×2 显示 29/66 是“检索未命中 gold 但回答对上下文忠实”。瓶颈在检索/标注，不是生成；而且 judge 与回答模型同为 DeepSeek，存在自评偏好，100% 是上界。
+**当前评估口径（v3）**
 
-具体数字和复现命令以根目录 `README.md`、`eval/output/retrieval_v3.json`、`eval/output/calibration_v3.json`、`eval/output/e2e_summary.json` 为准。旧的 57.0% / 60.6% / 8~14 / 幻觉率 1% 只保留在历史故事里。
+1. **索引/测试集**：98 篇 → **617 chunk**；v3 **267 条**（89 篇，evidence chunk + 近重复多金标，3-gram Jaccard ≥ 0.8）。
+2. **检索（final_k=5、两级门控 0.96/0.45）**：source strict **74.5%** / source relaxed 74.9% / chunk any **65.5%** / chunk all 61.0% / candidate@20 **77.9%**；随机基线 source strict 5.3% / chunk any 0.9%。**source 比 chunk 高 9.0pp**，只报 source 会高估。
+3. **两级门控**：第一级距离 0.96：easy FPR 4.0%、hard FPR **95.0%**（拦不住近域负样本）；第二级 reranker 分数 0.45：正样本接受 90.3%，easy FPR 0.0%、hard FPR **10.0%**、combined 4.4%。阈值是检索层接受率，不是"幻觉率"。
+4. **端到端（80 正 + 20 负）**：60 作答 / 20 拒答（12 空检索）；faithfulness 100%（60/60，CI 94~100%）、relevance 100%、负样本拒答 100%（20/20，19/20 空检索）；2×2 里 43 hit+faithful / 17 未命 gold 但忠实 / 0 unfaithful。**瓶颈在检索/标注，faithfulness ≠ correctness；judge 同模型，100% 是上界**。
+5. **多轮改写（40 条）**：raw 37.5% → 改写 85.0%（chunk any，配对 +47.5%，p<0.001）。
+6. **Agent 全链路评估**：`eval_agent.py` 仅接线冒烟；完整约 60 条未跑（DeepSeek **402 余额耗尽**）；`ENABLE_SUFFICIENCY_CHECK=0` 默认关闭待校准。
+7. **Reranker 基准**：torch 14 线程/512 = 1.447s/query；ONNX FP32 0.80x、INT8 0.98x 且分数漂移 → 保持 torch 默认；现有 0.45 门槛标定继续有效。
+
+**P0–P7 与清理新增了什么**（细节见 `P0_OPTIMIZATION_NOTES.md`，精炼故事见本文"P0–P7 补编"故事 36–47）
+
+- **P0 稳定性**：真 SSE 流式（不依赖 tool 布尔状态机）；异步限流（`redis.asyncio` + Lua 原子 `INCR/EXPIRE`）；MySQL 超时/合并写入；MCP session 断线自动重建；生产默认 key fail-closed；输入边界；`/history` 稳定排序；`SummarizationMiddleware` 记忆窗口。
+- **P1 性能/架构**：精确 query LRU 缓存（key 含配置）；Rerank 并发信号量；懒加载双检锁；`RAG_FINAL_K` 可配；`index_manifest.json` 新鲜度校验；`/healthz` `/readyz`；`X-Request-ID`。
+- **P2 门控**：`final_k` 3→5；reranker 分数门控 `RAG_MIN_RERANK_SCORE=0.45`；完整重跑检索/端到端评估。
+- **P3 拒答 + 改写**：`AnswerabilityMiddleware` 空检索 `jump_to=end` 固定拒答；`resolve_query` 多轮改写；40 条多轮评估集。
+- **P4 充分性 + Agent 评估**：`rag_core/sufficiency.py`（默认关）；`eval/eval_agent.py`（402 阻塞）；MCP 输出 `[source#chunk_id]`。
+- **P5 产品化**：SSE 具名事件 `token/tool/citations/error/done`；引用 cited/invalid 校验；`/feedback` + feedback 表；`/demo` + `client.html`；aiomysql 连接池；Reranker 基准负结果。
+- **P6 硬化 + 可观测性**：pydantic-settings；CORS 白名单；非 root uid 10001 + HEALTHCHECK + DB/Redis 绑 127.0.0.1；requirements.lock（CPU torch）；JSON 日志 + `/metrics`；反馈 bad case 导出。
+- **P7 观测闭环 + 门禁**：`prometheus_client` + 多进程聚合；Prometheus 告警/Grafana 仪表盘/Jaeger overlay；可选 OTel（默认关，`X-Trace-ID`）；CI mypy；Docker Smoke 脚本 + 手动 workflow。
+- **仓库清理**：删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 只留生产 `mcp_rag_server.py`；`docs/` 语料冻结不动。
+- **当前门禁**：121 单元 + 4 集成 = 125；`ruff` + `mypy`（8 模块）；CI；Docker Smoke 待真实 Docker daemon 验证。
+
+**历史故事 → 当前状态对照**（防止被旧数字误导）
+
+| 历史故事 | 当时结论 | 现在（2026-12） |
+|---|---|---|
+| 故事 6 流式 | `saw_tool` 布尔状态机 + `data: {"text"}` + `[DONE]` | P0 真流式 `iter_answer_text`；P5 具名事件 `token/tool/citations/error/done` + 引用 |
+| 故事 12 / 19 缓存 | Redis 缓存命中率结构性 0，删掉 | P1 重新引入**精确 query LRU**（检索结果缓存，key 含配置），不依赖对话版本 |
+| 故事 14 / 29 阈值 | `MAX_DISTANCE=0.96`；"幻觉率约 1%" | P2 加第二级 reranker 0.45；P3 空检索 middleware 拒答；P4 可选充分性（默认关）；口径改为 FPR/FDR |
+| 故事 15 / 30 / 31 评估 | 249 条 / 583 chunk / source 单粒度 / 57.0% | v3 267 条 / 617 chunk / 多金标 / source+chunk 双粒度 / CI；当前 chunk any 65.5%、candidate@20 77.9% |
+| 故事 13 / 16 / 17 记忆 | AsyncSqliteSaver + MySQL 展示层 | 另加 `SummarizationMiddleware`（20 触发 / 保留 10）+ 租户命名空间 |
+| 故事 32 安全 | 多 key 租户隔离 + thread_id 必填 | 另加生产 fail-closed key、输入边界、pydantic-settings、CORS 白名单 |
+| 故事 34 限流 | 同步 `incr + expire` | P0 改 `redis.asyncio` + Lua 原子脚本（防永久无 TTL），429 Retry-After |
+| 故事 35 测试/CI | 23 个用例、无 lint | 121 单元 + 4 集成；ruff + mypy + CI；Docker Smoke 脚本/workflow |
+| 故事 28/33 Docker | 2.42GB、volume 开发 | 非 root uid 10001 + HEALTHCHECK + DB/Redis 127.0.0.1 + requirements.lock + monitoring overlay |
 
 ## 快速索引
 
@@ -21,33 +54,32 @@
 | 模型 API 限制 | 故事 1 |
 | 依赖冲突 | 故事 2 |
 | 网络问题 | 故事 3 |
-| 异步编程 | 故事 4、5 |
-| 用户体验 | 故事 6 |
-| 构建优化 | 故事 7、26、33 |
-| 协议理解 | 故事 8 |
-| 检索算法 | 故事 9、10 |
-| 生产级意识 | 故事 11 |
-| 功能演进回归 | 故事 12 |
-| 幻觉治理 | 故事 14 |
-| 评估方法 | 故事 15 |
-| 记忆持久化 | 故事 13、16 |
-| 架构重构 | 故事 17 |
-| 安全防护 | 故事 18、32 |
-| 缓存正确性 | 故事 19 |
-| 依赖管理 | 故事 20 |
-| **磁盘与 Docker 环境** | **故事 21、22** |
-| **依赖下载与平台兼容** | **故事 23、24** |
-| **跨平台 wheel 陷阱** | **故事 25** |
+| 异步编程 | 故事 4、5、37 |
+| 流式与协议 | 故事 6、8、36、45 |
+| 构建优化 | 故事 7、26、33、19 |
+| 检索算法 | 故事 9、10、30、42 |
+| 生产级意识 | 故事 11、40 |
+| 功能演进回归 | 故事 12、19、41 |
+| 幻觉治理 / 拒答 | 故事 14、24、42、43、44 |
+| 评估方法 | 故事 15、28–31、42、43 |
+| 记忆持久化 | 故事 13、16、17、40 |
+| 架构重构 | 故事 17、47 |
+| 安全防护 | 故事 18、32、40、47 |
+| 缓存正确性 | 故事 19、41 |
+| 依赖管理 | 故事 20、47 |
+| **磁盘与 Docker 环境** | **故事 21、22、47** |
+| **依赖下载与平台兼容** | **故事 23、24、25** |
 | **模型缓存与容器** | **故事 26** |
 | **checkpoints 持久化** | **故事 27** |
 | **评估代码分叉** | **故事 28** |
-| **阈值拍脑袋定 / 重标定** | **故事 29** |
-| **Rerank 收益被语料压制** | **故事 30** |
+| **阈值拍脑袋定 / 重标定** | **故事 29、42** |
+| **Rerank 收益与基准** | **故事 30、41、46** |
 | **测试集太小判别力不足** | **故事 31** |
-| **接口裸奔** | **故事 32** |
+| **接口裸奔 / 越权** | **故事 32** |
 | **改代码每次 rebuild** | **故事 33** |
-| **限流未落地** | **故事 34** |
-| **测试与 CI** | **故事 35** |
+| **限流未落地 → Lua 原子** | **故事 34、38** |
+| **测试与 CI → 工程门禁** | **故事 35、47** |
+| **P0–P7 补编** | **故事 36–47** |
 
 ---
 
@@ -82,30 +114,79 @@
 - **迭代**：统一到 LangGraph checkpointer（`AsyncSqliteSaver` 持久化）；MySQL **降级为展示层**
 - **认知**：**记忆只能有一个真相源**；一致性 bug 比性能 bug 更难查（→ 故事 16、17）
 
-### 5. 缓存：从"加上"到"删掉"
-- **起点**：加了 Redis 缓存，key 里带 `context_version`
-- **怎么发现的**：实测 `context_version` **每轮 +2**，命中率**结构性为 0**
-- **迭代**：删掉
-- **认知**：**加缓存前先算命中率**。"优化"可能是负优化——**删代码也是迭代**（→ 故事 19、20）
+### 5. 缓存：从"加上"到"删掉"，再到"精确查询缓存"
+- **起点**：加了 Redis 缓存，key 里带 `context_version`（MySQL 行数）
+- **怎么发现的**：实测 `context_version` **每轮 +2**，同一问题第二次必然 miss，命中率**结构性为 0**
+- **迭代 1（2026-10）**：删掉（→ 故事 12、19）
+- **迭代 2（P1）**：重新设计为**精确 query 的进程内 LRU 缓存**（默认 256，key = query + recall_k/final_k/阈值/开关等配置），只缓存检索结果，不依赖对话上下文版本；命中时跳过粗排与精排（→ 故事 41）
+- **认知**：**加缓存前先算命中率与失效条件**。"优化"可能是负优化——**删代码也是迭代**；但换个 key 设计（只缓存确定性检索结果），缓存又能正确生效。
 
-### 6. 性能：从"每次重开子进程"到"常驻 session"
+### 6. 性能：从"每次重开子进程"到"常驻 session"再到"有基准的优化"
 - **起点**：用 `client.get_tools()`；文档还写着"MCP Server 常驻"——**一条没验证过的假设**
 - **怎么发现的**：计时发现**每次工具调用 35~44 秒**；读库源码发现它"每次调用都新建 session"（等于重开子进程 + 重载全部模型）
-- **迭代**：改 `client.session()` + `load_mcp_tools` 常驻；工具改 async + `anyio.to_thread`；加读超时 + 启动预热
-- **认知**：**不要相信没测过的数字**——文档里"单次 2~3 秒""Rerank 50~100ms"全是假的，实测差 1~2 个数量级（→ 故事 26、35）
+- **迭代**：改 `client.session()` + `load_mcp_tools` 常驻；工具改 async + `anyio.to_thread`；加读超时 + 启动预热；P0 加断线自动重建（→ 故事 39）
+- **继续优化（P1/P5）**：精确 query LRU 缓存 + Rerank 并发上限 + 懒加载双检锁；先做基准（`eval/benchmark_rerank.py`）再决定 ONNX/INT8——实测无收益/分数漂移，保持 torch 默认（→ 故事 41、46）
+- **认知**：**不要相信没测过的数字**——文档里"单次 2~3 秒""Rerank 50~100ms"全是假的，实测差 1~2 个数量级；**负结果也要可复现**（→ 故事 26、35）
 
-### 7. 安全：从"裸奔"到"授权"
+### 7. 安全：从"裸奔"到"授权"再到"安全默认值"
 - **起点**：接口完全无鉴权
 - **迭代 1**：加 API Key——但**只做了认证**（只判断"key 对不对"，不知道"是谁"）
 - **怎么发现的**：`/history` 无鉴权 + `thread_id` 有默认值 → **任何人按 thread_id 就能读别人的会话**（IDOR / 水平越权）
 - **迭代 2**：`/history` 加鉴权 + `thread_id` 必填 + 多 key 租户隔离 + 恒时比较
-- **认知**：**认证 ≠ 授权**。给接口挂个 `Depends` 是"假修"——根因是**系统里没有"身份"概念**（→ 故事 32）
+- **迭代 3（P0/P6）**：生产环境默认 key **fail-closed**（不配 key / 用 `dev-key-change-me` 启动直接失败）；输入长度边界（消息 8000、thread_id 1~48、feedback 字段上限）；pydantic-settings 启动校验；CORS 白名单（prod 禁 `*`）；容器非 root + DB/Redis 只绑 127.0.0.1（→ 故事 40、47）
+- **认知**：**认证 ≠ 授权**。给接口挂个 `Depends` 是"假修"——根因是**系统里没有"身份"概念**；安全默认值要 fail-closed，辅助能力（限流）才 fail-open。
 
-### 8. 工程化：从"零测试"到"有 CI"
+### 8. 工程化：从"零测试"到"有 CI"再到"有门禁与可观测性"
 - **起点**：所有验证都是手工的（起服务 + curl + 肉眼）
 - **怎么发现的**：写测试时发现 `eval/`、`scripts/` **import 时就执行**——根本没法被 pytest 导入
-- **迭代**：分单元/集成两层 + 打桩（假 Agent/MySQL/Redis）+ GitHub Actions
-- **认知**：**可测试性是设计出来的**；CI 是"作品"和"工程"的分界线（→ 故事 35）
+- **迭代**：分单元/集成两层 + 打桩（假 Agent/MySQL/Redis）+ GitHub Actions；后续补齐 SSE 事件协议、引用、middleware 拒答、SSE 重建、settings/CORS、指标/日志/tracing 等单测
+- **迭代（P6/P7）**：121 单元 + 4 集成 = 125；ruff + mypy（8 模块渐进式）；JSON 日志 + `/metrics` + Prometheus/Grafana/Jaeger + 可选 OTel；`scripts/docker_smoke.py` + 手动 workflow（→ 故事 47）
+- **认知**：**可测试性是设计出来的**；CI 是"作品"和"工程"的分界线；**可观测性不是加日志，而是让线上状态可度量、可告警**；门禁要渐进式（先覆盖纯逻辑模块，别让既有错误一次阻塞）。
+
+### 9. 部署：从 3.51GB 到 2.42GB，再到可安全运行
+
+- **起点**：默认 CUDA 版 torch + 在构建期下载模型
+- **怎么发现的**：构建要 33 分钟、镜像 3.5GB，而且 C 盘被撑爆了
+- **迭代**：多阶段构建 + CPU 版 torch（下载量 5GB → 600MB）+ 模型挂 volume 运行时下载
+- **硬化（P6）**：非 root uid 10001（HOME/HF_HOME 改 `/home/app`）、HEALTHCHECK、DB/Redis 绑 127.0.0.1、compose healthcheck + `depends_on: service_healthy`、`requirements.lock` 锁直接依赖 + CPU torch；监控栈用独立 overlay（→ 故事 47）
+- **认知**：**构建期不该做运行时的事**；镜像/容器安全默认值（非 root、最小端口暴露、健康探针）和可复现依赖与"能跑"一样重要（→ 故事 21、22、33）
+
+### 10. 代码组织：从"两套代码"到"共用一份"
+- **起点**：评估脚本和服务端**各写一份**检索逻辑
+- **怎么发现的**：意识到评估和服务端可能**分叉**——评估说好、线上却差
+- **迭代**：抽 `rag_core/search.py`，服务端和评估脚本共用同一份；后续把 `query_rewrite`、`evaluation` 逻辑也共享（`rag_core/query_rewrite.py`、`eval/eval_multiturn.py` 复用线上 prompt）
+- **认知**：**评估跑的就是部署的代码**，否则指标没有意义（→ 故事 28）
+
+### 11. 流式与产品化：从"假流式"到具名事件
+- **起点**：旧实现用 `saw_tool/pending/started` 布尔状态机，只有调用过工具才输出；协议只有 `data: {"text"}` + `[DONE]`
+- **怎么发现的**：不调工具时模型已经生成完才一次性吐出（假流式）；前端无法区分 token/工具/引用/错误，`client.html` 连鉴权和 `thread_id` 都没带
+- **迭代（P0/P5）**：改 `stream_mode="messages"` + 语义过滤（跳过 ToolMessage / tool_call_chunks）真流式；事件协议升级 `token/tool/citations/error/done`；引用从最终 state 解析并做 cited/invalid 校验；重写 `client.html` + `/demo` 同源；加 `/feedback`（→ 故事 36、45）
+- **认知**：**协议是契约**，破坏性升级就要同步前端/测试；流式过滤应按消息语义而不是状态机；非 token 信息要从最终 state 补发。
+
+### 12. 质量门控：从"单一阈值"到"分层拒答 + 多轮改写"
+- **起点**：只有 `MAX_DISTANCE=0.96`，hard 负样本 FPR 95%；多轮追问直接检索命中 37.5%
+- **怎么发现的**：漏斗/门控实验 + 端到端 2×2 分析；多轮评估 raw vs rewritten 配对
+- **迭代（P2/P3/P4）**：`final_k` 3→5 + reranker 分数门控 0.45；`AnswerabilityMiddleware` 空检索 `jump_to=end` 固定拒答；`resolve_query` 多轮改写（失败回退原问题）；可选充分性检查（默认关，402 阻塞校准）（→ 故事 42、43、44）
+- **认知**：**分层护栏**（确定性 → 语义级 → prompt 软约束）比把一切塞进 prompt 可靠；**阈值只是检索层接受率，不是幻觉率**；改写评估要用配对比较说明"净收益"。
+
+### 13. 可观测性：从"print"到监控闭环
+- **起点**：全部 `print` 文本日志；没有任何指标，不知道延迟/限流/空检索/拒答比率
+- **迭代（P6/P7）**：单行 JSON 日志（request_id/trace_id）；`/metrics` 先手写后改 `prometheus_client`（支持 `PROMETHEUS_MULTIPROC_DIR` 多进程聚合）；业务指标 + 9 条告警 + Grafana 仪表盘 + Jaeger/OTel 可选追踪（→ 故事 47）
+- **认知**：可观测性三支柱（logs/metrics/traces）各司其职；标签必须低基数；多 worker 指标聚合有进程模型约束（环境变量要在启动 Python 前设置）；`/metrics` 只是开始，告警/仪表盘才是闭环。
+
+### 14. 仓库治理：删掉学习脚本，冻结检索语料
+- **起点**：根目录残留 `first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`，`mcp_test/` 有 9 个一次性脚本（含硬编码 MySQL 密码），靠 ruff exclude / .dockerignore 掩盖
+- **迭代**：删除这些与生产无关的文件，`mcp_test/` 只留 `mcp_rag_server.py`；同步清理 `.dockerignore`/`pyproject.toml` 失效排除项；**保留 `docs/`**（语料与 index manifest 指纹绑定，改 docs 必须重建索引并重跑评估）
+- **认知**：仓库本身也是作品集；死代码应删除而不是藏起来；当文档同时是 RAG 语料时，"改文档"不是零成本操作，根目录笔记与 `docs/` 语料必须分离（→ 故事 47）
+
+### 面试主线话术（把这些串成一段）
+
+> "这个项目不是一次做成的——我迭代了十余轮，前后有 35 个踩坑故事 + P0–P7 八轮系统优化。最典型的四条线：
+> ① **评估线**：我一开始只有 2 篇文档、30 条测试项，所有策略看起来都是 100%，直到算了随机基线发现是 **84%**——才意识到是天花板效应。扩语料到 98 篇、测试集到 v3 **267 条 / 617 chunk** 后，基线降到 source strict **5.3%**、chunk any **0.9%**，而且我同时报 source/chunk 双粒度和 Wilson/bootstrap CI；随后用漏斗实验把 final_k 3→5，再加 reranker 分数门控 0.45，把 hard 负样本 FPR 从 95% 降到 10%，代价是正样本接受率 90.3%、chunk any 65.5%——这是显式取舍。
+> ② **安全线**：我先加了 API Key 鉴权，但后来意识到那**只做了认证、没做授权**——`/history` 没鉴权加上 `thread_id` 有默认值，等于任何人能读别人的会话（IDOR）。修的时候才明白，根因是系统里没有'身份'概念；后来 P0/P6 又补了生产默认 key fail-closed、输入边界、CORS 白名单和容器非 root。
+> ③ **性能与可靠性线**：旧文档写着'单次请求 2~3 秒'，但我没测过；真去计时发现**每次 MCP 工具调用要 35~44 秒**——根因是每次调用重开子进程重载模型。改常驻 session 后降到 7 秒，再加断线自动重建、精确 query LRU 缓存、并发上限和启动预热；Reranker 也做了基准，ONNX/INT8 反而更慢/分数漂移，所以保留 torch 默认。
+> ④ **产品与工程线**：把假流式修成真流式并升级 SSE 具名事件（token/tool/citations/error/done），加引用校验、反馈闭环、演示页；把同步 Redis/MySQL 换成异步 + Lua 原子限流 + aiomysql 池；再补 JSON 日志、Prometheus/Grafana/Jaeger 可观测性、mypy/Docker Smoke 门禁和仓库清理。
+> **共同点**：都不是'我加了个功能'，而是**'我发现原来那样是错的，然后有证据地改对了'**；数字以 `eval/output/*.json` 为准，阻塞（DeepSeek 402、Docker daemon 未启动）也诚实写在 README 里。"
 
 ### 9. 部署：从 3.51GB 到 2.42GB
 - **起点**：默认 CUDA 版 torch + 在构建期下载模型
@@ -295,6 +376,8 @@ async for chunk in agent.astream({...}):
 ---
 
 ## 故事 6：流式输出吞进中间步骤
+
+> **后续更新（P0/P5）**：布尔状态机已在 P0 替换为 `iter_answer_text` 语义过滤（`stream_mode="messages"`，跳过 ToolMessage 与 `tool_call_chunks`），不调工具也能真流式；P5 协议从 `data: {"text"}` + `[DONE]` 升级为具名事件 `token/tool/citations/error/done` 并下发引用。→ 详见故事 36、45 与 `P0_OPTIMIZATION_NOTES.md` P0 #1、P5 10.1。
 
 ### 问题
 SSE 流式输出时，用户看到了不该看到的内容：
@@ -531,6 +614,8 @@ result = await agent.ainvoke({...}, config=config)
 
 ## 故事 12：多轮对话下的缓存串台
 
+> **后续更新（P1）**：旧 Redis 聊天缓存删除后，P1 以**精确 query 的进程内 LRU 检索缓存**回归（key = query + recall_k/final_k/阈值等配置，与上下文版本解耦；默认 256 条，命中跳过粗排/精排）。→ 故事 41。
+
 ### 问题
 加了多轮对话记忆后，Redis 缓存的 key 还是只按 query 的 MD5：
 
@@ -572,6 +657,8 @@ def set_cache(thread_id: str, query: str, answer: str, ttl: int = 3600):
 ---
 
 ## 故事 13：InMemorySaver 的局限
+
+> **后续更新（P0）**：记忆增加 `SummarizationMiddleware` 窗口（20 条消息触发摘要、保留最近 10 条，settings 校验 keep < trigger），防止历史无限膨胀；记忆 key 为 `principal:thread_id`（租户隔离）。
 
 ### 问题
 用 `InMemorySaver` 做多轮对话记忆，功能正常，但有个根本问题：**服务重启后，所有会话记忆丢失。**
@@ -623,6 +710,8 @@ async with AsyncPostgresSaver.from_conn_string("postgresql://...") as saver:
 ---
 
 ## 故事 14：检索不到内容怎么避免幻觉
+
+> **后续更新（P2/P3/P4）**：现在是两层检索门控（距离 0.96 + reranker 分数 0.45，hard FPR 95%→10%）+ `AnswerabilityMiddleware` 空检索 `jump_to=end` 固定拒答；回答层充分性检查已实现但默认关闭（402 未校准）。口径改为 FPR/FDR，不再叫"幻觉率"。→ 故事 42、43、44。
 
 ### 问题
 RAG 系统在知识库中找不到相关内容时，如果直接把不相关的片段塞给 LLM，模型可能基于这些片段产生幻觉，编造听起来合理的答案。
@@ -682,6 +771,8 @@ if not results:
 ---
 
 ## 故事 15：RAG 评估不能只看召回率
+
+> **后续更新（v3/P2）**：已升级到 267 条 v3 测试集 + 617 chunk + 多金标 + source/chunk 双粒度 + Wilson/bootstrap CI；当前 Rerank+门控（k=5）source strict 74.5%、chunk any 65.5%、candidate@20 77.9%。下方 249 条 / 583 chunk / 57.0% 为 v2 历史口径。→ 故事 42、`PROJECT_NOTES.md` 第六节。
 
 ### 问题
 一开始评估 RAG 只用召回率。但召回率有个问题：**只要期望文档出现在 Top-3 里就算命中**，不管它排第 1 还是第 3，也不管 Top-3 里其他两条是不是相关。
@@ -815,6 +906,8 @@ result = await agent.ainvoke(
 ---
 
 ## 故事 17：双源记忆打架（架构重构）
+
+> **后续更新（P0）**：在单一 checkpointer 之上加了 `SummarizationMiddleware`（20 条触发 / 保留 10 条）与租户命名空间 `principal:thread_id`；MySQL 仍只做展示/反馈层（aiomysql 连接池，写失败不阻断回答）。
 
 ### 问题
 在故事 16 之前，我用的是"两层记忆"方案：短期 `InMemorySaver` + 长期 MySQL 手动加载。看起来很美，但**两个源会打架**。
@@ -962,6 +1055,8 @@ except Exception as e:
 ---
 
 ## 故事 19：缓存 key 不含上下文（缓存正确性）
+
+> **后续更新（P1）**：删除上下文版本缓存后，P1 重新设计了**精确 query 的 LRU 检索缓存**（只缓存粗排+精排的检索结果，key 含 query 与检索配置；默认 256，`RAG_RETRIEVAL_CACHE_SIZE=0` 关闭；算法升级为实际使用的 `hashlib`/LRU 并带单测）。原来的教训仍成立：缓存 key 的设计假设必须跟着数据模型走，命中率/失效条件先算清。→ 故事 41。
 
 ### 问题
 加了多轮对话后，缓存 key 从"只按 query"改成"按 thread_id + query"：
@@ -1786,6 +1881,8 @@ MMR + 按来源去重                  100.0%     0.77     0.97     1.57
 
 ## 故事 29：`MAX_DISTANCE` 阈值拍脑袋定（2026-10-10，更新于 2026-10-12）
 
+> **后续更新（P2）**：0.96 只是第一级门控；第二级用 reranker top-1 分数 0.45（267 正 + 45 负标定），将 hard 负样本 FPR 从 95% 降到 10%、combined 从 44.4% 降到 4.4%，代价是正样本接受率 90.3%、chunk any 65.5%。旧"幻觉率 1%"说法已废弃，统一用 FPR/FDR。→ 故事 42。
+
 ### 问题
 降级阈值 `MAX_DISTANCE = 1.1` 是早期凭感觉定的——跑了几条样例，正常问题距离 0.58~0.89，无关问题 1.15~1.34，中间取个约数。**没有任何统计支撑，也没有评估覆盖。**
 
@@ -1873,6 +1970,8 @@ def evaluate_threshold(thr):
 
 ## 故事 30：Rerank 收益被语料规模压制（2026-10-11，更新于 2026-10-12）
 
+> **后续更新（v3/P2/P5）**：当前口径 v3 267 条 + 617 chunk：Rerank + 门控（k=5）source strict 74.5%、chunk any 65.5%、chunk all 61.0%、candidate@20 77.9%；相对混合检索 chunk any +6.0%（p=0.009，source 不显著）。Reranker 延迟基准 1.447s/query；ONNX FP32 0.80x、INT8 0.98x 且分数漂移，保持 torch 默认、0.45 门控无需重标定。下方为 v2 历史口径。→ 故事 42、46。
+
 ### 问题
 为了提升检索精度，我加了两阶段检索：混合检索召回 Top-20 → Reranker（bge-reranker-base）精排 Top-3。
 
@@ -1935,6 +2034,8 @@ def evaluate_threshold(thr):
 ---
 
 ## 故事 31：测试集太小，判别力不足（2026-10-11，更新于 2026-10-12）
+
+> **后续更新（v3）**：测试集已升级为 v3 **267 条**（89 篇 / 617 chunk，evidence chunk + 近重复多金标，3-gram Jaccard ≥ 0.8）；随机基线 source strict 5.3%、source relaxed 6.1%、chunk any 0.9%；推理加 Wilson/bootstrap CI。下方 249 条 / 583 chunk / 3.0% 为 v2 历史口径。→ 故事 42。
 
 ### 问题
 从故事 15 到故事 30，"测试集太小"这个隐患一直在。
@@ -2121,6 +2222,8 @@ MMR + 按来源去重                  40.6%     0.14     0.34     3.00
 ---
 
 ## 故事 32：接口裸奔（安全防护 2，2026-10-13）
+
+> **后续更新（P0/P6）**：在租户隔离/thread_id 必填基础上，补了生产环境默认 key fail-closed、输入边界（消息 ≤8000、thread_id 1~48、feedback 长度上限）、pydantic-settings 启动校验、CORS 白名单（prod 禁 `*`）、非 root 容器与 DB/Redis 只绑 127.0.0.1。→ 故事 40、47。
 
 ### 问题
 `/chat` 和 `/chat/stream` 从一开始就是**完全裸奔**的——任何人只要知道 URL 就能调。项目做了记忆持久化、错误信息脱敏、幻觉防护，但最外层的大门一直开着。
@@ -2365,6 +2468,8 @@ docker compose up -d
 
 ## 故事 34：限流从"预留"到"落地"（2026-10-14）
 
+> **后续更新（P0）**：限流升级为 `redis.asyncio` + Lua 原子脚本（`INCR` + `TTL` + 条件 `EXPIRE` 一步执行，顺手修复无 TTL 的历史脏 key），429 带 `Retry-After`；按 principal 计数；Redis 故障仍 fail-open。下方同步 `incr + expire` 为初版实现。→ 故事 38。
+
 ### 问题
 Redis 依赖一直挂在 `requirements.txt` 里，但整个项目**没有任何地方用它**。故事 19 删掉了缓存，Redis 就成了纯"预留"。
 
@@ -2478,6 +2583,8 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 
 ## 故事 35：从"能跑"到"有测试和 CI"（2026-10-16）
 
+> **后续更新（P6/P7）**：当前 121 单元 + 4 集成 = 125；`ruff check .` + `mypy`（8 个核心模块）+ GitHub Actions；new tests cover SSE 事件协议、引用、middleware 拒答、query rewrite、settings/CORS、指标/日志/tracing、manifest/索引一致性；Docker Smoke 脚本 + 手动 workflow 已补（待真实 Docker daemon 验证）。→ 故事 47。
+
 ### 问题
 功能全跑通了，但**一个自动化测试都没有**——所有验证都是手工的：起服务、curl、肉眼看输出。后果是：
 - 改一行代码，不知道会不会碰坏别的地方
@@ -2508,7 +2615,116 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 
 ---
 
+## P0–P7 补编：2026-11 ~ 2026-12 的迭代
+
+> 故事 36–47 对应 `P0_OPTIMIZATION_NOTES.md`（那里有完整代码、修改清单与验证命令）；这里保留"问题 → 方案 → 收获 → 面试怎么讲"的主干，避免两份笔记重复展开。
+
+### 故事 36：SSE 是真流式吗？（假流式 → 具名事件）
+
+- **问题**：旧流式实现用 `saw_tool / pending / started` 三个布尔变量，只有调用过工具之后的文本才 yield；不调工具时模型全部生成完才一次性吐出 = **假流式**。旧协议只有 `data: {"text"}` + `[DONE]`，前端无法区分 token/工具/引用/错误。
+- **方案（P0/P5）**：`iter_answer_text(agent, ...)` 直接用 `agent.astream(..., stream_mode="messages")`：跳过 ToolMessage、跳过带 `tool_call_chunks` 的 AI chunk，其余文本立即产出，不再依赖"是否调用过工具"。协议升级为 `event: token|tool|citations|error|done` + JSON；工具/引用从来最终 state 的 ToolMessage 解析（token 回调里没有 ToolMessage）；中间件拒答从最终 state 兜底发出；格式化异常不发事件、客户端断连不在 `finally` yield。
+- **前端**：`TextDecoder("utf-8")` + `{stream:true}`，按 `\n\n` 帧缓冲，支持跨 chunk 残留，避免中文多字节/JSON 截断；`/demo` 同源提供 `client.html`。
+- **收获/面试点**：流式过滤要按**消息语义**而不是布尔状态机；协议是契约，破坏性升级需同步前端/测试；非 token 信息从最终 state 补发；SSE 帧以空行结尾、客户端必须缓冲。
+
+### 故事 37：同步 I/O 卡死事件循环 → 异步限流 + aiomysql 连接池
+
+- **问题**：一次慢 Redis/MySQL 会拖住所有并发请求；PyMySQL 之前只能 `to_thread` 临时移出事件循环，每次新建连接无复用。
+- **方案（P0/P5）**：Redis 改 `redis.asyncio`，MySQL 改 `aiomysql.create_pool`（懒加载双检锁、`MYSQL_POOL_SIZE=5`、`autocommit=False` 显式 commit、lifespan 优雅关闭、`save_exchange` 合并写两行）；超时 2~5s；MySQL 写入失败只记日志不阻断回答，读失败 503。
+- **收获**：async 框架下所有阻塞 I/O 都要有异步客户端或线程卸载；连接池要懒加载（避免 import/启动即连库）并限制最大连接；展示层故障不能拖垮核心问答；测试替身要实现 `__aenter__/__aexit__` 异步上下文管理器。
+
+### 故事 38：`INCR` + `EXPIRE` 之间崩溃会永久拉黑租户
+
+- **问题**：先 `INCR` 再 `EXPIRE`，若进程/网络在两条命令之间失败，key 没 TTL，计数只增不减 → 租户被永久限流。
+- **方案（P0）**：Lua 脚本原子执行 `INCR` + `TTL` + 条件 `EXPIRE`（`current == 1 or ttl < 0` 都补 60s TTL，顺手清理历史脏 key）；返回 `{current, ttl}`，超限 429 + `Retry-After`；按 principal 计数；Redis 故障 fail-open 并计数。
+- **收获**：多条 Redis 命令组合要用 Lua/事务保证原子性；**失败时放行还是拒绝**要看哪个更危险（限流 fail-open，鉴权 fail-closed）；"固定窗口有 2× 突发"要主动说。
+
+### 故事 39：MCP 子进程挂了就得重启服务
+
+- **问题**：MCP 常驻 session 后，子进程偶发崩溃/断线会使后续请求全部失败。
+- **方案（P0）**：`McpSessionManager` 持有 session；工具调用失败时重建 session 并**重试一次**（重建失败才抛错）；读超时 60s；启动预热；`/readyz` 反映 MCP 就绪（核心未就绪 503）。
+- **收获**：外部子进程是新的故障域，要有**稳态生命周期**（启动一次、断线重建、超时、就绪探针），而不是每次调用新建（也会导致 35~44s 慢，见性能故事）；`/healthz`（存活）与 `/readyz`（核心依赖就绪）分开，MySQL/Redis 非核心不阻断流量。
+
+### 故事 40：默认 key 静默可用 / 输入无边界 / 记忆膨胀 / 排序与异常细节
+
+- **问题**：生产忘配 key 也能用公开默认 key 启动；超长/空白消息直接进模型和数据库；历史越聊越长（token/延迟/DB 无限增长）；`/history` 同秒排序不确定；MySQL 写入异常被吞。
+- **方案（P0）**：
+  - 生产 `APP_ENV=production` 下未配置 `API_KEY/API_KEYS` 或包含 `dev-key-change-me` → 启动失败（**fail-closed**）；开发环境警告；
+  - 输入边界：消息 1~`MAX_MESSAGE_CHARS(8000)`、`thread_id` 1~48 必填、feedback 字段长度上限/rating 枚举；
+  - `SummarizationMiddleware`：20 条触发摘要、保留 10 条（settings 校验 keep < trigger）；
+  - 历史查询 `ORDER BY id` 稳定排序 + limit 夹 1~100；MySQL 错误精确捕获记录。
+- **收获**：**安全默认值要 fail-closed**；输入边界是 API 层第一道防线（Pydantic 校验→422）；长对话要有窗口管理；排序不写 order 就是不确定；"细节"在面试里体现工程成熟度。
+
+### 故事 41：缓存回归 + 性能工程（精确 LRU / 并发信号量 / 懒加载双检锁 / manifest）
+
+- **问题**：旧 Redis 聊天缓存删了（故事 19）后，重复检索查询仍重复粗排+精排；多 worker/并发下 reranker 线程互抢；服务启动/首请求模型加载慢；docs 改了索引不重建会悄悄漂移。
+- **方案（P1）**：
+  - 精确 query LRU 缓存（`RAG_RETRIEVAL_CACHE_SIZE=256`，key = query + recall_k/final_k/阈值/rerank 开关等配置；命中跳过粗排/精排；线程安全；测试覆盖 LRU/阈值不串 key）；
+  - Rerank 并发上限信号量（`RAG_RERANK_CONCURRENCY=1`）、模型懒加载双检锁（`_get_reranker`）、启动预热；
+  - `RAG_FINAL_K` 等可配；`index_manifest.json` 记录 docs 指纹 + embedding 模型名，运行时/测试校验新鲜度，`build_index.py --force` 重建；
+  - `/healthz` `/readyz`；`X-Request-ID` 透传/生成。
+- **收获**：缓存 key 要绑定"所有影响结果的输入"；并发控制要看 CPU 特性（线程太多互抢反而慢）；**懒加载+预热**平衡启动延迟与首请求延迟；数据/索引一致性要做 manifest 校验，别靠人记得重建。
+
+### 故事 42：检索漏斗诊断 → `final_k=5` + reranker 分数门控 0.45（重新评估）
+
+- **问题**：旧口径 Rerank source 69.3% / chunk 59.9%，candidate@20 77.9%；距离阈值 0.96 对 hard 负样本 FPR 95%——近域但库内没有的问题挡不住。只报 source 高估能力。
+- **方案（P2）**：
+  1. `rerank_experiment.py` 并行记录 267 正 + 45 负的候选与 rerank 分数；`analyze_rerank.py` 做漏斗与门控扫描；
+  2. 漏斗：无门控 final@3 59.9% → final@5 68.9%（+9.0pp），rerank 已对 20 个候选打分，多返回 2 条几乎不增成本；51/107 miss 的 gold 已在 Top-20，仅 7 条与已命中块同节相邻 → 邻居扩展收益上限低；
+  3. 第二级门控：正样本接受率 ≥ 90% 前提下负样本误放行最少 → 扫描最优 0.46、线上取 0.45；接受率 90.3%、easy FPR 0%、hard FPR 10%、combined 4.4%；
+  4. 重跑检索/端到端评估（当前：source strict 74.5%、chunk any 65.5%、candidate@20 77.9%；端到端 60 作答/20 拒答）。
+- **收获**：**评估是调参的依据**：先看漏斗决定 final_k，再用正/负样本标定门控阈值；`source` 与 `chunk` 粒度结论可能相反（Rerank source +1.1% 不显著 vs chunk +6.0% p=0.009）；阈值是检索层接受率不是幻觉率；正样本接受率与负样本拦截是显式 trade-off；阈值/负样本小是同分布校准，要主动说。
+
+### 故事 43：Agent 路径拒答 + 多轮 query rewrite + 多轮评估集
+
+- **问题**：检索返回空后只靠 prompt 说"不知道"，模型仍可能凭先验回答；多轮里"那它为什么……"直接检索大掉点。
+- **方案（P3）**：
+  - `AnswerabilityMiddleware`：只看最后一条 human 之后的 ToolMessage；全空 → `jump_to=end` 注入固定拒答「根据现有资料无法回答。」，不再调用模型；历史轮次空结果不误伤；流式从最终 state 兜底取拒答；真实 `create_agent` 图测试（假模型拒答只调 1 次、正常 2 次）；
+  - `rag_core/query_rewrite.py` + `resolve_query`：有历史才触发、独立 rewriter 模型、timeout 5s、失败/超时回退原问题、清洗输出；MySQL 展示仍存原话；线上与评估共用；
+  - `scripts/generate_multiturn_testset.py` 生成 40 条多轮样本；`eval/eval_multiturn.py` 做 raw vs rewritten 配对比较 + bootstrap。
+- **结果**：raw 37.5% → 改写 85.0%（chunk any，final_k=5 门控 0.45），配对 +47.5%（p<0.001），40/40 发生改写、0 次失败，only_rewritten=19/both=15/neither=6。
+- **收获**：**图分支级护栏比 prompt 软约束可靠**；多轮搜索需要 query rewriting，且评估要同时保留 raw 与 rewritten 做配对，记录 only_* 分解，避免"没改写成功"的假象；小样本/同模型生成偏置要写进边界。
+
+### 故事 44：回答层充分性检查 + Agent 全链路评估（402 诚实的阻塞）
+
+- **问题**：门控后仍可能放过 near-domain 非空资料（残余 2 条 hard 负样本）；端到端只测直接 RAG 链路，没测 Agent 的工具选择/循环/多轮改写。
+- **方案（P4）**：
+  - `rag_core/sufficiency.py`：LLM-as-checker 判"资料是否含关键事实"；支持非空资料后二次判断；false 同样 `jump_to=end` 拒答；超时 5s/失败 fail-open；解析兼容 JSON/fenced/字符串 bool，失败默认 true；`ENABLE_SUFFICIENCY_CHECK=0` 默认关闭；
+  - `eval/eval_agent.py`：真实 MCP + `create_agent` + middleware + 多轮 `aupdate_state` + `resolve_query` + judge + Wilson CI + `--sufficiency`/`--no-rewrite` 消融；
+  - MCP 工具输出 `[source#chunk_id]`，评估从 ToolMessage 解析检索命中。
+- **当前状态**：单元测试 101+；`--help` 可加载；1 条正样本接线冒烟成功（402 被记成 row error 不崩）；**完整约 60 条评估未产出**（DeepSeek 402）；充分性 prompt 离线抽查 57/60 成功返回（49 sufficient / 8 insufficient）、hard 负样本 2/2 均 insufficient——样本偏、未校准。
+- **收获**：护栏应分层（确定性 → 语义级 → prompt 软约束），每层都有成本/可靠性取舍；评估脚本要把 API 故障显式记成 `error` 而不是伪装成拒答；**未完成的评估不能当结论**，阻塞与默认关闭状态要诚实地写进文档。
+
+### 故事 45：引用下发 + 引用校验 + 反馈闭环 + 演示页
+
+- **问题**：SSE 只有 token，没有来源；模型可能编造 `[source#chunk_id]`；无反馈采集；旧 `client.html` 不带 Authorization、不传必填 `thread_id`（直接 422）、按网络 chunk 直接 `JSON.parse` 中文多字节会截断。
+- **方案（P5）**：
+  - `rag_core/citations.py`：`extract_tool_refs` / `extract_citations` / `extract_refs_from_answer` / `validate_citations` → `(citations, invalid_citations)`，每项带 `cited`；`/chat` 与 SSE `citations` 事件下发；指标 `rag_citations_returned_total` / `rag_invalid_citations_total`；
+  - `SYSTEM_PROMPT` 规则 3 要求结论后标注 `[source#chunk_id]` 且只引用工具返回来源；
+  - `/feedback` + `feedback` 表（owner/thread/question/answer/rating/comment），`rag_core/feedback_export.py` + `scripts/export_feedback_badcases.py` 导出差评 JSONL；
+  - 重写 `client.html`：鉴权/thread_id/流式解码/跨 chunk 帧解析/引用 cited-invalid 展示/历史加载/反馈按钮；`GET /demo` 同源提供。
+- **收获**：引用审计只能验证"存在/被引用"，不能证明语义支撑（要 NLI/LLM 逐句核验）；工具引用格式应直接复用工具输出，避免编号映射；反馈是 bad case 回流入口，但含用户内容需人工复核/脱敏；协议变更要同步 client/tests。
+
+### 故事 46：Reranker 延迟基准——负结果也是结果
+
+- **问题**：冷查询 Rerank 1.4~7s 是延迟大头；想用 max_length、线程数、ONNX Runtime、INT8 加速。
+- **方案（P5）**：`eval/benchmark_rerank.py`（6 query × 20 候选，`eval/output/rerank_benchmark_v1.json`）：torch 14 线程/512 为 1.447s；384/256 无收益（文本未触及截断）；8/4 线程更慢（2.21/2.43s）；ONNX FP32 0.80x 更慢；INT8 0.98x 且 top5 重合 4.33/5、max diff 0.351。结论：保持 torch 默认与 512，**0.45 门控标定继续有效**；有效优化是精确 query 缓存/并发上限/预热；换后端必须重标定。
+- **收获**：**先测量再优化**；ONNX 不一定比 PyTorch CPU 快（小 batch 线程调度开销）；INT8 量化只减体积不保证加速且破坏分数校准；`max_length` 是上限不是耗时；负结果写进仓库避免重复踩坑。
+
+### 故事 47：配置/部署硬化 + 可观测性闭环 + 工程门禁 + 仓库清理
+
+- **问题**：配置散落 `os.getenv`；CORS `*`；容器 root + 无 HEALTHCHECK + DB/Redis 暴露 0.0.0.0；依赖无 lock；`print` 日志无指标；CI 无 lint/type；仓库有学习脚本与一次性脚本（含硬编码密码）。
+- **方案（P6/P7/清理）**：
+  - `rag_api/settings.py` pydantic-settings 统一字段与启动校验；CORS 白名单（prod 禁 `*`）；`requirements.lock` 直接依赖锁定（含 `torch==2.14.1+cpu`）；Docker 非 root uid 10001 + HEALTHCHECK + `/home/app` HF_HOME；DB/Redis 绑 `127.0.0.1` + healthcheck + `depends_on: service_healthy`；
+  - JSON 日志 `rag_core/logging_utils.py`；`/metrics` 用 `prometheus_client`（动态 Counter/Histogram、低基数标签、`PROMETHEUS_MULTIPROC_DIR` MultiProcessCollector）；可选 OTel `rag_core/tracing.py`（默认关、`X-Trace-ID`、日志 `trace_id`）；`monitoring/`（Prometheus/Grafana/Jaeger）+ overlay；9 条告警；
+  - 门禁：ruff + mypy（8 个核心模块，渐进式）+ 121 单元/4 集成 + CI；`scripts/docker_smoke.py` + 手动 workflow；`export_feedback_badcases.py`；
+  - 清理：删除 `first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md` 与 `mcp_test/` 非生产脚本，同步清 `.dockerignore`/`pyproject.toml`；`docs/` 语料冻结不改（改 docs 必须重建索引并重跑评估）。
+- **当前验证/边界**：`ruff`、`mypy`、`pytest -m "not integration"`（121 passed, 4 deselected）通过；`docker compose config -q` base + monitoring 通过；**本机 Docker daemon 未启动**，实际镜像 build/非 root 运行/HEALTHCHECK/全栈抓取需在有 daemon 环境用 `scripts/docker_smoke.py` 或 workflow 验证；MCP 子进程指标/trace 未接入；`/metrics` `/demo` 生产需隔离；Grafana 默认密码需改。
+- **收获**：配置即模型（启动期校验/安全策略）；可观测性要 logs/metrics/traces 配套 + 告警/仪表盘闭环；多进程指标有启动约束；类型门禁渐进扩展；**仓库也是作品集**，死代码删掉而不是靠 exclude 藏起来；当文档是 RAG 语料时，根笔记与 `docs/` 语料必须分离。
+
+---
+
 ## 总结
+
 
 这些坑覆盖了 Agent 开发中常见的几类问题：
 
@@ -2543,5 +2759,17 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **接口裸奔** | **生产环境必须有鉴权；用 FastAPI 的 Depends 做依赖注入，鉴权逻辑和业务解耦** |
 | **改代码每次 rebuild** | **开发期 volume 挂载，生产期 COPY 冻结；频繁变动的文件不该打进镜像** |
 | **限流未落地** | **"预留"变"落地"只需 30 行；限流用 incr+expire 固定窗口；fail-open 避免引入新单点** |
+| **假流式 → 真流式** | **按消息语义过滤（跳过 ToolMessage/tool_call_chunks），不要用布尔状态机；SSE 具名事件是协议契约** |
+| **同步 I/O / 异步化** | **async 路径全面异步客户端 + 连接池；展示层故障不阻断核心问答** |
+| **限流原子性** | **INCR+EXPIRE 非原子会永久拉黑租户；Lua 原子脚本 + 脏 key 补 TTL + fail-open** |
+| **MCP session 生命周期** | **常驻 session + 断线重建重试一次 + 超时 + 就绪探针；健康/就绪探针分离** |
+| **安全默认值** | **生产 key fail-closed；输入边界；CORS 白名单；非 root 容器 + 最小端口暴露** |
+| **缓存再设计** | **旧聊天缓存命中率 0 → 精确 query LRU 检索缓存（key 含配置）** |
+| **漏斗诊断 / 两级门控** | **final_k 3→5（+9.0pp）；dist 0.96 + rerank 0.45 把 hard FPR 95%→10%；阈值是接受率不是幻觉率** |
+| **Agent 拒答 + 多轮改写** | **空检索 middleware `jump_to=end` 硬拒答；多轮指代需 rewrite，raw 37.5%→改写 85.0%** |
+| **回答层充分性** | **LLM-as-checker 默认关（402 未校准）；失败 fail-open；没跑完的评估不能当结论** |
+| **引用/反馈产品闭环** | **引用校验只查存在性不是语义；SSE 下发 cited/invalid；feedback 导出差评回流** |
+| **性能基准负结果** | **ONNX/INT8 无收益/分数漂移，保持 torch 默认；负结果可复现** |
+| **配置/观测/门禁** | **pydantic-settings；JSON 日志 + Prometheus 多进程指标 + OTel；ruff/mypy/CI/Docker Smoke；仓库清理与语料冻结** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**

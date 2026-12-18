@@ -1,2161 +1,925 @@
-# RAG Agent 项目复盘笔记
+# RAG Agent 项目复盘笔记（全景手册）
 
-> 用途：面试前自用，把项目讲清楚、把问题想明白。
-> 面试话术见 `LESSONS_LEARNED.md`
-> 最后更新：2026-10-17（评估升级：v3 267 条 evidence chunk + 多金标；617 chunk；source/chunk 双粒度；端到端 LLM-as-judge；阈值改 FPR/FDR）
+> **文档定位**：项目全景手册，面试前先通读这一份，把"项目是什么、怎么做、为什么这么做、数据是多少"串成一条线。
+> **配套文档**（阅读顺序：本文 → `P0_OPTIMIZATION_NOTES.md` → `LESSONS_LEARNED.md` → `INTERVIEW_DRILL.md`）：
+> - `P0_OPTIMIZATION_NOTES.md`：P0–P7 工程迭代日志（问题 → 原因 → 修复 → 知识点 → 验证），**当前工程事实与数字的最终依据**。
+> - `LESSONS_LEARNED.md`：踩坑故事库 + 面试主线话术（回答"你是怎么一步步改好的"）。
+> - `INTERVIEW_DRILL.md`：闭卷自测题 + 追问链（面试前最后过一遍）。
+> - `README.md`：对外说明（接口、环境变量、复现命令、已知不足）。
+> - `CLAUDE.md`：本地 AI 协作约定（不入库）；`docs/` 是冻结的 RAG 语料（98 篇，与 `faiss_index` 指纹绑定，不要随手改）。
+>
+> 最后更新：2026-12-18（同步 P0–P7 + 仓库清理；当前评估口径为 `final_k=5` + 两级门控，267 条 v3 测试集；最新提交 `563ac0e`）。
 
-## 2026-10-17 最新评估口径（先看这里）
+---
 
-- **索引**：98 篇 / 617 chunk，全部带 `chunk_id` + `section_path`；`scripts/build_index.py --check` 通过。
-- **测试集**：v3 267 条（覆盖 89 篇），24 条多 evidence；`label_gold.py` 在 0.8 阈值下发现 11/267（4.1%）样本在别的 source 有近重复可答块。
-- **检索（Rerank）**：source strict 69.3% / source relaxed 70.0% / chunk any 59.9% / chunk all 53.9% / candidate@20 77.9%。
-- **source 比 chunk 高 9.4 个点**：只报 source 会高估。
-- **Rerank vs Hybrid**：chunk any +8.6%（95% CI +3.4~+14.2，p=0.004）；source strict +4.9%（95% CI -0.4~+10.1，p=0.084，**不显著**）。
-- **随机基线**：source strict 3.3% / chunk any 0.6%。
-- **阈值**：0.96 下 easy FPR 4%（1/25）、hard FPR 95%（19/20）、combined 44.4%；0.96 不能替代充分性判断。
-- **端到端**：80 正 + 20 负；66 作答、14 有效拒答；faithfulness 100%（66/66，CI 94.5~100%），relevance 98.5%（65/66，CI 91.9~99.7%），负样本拒答 100%（20/20，CI 83.9~100%）。
-- **2×2**：retrieval_hit=True/faithful=37，retrieval_hit=False/faithful=29，无 unfaithful。说明在这个自建语料上生成层几乎不编造，**瓶颈在检索**；但 faithfulness ≠ correctness，29 条可能是近重复命中或只对上下文忠实。
-- 本文件下方部分历史段落仍保留旧数字（57.0% / 60.6% / 249 条 / 583 chunk / “高估 8~14 点” / “幻觉率 1%”），仅作迭代记录；当前数字以根目录 README 和 `eval/output/*.json` 为准，遇到冲突以文首这一节为准。
+## 0. 最新口径速览（先看这里）
 
-## 一、项目简介（30 秒版本）
+### 0.1 当前系统一句话版本
 
-基于 LangGraph + MCP + RAG 的 Agent 服务，用 FastAPI 提供 HTTP 接口，支持 SSE 流式输出，API Key 多租户鉴权，Redis 限流，Docker 容器化部署。检索用"混合检索 + Rerank"两阶段 pipeline，并配一套可复现的评估体系（98 篇文档 / 617 chunk，v3 267 条测试集带 evidence chunk + 多金标 + 端到端评估）。
+用户 `POST /chat` 或 `/chat/stream`（Bearer token）→ FastAPI 鉴权 + Redis 限流 → 有历史时多轮 query rewrite → LangChain Agent（ReAct + middleware）→ MCP stdio 常驻 session 调 `search_knowledge` → 公共检索 `rag_core/search.py`：
+**向量距离阈值 0.96 → 混合检索（向量 + BM25 + 加权 RRF，召回 Top-20）→ bge-reranker-base 精排 Top-5 → reranker 分数门控 0.45** → 返回带 `[source#chunk_id]` 的片段 → 空检索 middleware 直接拒答（可选回答层充分性检查，默认关闭）→ DeepSeek 生成 → 引用校验 → SSE 具名事件流式返回（`token/tool/citations/error/done`）。记忆用 LangGraph `AsyncSqliteSaver` 持久化；MySQL（`aiomysql` 连接池）只做历史展示与反馈采集。
 
-## 二、架构图
+### 0.2 当前关键数字（面试统一口径）
+
+| 项目 | 当前值 | 说明 |
+|---|---|---|
+| 知识库 | 98 篇 Markdown / **617 chunk** | 5 个子目录：langchain 12、notes 15、notes_interview 25、readme 13、stories 33 |
+| 测试集 | **267 条** v3（覆盖 89 篇） | evidence chunk + 近重复多金标（`test_set_v3_gold.json`） |
+| 随机基线（v3，k=5） | source strict 5.3% / source relaxed 6.1% / chunk any 0.9% | 组合公式精确计算 |
+| 检索主结果（Rerank + 门控，k=5） | source strict **74.5%** / source relaxed 74.9% / chunk any **65.5%** / chunk all 61.0% / candidate@20 **77.9%** | `eval/output/retrieval_v3.json` |
+| 门控 1（向量距离 0.96） | 100 正 + 45 负：P=0.833、R=1.000、F1=0.909；easy FPR 4.0%、hard FPR **95.0%**、combined 44.4% | `eval/output/calibration_v3.json` |
+| 门控 2（rerank top-1 ≥ 0.45） | 正样本接受 90.3%（241/267）；easy FPR 0.0%、hard FPR **10.0%**（2/20）、combined 4.4%；final hit@5（chunk any）65.5% | `eval/output/rerank_analysis_v3.json` |
+| 端到端（80 正 + 20 负） | 60 作答 / 20 有效拒答（其中 12 条空检索）；faithfulness 100%（60/60，CI 94.0~100%）、relevance 100%；负样本拒答 100%（20/20，19/20 空检索） | `eval/output/e2e_summary.json` |
+| 多轮改写（40 条） | 直接检索 raw 命中 37.5%（15/40）→ 改写后 **85.0%**（34/40）；配对差 +47.5%（95% CI +32.5~+62.5，p<0.001） | `eval/output/multiturn_v1_summary.json` |
+| Agent 全链路评估（`eval_agent.py`） | 已接线并完成 1 条冒烟；**60 条全量未跑**（DeepSeek 402 余额耗尽）；充分性检查默认关闭 | 余额恢复后补跑 |
+| Reranker 延迟基准 | torch 14 线程/512：**1.447s/query**（6×20）；ONNX FP32 0.80x、INT8 0.98x 且分数漂移 → 保持 torch 默认 | `eval/output/rerank_benchmark_v1.json` |
+| 测试 / 门禁 | **121 单元 + 4 集成 = 125**；`ruff` + `mypy`（8 模块）+ CI | 单元测试秒级，集成需本地模型 |
+
+> **历史数字说明**：旧笔记里的 57.0% / 60.6% / 59.9% / 249 条 / 583 chunk / "高估 8~14 点" / "幻觉率 1%" 都是历史迭代口径（k=3、无门控、v2 测试集），保留在 `LESSONS_LEARNED.md` 的故事里作为演进记录；**对外报数以本表和 `eval/output/*.json` 为准**。
+
+### 0.3 已知限制 / 未完成（主动说，别等着被问穿）
+
+1. **DeepSeek 余额 402**：`eval_agent.py` 只有接线冒烟，缺少 60 条 Agent 全链路结果与 `--sufficiency`/`--no-rewrite` 消融；充分性 prompt 只有部分离线抽查（57/60 正样本成功返回，49 sufficient / 8 insufficient；hard 负样本仅 2 条且均 insufficient），因此 `ENABLE_SUFFICIENCY_CHECK=0` 默认关闭。
+2. **Docker 实际构建/冒烟未验证**：本机 Docker daemon 未启动；`docker compose config -q` 通过、`scripts/docker_smoke.py` 与手动 workflow 已就绪，但镜像 build / 非 root 运行 / HEALTHCHECK / 全栈启动需在有 daemon 的环境跑。
+3. **多 worker / 持久化扩展未做**：SQLite checkpointer 只支持单进程；无过期 thread/checkpoint 清理；Postgres checkpointer 未接入。
+4. **MCP 未拆独立服务**：仍是 API 进程拉起的 stdio 子进程；其指标/追踪未汇总到主进程 `/metrics` 与 trace。
+5. **评估外部效度**：语料/测试集/多轮集来自项目自身笔记 + LLM 生成；缺人工留出集、独立 judge 对照；多轮集仅 40 条；`eval_agent` 未进 CI。
+6. **工程门禁缺口**：mypy 只覆盖 8 个核心模块；`requirements.lock` 只锁直接依赖，传递依赖未全量哈希锁定。
+7. **产品/安全收尾**：引用校验只检查来源存在/未被引用，未做语义支撑核验；`/metrics`、`/demo` 默认本地开放但生产需隔离/鉴权；Grafana 默认密码需改；反馈到评估集仍是手动导出；前端无浏览器 E2E。
+8. **检索上限**：带门控最终 chunk 命中约 65%（候选@20 约 78%）；CPU reranker 冷查询约 1.4~7s；父子文档/chunk 参数/`recall_k=30` 未实验；不要盲目上 ONNX/INT8（实测无收益或漂移）。
+
+---
+
+## 一、项目简介
+
+### 30 秒版本
+
+基于 **LangChain 1.4 + LangGraph 1.2 + MCP + RAG** 的 Agent 服务，用 FastAPI 提供 HTTP 接口，支持 SSE 具名事件流式输出、引用下发与校验、反馈采集、API Key 多租户鉴权、Redis 原子限流、MySQL 异步连接池、持久化记忆、Docker 容器化部署，并配一套可复现的评估体系（98 篇文档 / 617 chunk，v3 267 条测试集：evidence chunk + 多金标 + source/chunk 双粒度 + 置信区间 + 端到端 LLM-as-judge + 40 条多轮改写集 + Agent 全链路评估脚本）。
+
+### 2 分钟版本（按面试主线）
+
+1. **检索**：向量距离门控 0.96 → 混合检索（向量 + BM25 + 加权 RRF，Top-20）→ bge-reranker-base 交叉编码器精排 Top-5 → reranker 分数门控 0.45；结果带稳定 `[source#chunk_id]`。
+2. **Agent**：LangChain `create_agent` + `AnswerabilityMiddleware`（空检索 `jump_to=end` 固定拒答；可选充分性检查默认关）+ `SummarizationMiddleware`（20 条触发摘要、保留 10 条）+ `recursion_limit=10` / `max_tokens=2000`。
+3. **多轮**：LangGraph `AsyncSqliteSaver` 唯一记忆真相源；有历史时用独立 rewriter 把指代/省略追问改写成独立查询（失败回退原问题），MySQL 只做展示层。
+4. **产品化**：SSE `token/tool/citations/error/done`；回答引用 `[source#chunk_id]` 并由 API 校验 cited / invalid_refs；`/feedback` 采集 up/down；`/demo` 演示页；`/history` 租户隔离。
+5. **工程化**：pydantic-settings 配置、CORS 白名单、非 root 容器（uid 10001）+ HEALTHCHECK + DB/Redis 只绑 127.0.0.1、requirements.lock、JSON 日志、Prometheus 指标（多 worker 聚合）、Grafana/Prometheus/Jaeger 可选栈、OTel 可选追踪、ruff/mypy/pytest/CI/Docker Smoke。
+6. **评估**：267 条 v3 测试集、source/chunk 双粒度、多金标、Wilson/bootstrap CI、两级门控标定、端到端 judge、多轮改写评估、Reranker 基准（含负结果）。
+
+---
+
+## 二、架构与完整数据流
 
 ```text
-客户端（浏览器 / curl / 前端）
-    ↓ HTTP POST /chat/stream  （带 Bearer token）
-FastAPI（api_agent.py）
-    ↓ verify_key 鉴权
-    ↓ rate_limit 限流检查
-    ↓ agent.astream()
-┌──────────────────────────────────┐
-│  Agent 循环（LangGraph 状态图）    │
-│   ① 调 DeepSeek 大模型            │
-│   ② 判断：需要调工具吗？           │
-│   ③ 是 → 调 MCP Client            │
-│   ④ 拿回工具结果                  │
-│   ⑤ 回到 ①                       │
-│   若不需要调工具 → 输出最终回答     │
-└──────────────────┬───────────────┘
-                   │ 工具调用
-                   ↓
-    MCP Client（MultiServerMCPClient）
-                   │ stdio 跨进程
-                   ↓
-    MCP Server（mcp_rag_server.py）
-                   │ search_knowledge
-                   ↓
-    ┌─────────────────────────────────┐
-    │  rag_core/search.py（公共模块）   │
-    │       ↓                           │
-    │  降级判断（MAX_DISTANCE=0.96）     │
-    │       ↓ 通过                      │
-    │  混合检索召回 Top-20：             │
-    │  向量 Top-20 + BM25 Top-20        │
-    │       ↓                           │
-    │  加权 RRF 合并（向量0.7+BM25 0.3） │
-    │       ↓                           │
-    │  Rerank 精排 Top-3                │
-    │  （bge-reranker-base, CrossEncoder）│
-    └─────────────────────────────────┘
-                   ↓
-    检索结果返回给 Agent（循环第 ④ 步）
-                   ↓ SSE 流式返回
+客户端（浏览器 / curl / client.html）
+    ↓ POST /chat 或 /chat/stream（Bearer token；/chat/stream 为 SSE）
+FastAPI（rag_api/api_agent.py）
+    ↓ verify_key：校验 key → principal = sha256(key)[:16]（认证 + 租户身份）
+    ↓ rate_limit：redis.asyncio + Lua 原子 INCR/EXPIRE（按租户 20 次/分钟，fail-open）
+    ↓ 有历史时 resolve_query：LLM 改写指代追问为独立查询（ENABLE_QUERY_REWRITE=1，超时/失败回退）
+    ↓ create_agent（LangGraph）：
+    │    AnswerabilityMiddleware：空检索 → jump_to=end 固定拒答；
+    │        非空且开启充分性检查（默认关）→ LLM-as-checker，false 拒答，故障 fail-open
+    │    SummarizationMiddleware：历史 20 条触发摘要压缩，保留 10 条
+    │    ReAct 循环：调 DeepSeek → 决定是否调工具
+    ↓ 工具调用：MCP Client（常驻 session，断线自动重建并重试一次）
+    ↓ stdio 跨进程
+MCP Server（mcp_test/mcp_rag_server.py）
+    ↓ search_knowledge → rag_core/search.py（公共检索，服务端和评估共用）
+    ├─ 第一级门控：向量 top-1 L2 距离 > 0.96 → 返回空
+    ├─ 混合检索粗排 Top-20：向量 + BM25（jieba）→ 加权 RRF（向量 0.7 / BM25 0.3, k=60）
+    ├─ Rerank 精排：bge-reranker-base（CrossEncoder，max_length=512，并发上限 1）→ Top-5（RAG_FINAL_K=5）
+    ├─ 第二级门控：rerank top-1 分数 < 0.45（RAG_MIN_RERANK_SCORE）→ 返回空
+    └─ 输出片段带 [source#chunk_id]（检索缓存：精确 query LRU 256 条，key 含配置）
+    ↓ 工具结果回到 Agent
+    ├─ 空结果（"知识库中没有找到相关信息"）→ middleware 直接注入拒答，不再调用模型
+    └─ 非空 → DeepSeek 生成（system prompt 约束只依据资料、标注 [source#chunk_id]）
+    ↓ 回答 + 本轮 ToolMessage → rag_core/citations.validate_citations()
+    ↓ 流式：SSE event: token / tool / citations / error / done
+    ↓ 非流式：{"reply", "thread_id", "citations", "invalid_citations"}
+    ↓ 展示/采集层：MySQL（aiomysql 连接池）写 conversations / feedback（失败只记日志，不阻断回答）
 客户端
 
+存储与状态：
+- Agent 记忆：LangGraph AsyncSqliteSaver → ./data/checkpoints.db（volume 挂载；唯一真相源）
+- MySQL：conversations（按 owner=principal + thread_id 过滤）、feedback（up/down）
+- Redis：rate:{principal} 固定窗口计数
+- FAISS：faiss_index/（index.faiss + index.pkl + index_manifest.json 指纹）
+
 知识库：
-- 98 篇 markdown 文档 / 617 chunk
-- 分 5 个子目录：langchain / notes / notes_interview / readme / stories
-- 子目录文件数：langchain 12、notes 15、notes_interview 25、readme 13、stories 33
-
-鉴权层：
-- Bearer token 通过 Header 传入
-- Header + Depends 做依赖注入，鉴权逻辑和业务逻辑解耦
-- API_KEY 从环境变量读，代码里不出现真实密钥
-
-限流层：
-- Redis 固定窗口限流（incr + expire）
-- 按 API Key 限流，默认 20 次/分钟
-- Redis 不可用时放行（fail-open），限流不能成为新的单点故障
-
-记忆层：
-- LangGraph checkpointer 按 thread_id 管状态（唯一真相源）
-- AsyncSqliteSaver 持久化到 SQLite 文件（重启不丢）
-- checkpoints.db 挂载到宿主机 ./data/（容器重建也不丢）
-- MySQL 只做展示层（给 /history 接口用）
-
-缓存层：
-- 暂时没有缓存。历史版本用过 Redis，但命中率结构性为 0，已删除。
+- 98 篇 markdown / 617 chunk，全部带稳定 chunk_id + section_path
+- 5 个子目录：langchain 12、notes 15、notes_interview 25、readme 13、stories 33
+- docs/ 是冻结语料：改 docs/ 需要重建索引并重跑评估；工程笔记放在项目根目录，不进语料
 ```
+
+### 状态隔离
+
+- 对话记忆 key：`f"{principal}:{thread_id}"`，不同 API key 即使传同一个 `thread_id` 也互不可见。
+- MySQL 历史/反馈：按 `owner = principal` 过滤；`/history` 只返回调用方租户的数据。
+- `thread_id` 必填（1~48 字符），无默认值，避免"所有人挤进 user_001"。
+
+---
 
 ## 三、技术栈
 
 | 层 | 技术 |
 |---|---|
-| Agent 编排 | LangChain 1.4 + LangGraph 1.2 |
-| 模型 | DeepSeek（OpenAI 兼容协议） |
-| 工具协议 | MCP（FastMCP 3.4.8） |
-| Embedding | bge-small-zh-v1.5（512 维，双塔） |
-| Rerank | bge-reranker-base（CrossEncoder，交叉编码器） |
-| 检索 | sentence-transformers + FAISS + BM25 + 加权 RRF + Rerank |
-| 降级 | 向量距离阈值（标定 0.96，避免幻觉） |
-| 鉴权 | Bearer token + FastAPI Depends |
-| 限流 | Redis 固定窗口（`incr + expire`），按 API Key |
-| 记忆持久化 | AsyncSqliteSaver（生产可换 PostgresSaver） |
-| 展示层 | MySQL（对话历史，只读） |
+| Agent 编排 | LangChain 1.4 + LangGraph 1.2（`create_agent` + middleware + checkpointer） |
+| 模型 | DeepSeek（OpenAI 兼容协议）；rewrite/sufficiency 模型可独立配置 |
+| 工具协议 | MCP（FastMCP 3.4.8，stdio，常驻 session + 断线重建） |
+| Embedding | bge-small-zh-v1.5（512 维双塔，本地离线） |
+| Rerank | bge-reranker-base（CrossEncoder，278M 参数，约 1.1 GB） |
+| 检索 | sentence-transformers + FAISS（IndexFlatL2）+ BM25（jieba）+ 加权 RRF + Rerank |
+| 门控 | 向量距离阈值 0.96 + reranker top-1 分数阈值 0.45 + 空检索 middleware 拒答（可选充分性检查） |
+| 鉴权 | Bearer token + FastAPI Depends（多 key 多租户隔离，prod fail-closed，恒时比较） |
+| 限流 | Redis 固定窗口（Lua 原子脚本 + `redis.asyncio`，按租户 20 次/分钟，fail-open） |
+| 配置 | pydantic-settings（`rag_api/settings.py`，启动期校验） |
+| 记忆持久化 | AsyncSqliteSaver（SQLite；生产可换 PostgresSaver） |
+| 展示/采集层 | MySQL 8 + aiomysql 异步连接池（`MYSQL_POOL_SIZE=5`） |
 | 服务 | FastAPI + Uvicorn |
-| 部署 | Docker + Docker Compose（多阶段构建，2.42 GB） |
-| 流式 | SSE（Server-Sent Events） |
+| 流式 | SSE 具名事件（`token / tool / citations / error / done`） |
+| 可观测性 | 单行 JSON 日志 + Prometheus 指标（`prometheus_client`，支持多进程）+ 可选 OpenTelemetry/OTLP + Grafana/Jaeger |
+| 工程门禁 | pytest（单元 + 集成）+ ruff + mypy（8 模块）+ GitHub Actions + Docker Smoke |
+| 部署 | Docker 多阶段构建 + Compose（非 root uid 10001、HEALTHCHECK、2.42 GB）+ monitoring overlay |
 
-## 四、核心功能
+---
 
-- **持久化记忆**：LangGraph checkpointer + AsyncSqliteSaver，重启/容器重建都不丢
-- **API Key 鉴权**：`/chat`、`/chat/stream`、`/history` 需要 Bearer token；`Header` + `Depends` 依赖注入；多 key 按租户隔离数据
-- **Redis 限流**：按 API Key 限流，20 次/分钟（`incr + expire` 固定窗口，fail-open）
-- RAG 检索增强（本地 embedding + FAISS 向量库，98 篇 / 617 chunk）
-- **两阶段检索**：混合检索召回 Top-20 → Rerank 精排 Top-3
-- 混合检索（向量 + BM25 + 加权 RRF）
-- **Rerank 精排**（bge-reranker-base，召回率 +4.4%）
-- 降级策略（距离阈值标定 0.96，避免幻觉）
-- MCP 工具解耦（Agent 和工具分进程）
-- SSE 流式输出（打字机效果）
-- 中间步骤过滤（只输出最终回答）
-- **Agent 护栏**（recursion_limit=10，max_tokens=2000）
-- **友好异常处理**（异常类型映射，不泄漏内部信息）
-- 请求日志（收到消息 + 耗时统计）
-- FAISS 索引持久化（避免重复 embedding）
-- MySQL 持久化对话历史（展示层）
-- RAG 评估（召回率 + 精确率 + MRR + 多样性 + 随机基线）
-- **测试集自动生成**（脚本批量调用 DeepSeek API）
-- **阈值标定**（正负样本距离分布 + PR 曲线）
-- **Docker 多阶段构建**（镜像从 3.51 GB 降到 2.42 GB）
-- **CPU 版 torch**（下载量从 5 GB 降到 600 MB）
-- **模型缓存 volume 挂载**（`hf_cache/` 挂宿主机，重建不重下）
-- **checkpoints volume 挂载**（`data/` 挂宿主机，容器重建不丢记忆）
-- **开发期 volume 挂载**（代码/语料/索引挂载，改代码不用 rebuild）
-- **公共检索模块**（`rag_core/search.py`，服务端和评估脚本共用同一份 `hybrid_search`）
+## 四、核心功能地图
 
-## 五、RAG 完整链路（面试重点）
+### 4.1 检索与生成
 
-### 1. 文档加载
+- **两阶段检索**：混合检索召回 Top-20 → Rerank 精排 Top-5（`RAG_RECALL_K` / `RAG_FINAL_K` 可配）。
+- **两级可答性门控**：向量距离 0.96 + reranker 分数 0.45；阈值来自正负样本标定，不是拍脑袋。
+- **混合检索**：向量 + BM25 + 加权 RRF（向量 0.7 / BM25 0.3，k=60）；同分按 `chunk_id` 稳定排序。
+- **Rerank 精排**：bge-reranker-base 懒加载（双检锁）、跨进程可复用、并发信号量上限（默认 1）。
+- **检索缓存**：精确 query LRU 缓存（默认 256，key 包含 recall/final/阈值等配置，避免历史聊天缓存命中率为 0 的问题）。
+- **索引新鲜度**：`index_manifest.json` 记录 docs 指纹 + embedding 模型名；不一致自动重建/显式 `build_index.py --force`。
+- **引用输出**：MCP 工具输出 `[source#chunk_id]`，系统 prompt 要求模型按此标注引用，API 做 cited / invalid_refs 校验。
 
-```python
-docs_dir = Path(__file__).resolve().parent.parent / "docs"
-documents = []
-# rglob 递归扫描子目录
-for md_file in docs_dir.rglob("*.md"):
-    text = md_file.read_text(encoding="utf-8")
-    rel_path = md_file.relative_to(docs_dir).as_posix()
-    documents.append(Document(page_content=text, metadata={"source": rel_path}))
+### 4.2 Agent 可靠性
+
+- **空检索拒答**：`AnswerabilityMiddleware` 在工具结果全为空时 `jump_to=end` 注入「根据现有资料无法回答。」，不再调用模型。
+- **回答层充分性检查**（P4，**默认关闭待校准**）：非空资料过 LLM-as-checker，false 同样拒答；超时 5s、失败 fail-open；`ENABLE_SUFFICIENCY_CHECK=1` 显式开启。
+- **多轮 query rewrite**（默认开）：有历史时把指代/省略追问改写成独立检索查询；首轮跳过、失败回退原问题；线上与评估共用 `rag_core/query_rewrite.py`。
+- **护栏**：`recursion_limit=10`、`max_tokens=2000`、`MAX_MESSAGE_CHARS=8000`。
+- **记忆窗口**：`SummarizationMiddleware` 20 条消息触发摘要，保留最近 10 条（阈值关系由 settings 启动校验）。
+- **MCP 稳定性**：常驻 session（子进程只拉起一次）、断线自动重建并重试一次、60s 读超时、启动预热。
+
+### 4.3 存储与状态
+
+- **LangGraph checkpointer 唯一真相源**：`AsyncSqliteSaver` → `./data/checkpoints.db`（容器挂载 volume）。
+- **MySQL 展示/采集层**：`conversations`（对话历史）+ `feedback`（评价）；aiomysql 懒加载连接池、`autocommit=False` 显式 commit、写失败不阻断回答；`/history` 租户隔离。
+- **Redis 限流**：异步客户端 + Lua 原子脚本，解决 `INCR`/`EXPIRE` 非原子导致永久限流；Redis 故障 fail-open。
+- **反馈回流**：`POST /feedback` 落库 → `scripts/export_feedback_badcases.py` 导出 JSONL 待人工复核并入评估集。
+
+### 4.4 API 与产品化
+
+- **SSE 具名事件协议**：`event: token|tool|citations|error|done`，`data:` 为 JSON（旧版 `data: {"text"}` + `[DONE]` 已废弃）。
+- **`/demo` 演示页**：`rag_api/client.html` 同源提供，支持配置地址/Key/thread_id、流式渲染、工具状态、引用（含 invalid 警告）、历史加载、反馈按钮。
+- **`/healthz` / `/readyz`**：存活探针看进程；就绪探针看 Agent/MCP（核心），MySQL/Redis 只报告不阻断。
+- **请求追踪**：`X-Request-ID` 透传/生成；结构化访问日志含 request_id / trace_id。
+- **引用校验**：`/chat` 返回 `citations` + `invalid_citations`；SSE `citations` 事件含 `items`（带 `cited` 标记）+ `invalid_refs`。
+- **友好错误**：`friendly_error` 按异常类型/状态码映射，不泄漏 API key/路径/SQL。
+
+### 4.5 安全与工程化
+
+- **认证 ≠ 授权**：`verify_key` 只做认证并返回 principal；各接口按 principal 做数据隔离；生产环境禁止默认 key（fail-closed），支持 `API_KEYS` 多租户。
+- **配置与部署硬化**：pydantic-settings 统一配置/启动校验；CORS 白名单（生产禁止 `*`）；非 root 容器 uid 10001；HEALTHCHECK；DB/Redis 只绑 127.0.0.1；`depends_on: service_healthy`；requirements.lock 直接依赖锁定（含 `torch==2.14.1+cpu`）。
+- **可观测性**：单行 JSON 日志；Prometheus `/metrics`（HTTP 计数/延迟直方图、限流、改写、充分性、引用、反馈、空检索/拒答等业务指标）；多 worker 用 `PROMETHEUS_MULTIPROC_DIR` + MultiProcessCollector；`monitoring/`（抓取/告警/Grafana 仪表盘）+ `docker-compose.monitoring.yml`（Prometheus/Grafana/Jaeger）；可选 OTel（默认关闭）。
+- **门禁**：pytest 121 单元 + 4 集成；ruff；mypy（8 个核心模块）；GitHub Actions CI；`scripts/docker_smoke.py` + 手动 Docker Smoke workflow。
+- **仓库清理**：已删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 仅保留 `mcp_rag_server.py`；`docs/` 语料不动。
+
+---
+
+## 五、RAG 链路详解
+
+### 5.1 文档加载与稳定 chunk
+
+- `rag_core/ingestion.py` 的 `load_documents` 用 `rglob("*.md")` 递归扫描 `docs/`，`source` 为相对路径（如 `notes_interview/q01_xxx.md`），避免子目录同名冲突。
+- 索引与评估共用 `split_documents`（`chunking.py` + `ingestion.py`），切分参数：`chunk_size=300`、`chunk_overlap=50`、`separators=["\n\n", "\n", "。", "！", "？", " ", ""]`。
+- **稳定 `chunk_id`**：由 `source + section_path + 内容 hash` 派生（16 位 hex）；重复内容不会互相覆盖，跨重建保持一致；`section_path` 记录 Markdown 标题路径，便于引用定位。
+- 当前 98 篇 → 617 chunk；`faiss_index/index_manifest.json` 记录 docs 指纹与模型名，`tests/test_index_consistency.py` 校验索引与 docs 的 chunk_id 集合一致。
+
+### 5.2 Embedding 与 FAISS 持久化
+
+- 本地 `BAAI/bge-small-zh-v1.5`（512 维，双塔），封装为 LangChain `Embeddings`；完全离线，不耗 API。
+- `rag_core/search.py` 的 `load_vectorstore` / `rag_core/ingestion.py` 的 `ensure_index`：索引存在则从磁盘加载（`index.faiss` + `index.pkl`），否则按 docs 重建并写 manifest。
+- `HF_HOME` 三级探测：环境变量 > 容器默认 `/root/.cache/huggingface`（或挂载点）> 项目 `hf_cache/`；在 import `sentence_transformers` 前完成，MCP 子进程也能找到模型。
+- 索引重建命令：`python scripts/build_index.py --force`（会同时更新 manifest；改 docs/ 后必须同步重建并重跑评估）。
+
+### 5.3 混合检索（向量 + BM25 + 加权 RRF）
+
+入口 `rag_core/search.py::hybrid_search`：
+
+1. 向量检索 `similarity_search_with_score(query, k=recall_k*3)`（默认 `recall_k=20` → 各取 60 候选）；
+2. **第一级门控**：top-1 L2 距离 `> MAX_DISTANCE(0.96)` → 直接返回空（拦截明显离题）；
+3. `jieba` 分词 + BM25Okapi 打分，取 Top `recall_k*3` 候选；
+4. 加权 RRF：
+   ```
+   RRF_score(doc) = Σ weight / (k + rank)     # k=60, vector_weight=0.7, bm25_weight=0.3
+   ```
+   RRF 用**排名**融合，规避向量距离与 BM25 分数量纲不可比；等权（0.5/0.5）实测反而比纯向量差，故给更可靠的向量路 0.7。同分按 `chunk_id` 稳定排序，保证跨进程结果确定；内容完全重复的块默认只保留 RRF 最高副本（`dedupe_content=True`）。
+5. 返回 Top-`recall_k`（默认 20）候选给精排。
+
+**为什么需要混合检索**：纯向量对关键词/术语/代码符号不敏感；BM25 补字面匹配。v3 测试集上混合检索（无门控/k=5）source strict 73.4%、chunk any 59.6%，高于普通相似度 70.4% / 55.4%。
+
+### 5.4 Rerank 精排 + 第二级门控
+
+- 模型：`BAAI/bge-reranker-base`（CrossEncoder）；输入 `(query, doc)` 对，输出 0~1 相关性分数。
+- 懒加载 + 双检锁单例；`RAG_RERANK_CONCURRENCY`（默认 1）控制并发推理，避免 CPU 线程互抢；`RAG_RERANK_MAX_LENGTH=512`。
+- `rerank_with_scores(query, docs, top_k)` 返回 `(doc, score)`，按分数降序 + `chunk_id` 稳定排序；取 Top-`final_k`（默认 5）。
+- **第二级门控**：top-1 reranker 分数 `< MIN_RERANK_SCORE(0.45)` → 返回空（视为资料不足）；`RAG_MIN_RERANK_SCORE=off` 可关闭；`RAG_ENABLE_RERANK=0` 时没有精排分数，第二级门控自动不生效。
+- 结果通过 MCP 工具返回 `[source#chunk_id]` 标记片段，供模型引用与评估解析。
+
+**两阶段理由**：交叉编码器要对每个 `(query, doc)` 做一次前向；617 chunk 全量跑单查询要数分钟。双塔向量粗排毫秒级先筛到 20，再精排 20 条，兼顾召回与延迟/精度。
+
+**性能基线（`eval/benchmark_rerank.py`，6 query × 20 候选）**：torch 14 线程 / max_length=512 为 1.447s/query；降到 384/256 文本未触及截断无收益；降到 8/4 线程更慢（2.207/2.431s）；ONNX FP32 0.80x、INT8 0.98x 且 INT8 分数漂移（top5 重合 4.33/5，max diff 0.351）。结论：保持 torch 默认后端与 512，不切 ONNX/INT8；现有 0.45 门控标定继续有效（生产打分逻辑未变）。冷查询仍约 1.4~7s，有效优化是精确 query 缓存 + 并发上限 + 启动预热。
+
+### 5.5 多轮 query rewrite
+
+- 触发条件：`ENABLE_QUERY_REWRITE=1`（默认）且有历史消息；首轮直接跳过。
+- `resolve_query(agent, rewriter, config, message)`：从 checkpointer 取最近历史 → `build_rewrite_messages` 构造改写 prompt → 独立 `rewriter` 模型（默认复用 `AGENT_MODEL`，`max_tokens=256`、timeout 5s）→ `clean_rewrite_output` 清洗（去掉解释、引号、多余格式）；任何失败（读历史失败/超时/报错）回退原问题，不阻断主流程。
+- 线上与评估共用 `rag_core/query_rewrite.py`，避免评估与部署分叉。
+- 评估结果（40 条，`eval/eval_multiturn.py`，`final_k=5` + 门控 0.45）：raw 追问 chunk any 37.5% → 改写后 85.0%；配对 bootstrap +47.5%（95% CI +32.5~+62.5，p<0.001）；both=15、only_rewritten=19、neither=6；raw 空检索 15 → 改写后 2。
+- 边界：只评估检索命中，不是最终回答质量；40 条小样本、同模型族生成有偏置；改写有额外一次 LLM 调用。
+
+### 5.6 拒答链路与引用
+
+**拒答分三层**（从确定性到概率性）：
+
+1. **检索层两级门控**：距离 0.96 + reranker 0.45，资料不足直接返回空（不把噪声交给模型）。
+2. **Agent middleware 确定性拒答**：`AnswerabilityMiddleware` 只看最后一条 human 之后的 ToolMessage；全部为空 → `jump_to=end` 注入固定拒答，模型一次都不用再调。历史轮次的空结果不会误伤新问题。
+3. **回答层充分性检查（可选，默认关闭）**：非空资料再让 LLM-as-checker 判断资料是否包含回答所需关键事实；false 同样拒答；超时/报错 fail-open；`parse_sufficiency_output` 兼容 JSON/fenced JSON/字符串 bool，解析失败默认放行（true）。
+
+**引用**：
+
+- `SYSTEM_PROMPT` 规则 3：在结论后标注 `[source#chunk_id]`，只引用工具返回过的来源。
+- `rag_core/citations.py`：`extract_tool_refs` / `extract_citations` 解析工具输出；`extract_refs_from_answer` 提取回答中的引用；`validate_citations` 返回 `(citations, invalid_citations)`，每项带 `cited: bool`；回答中出现但不在本轮检索结果的引用进入 `invalid_refs`。
+- 注意这是**引用存在性校验，不是语义支撑核验**（不能证明引用内容真的支撑结论）。
+
+### 5.7 评估方法（详见第六节）
+
+- 检索层：`eval/eval_retrieval.py`（多策略对比、source/chunk 双粒度、Wilson CI、bootstrap、随机基线）。
+- 漏斗与门控：`eval/rerank_experiment.py` + `eval/analyze_rerank.py`；第一级 `eval/calibrate_distance.py`。
+- 端到端：`eval/eval_e2e.py`（检索 + 生成 + LLM judge，2×2 交叉表）。
+- 多轮：`eval/eval_multiturn.py`（raw vs rewritten 配对比较）。
+- Agent 全链路：`eval/eval_agent.py`（真实 MCP + Agent + middleware + rewrite + judge；当前受 API 402 阻塞）。
+- 性能基准：`eval/benchmark_rerank.py`。
+
+---
+
+## 六、评估体系与最新结果
+
+### 6.1 测试集与指标口径
+
+- **v3 测试集**：267 条、覆盖 89 篇文档；`scripts/generate_testset.py` 让模型标注 evidence chunk，`scripts/label_gold.py` 用 3-gram Jaccard ≥ 0.8 扩展近重复块，生成 `gold_chunk_ids` / `gold_sources`；0.8 阈值下 11/267（4.1%）样本在别的 source 有近重复可答块，24 条多 evidence。
+- **双粒度**：`source strict`（期望 source 任一命中）、`source relaxed`（扩展 source）、`chunk any`（任一 gold chunk 命中）、`chunk all`（全部 gold chunk 命中）、`candidate@20`（粗排候选召回）；另报 precision / MRR / nDCG@5 / diversity。
+- **置信区间**：比例用 Wilson CI；配对差异用 bootstrap（2000 次）。
+- **随机基线**：组合公式精确计算 `P(命中) = 1 - C(N-n, k) / C(N, k)`，无模拟方差。
+- **口径纪律**：`source` 与 `chunk` 必须同时报告；阈值是检索层接受率不是幻觉率；FPR = FP/(FP+TN)，FDR = FP/(TP+FP)；不要用"准确率"混淆 precision/recall/FPR。
+
+### 6.2 检索评估结果（`eval/output/retrieval_v3.json`，k=5、final_k=5、门控 0.45）
+
+| 策略 | source strict | source relaxed | chunk any | chunk all | candidate@20 | precision | MRR | nDCG@5 | diversity |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 普通相似度 | 70.4% | 70.4% | 55.4% | 49.8% | n/a | 0.121 | 0.359 | 0.393 | 4.04 |
+| MMR | 60.7% | 61.4% | 40.4% | 33.3% | n/a | 0.083 | 0.288 | 0.293 | 4.41 |
+| MMR + 按来源去重 | 66.3% | 67.0% | 39.7% | 32.2% | n/a | 0.079 | 0.285 | 0.287 | 4.94 |
+| 混合检索（向量 + BM25 + RRF） | 73.4% | 74.2% | 59.6% | 53.9% | n/a | 0.128 | 0.406 | 0.436 | 3.96 |
+| **混合检索 + Rerank + 可答性门控** | **74.5%** | **74.9%** | **65.5%** | **61.0%** | **77.9%** | **0.141** | **0.494** | **0.516** | 3.55 |
+| 随机基线 | 5.3% | 6.1% | 0.9% | — | — | — | — | — | — |
+
+关键发现：
+
+- 门控拒绝 26/267 条正样本（返回空），上表是**门控后的部署表现**；无门控同口径 chunk any 为 68.9%，门控付出约 3.4pp 命中代价，换来 hard FPR 95%→10%。
+- **source 级比 chunk 级高 9.0 个点**（74.5% vs 65.5%）——只报 source 会高估真实能力。
+- **候选@20 比 final@5 高 12.4 个点**（77.9% vs 65.5%）——瓶颈在粗排召回之后的精排截断；漏斗实验里 51/107 条 miss 的 gold 已在 Top-20 候选内。
+- **Rerank + 门控 vs 混合检索**：chunk any **+6.0%**（95% CI +1.5%~+10.5%，p=0.009，显著）；source strict +1.1%（p=0.659，不显著）——同一改动不同粒度结论不同。
+- **Rerank + 门控 vs 普通相似度**：chunk any **+10.1%**（95% CI +4.9%~+15.4%，p<0.001）；source strict +4.1%（p=0.134，不显著）。
+- **MMR 在精确匹配任务上吃亏**：chunk any 40.4% < 相似度 55.4%，但多样性最高（4.41）；多样性导向与精确率是 trade-off。
+- 随机基线从早期 30 条/2 篇语料的 84.1% 降到 5.3%（source strict）/0.9%（chunk any），判别空间才真正打开。
+
+### 6.3 检索漏斗与 final_k（无门控，`eval/output/rerank_analysis_v3.json`）
+
+| final_k | chunk any | chunk all | source strict | precision | nDCG@k |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 41.2% | 34.8% | 48.3% | 0.412 | 0.412 |
+| 2 | 55.4% | 49.1% | 64.8% | 0.288 | 0.480 |
+| 3 | 59.9% | 53.9% | 69.3% | 0.211 | 0.502 |
+| **5** | **68.9%** | **64.0%** | **78.3%** | **0.148** | **0.541** |
+| 7 | 71.9% | 67.8% | 81.6% | 0.111 | 0.553 |
+| 10 | 75.7% | 71.2% | 85.0% | 0.083 | 0.565 |
+
+- 候选 recall@20 = 77.9%（208/267）；`final_k` 3→5 是收益/成本最优一跳：rerank 已对 20 个候选打分，多返回 2 条几乎不增加推理成本，只多约 2 个 chunk 上下文。
+- 107 条 miss 中只有 7 条与已命中 chunk 同节相邻 → 邻居/父文档扩展收益上限低，本轮未采用。
+
+### 6.4 两级可答性门控标定
+
+**第一级：向量距离 `MAX_DISTANCE=0.96`**（`eval/output/calibration_v3.json`，100 正 + 45 负）：
+
+| 负样本组 | n | FPR @ 0.96 |
+|---|---:|---:|
+| easy（天气/菜谱/电影等明显离题） | 25 | 4.0%（1/25） |
+| hard（近域但库内没有：版本/新特性/价格） | 20 | 95.0%（19/20） |
+| combined | 45 | 44.4%（20/45） |
+
+- 100 正 + 45 负上 P=0.833、R=1.000、F1=0.909；F1 最大点 0.87，但 hard FPR 仍有 60%。
+- 结论：单一距离阈值只能拦明显离题，**不能替代充分性判断**；阈值是检索层接受率，不是幻觉率。
+
+**第二级：reranker top-1 分数 `MIN_RERANK_SCORE=0.45`**（267 正 + 45 负，规则：正样本接受率 ≥ 90% 下负样本误放行最少；扫描最优点 0.46，线上取整 0.45）：
+
+| 指标 | 仅距离 0.96 | + reranker 门控 0.45 |
+|---|---:|---:|
+| 正样本接受率 | 99.6%（266/267） | **90.3%**（241/267） |
+| easy FPR | 4.0%（1/25） | **0.0%**（0/25） |
+| hard FPR | 95.0%（19/20） | **10.0%**（2/20） |
+| combined FPR | 44.4%（20/45） | **4.4%**（2/45） |
+| final hit@5（chunk any, /267） | 68.9%（184） | 65.5%（175） |
+
+- 残余 2 条 hard 负样本：`FastAPI 4.0 的路线图是什么？`（0.831）、`RAGAS 0.3 的 faithfulness 指标怎么实现？`（0.632）→ 门控减少但不能消灭"近域但库内没有"，所以还需要 Agent 路径拒答/回答层充分性（后者待校准）。
+- Wilson 95% CI：正样本接受率 86.1%~93.3%；combined FPR 1.2%~14.8%；hard FPR 2.8%~30.1%（n=20，样本小）。
+- 阈值在同分布测试集上标定、负样本仅 45 条，不代表真实流量分布。
+
+### 6.5 端到端评估（80 正 + 20 负，`eval/output/e2e_summary.json`）
+
+`eval/eval_e2e.py` 跑直接 RAG 链路（检索 + 生成 + LLM-as-judge）：
+
+| 指标 | 值 | 95% CI |
+|---|---:|---|
+| 可回答问题 n | 80 | — |
+| 实际作答 | 60 | — |
+| 有效拒答（资料不足） | 20（25.0%） | — |
+| 其中空检索（门控/距离拦截） | 12 | — |
+| faithfulness（作答项） | 100.0%（60/60） | 94.0%~100% |
+| relevance（作答项） | 100.0%（60/60） | 94.0%~100% |
+| unsupported claim rate | 0.0%（0/60） | 0%~6.0% |
+| 负样本拒答准确率 | 100.0%（20/20） | 83.9%~100% |
+| 负样本空检索 | 19/20 | — |
+
+2×2 交叉表（检索命中 × 回答忠实）：retrieval_hit=True/faithful=True **43**；False/True **17**；faithful=False 0。
+
+- 上一轮（无门控、final_k=3）：66 作答、14 有效拒答；本轮作答 60（12/80 正样本被门控空检索直接拒答）、拒答 20；作答项保持 100% 忠实且相关。
+- 负样本 19/20 在检索层直接拦截，不再依赖 judge 兜底。
+- **瓶颈仍在检索/标注**：17/60 检索未命中 gold 但回答对上下文忠实（可能命中近重复/等价块而 gold 未覆盖）；faithfulness ≠ correctness。
+- 100% 是上界：judge 默认与回答模型同为 DeepSeek，有自评偏好；不自建语料/自生成问题也不能外推真实流量。
+- 延迟（本机 CPU，空闲时段）：检索 P50 2.0s / P95 2.5s；生成 P50 0.45s / P95 1.31s；judge P50 0.64s。`final_k` 3→5 不增加 rerank 推理次数。
+
+### 6.6 多轮 query rewrite 评估（40 条）
+
+见 5.5：raw 37.5% → rewritten 85.0%（chunk any，Wilson CI 24.2~53.0% vs 70.9~92.9%）；配对 +47.5%（95% CI +32.5~+62.5，p<0.001）；改写错误 0 次、40/40 实际发生改写；both=15、only_raw=0、only_rewritten=19、neither=6；空检索 15→2。
+
+边界：只评估检索命中；不评估改写后最终回答；测试集/改写同模型族有偏置；40 条 CI 宽约 ±13~15pp。
+
+### 6.7 Agent 全链路评估（`eval/eval_agent.py`）
+
+- 真实组件：`McpSessionManager` 启动 `mcp_rag_server.py`、加载工具；`create_agent` + `AnswerabilityMiddleware` + `InMemorySaver` + DeepSeek；多轮样本先 `aupdate_state` 预置 history 再走 `resolve_query` 改写进入 Agent。
+- 覆盖：正样本（20，检索命中/拒答/judge）、负样本（easy 10 + hard 20，拒答正确/空检索）、多轮（10，改写变化/命中/回答/拒答）；支持 `--sufficiency` / `--no-sufficiency` / `--no-rewrite` 消融；比例给 Wilson CI；错误写进 row 的 `error` 字段而非伪装拒答。
+- 当前状态：**仅接线冒烟**（1 条正样本；MCP/Agent 启动成功、单条落盘、402 被记录为 row error）；完整约 60 条评估未产出（DeepSeek `402 Insufficient Balance`）。
+- 恢复余额后命令：
+
+```bash
+python eval/eval_agent.py \
+  --positives 20 --negatives-easy 10 --negatives-hard 20 --multiturn 10 \
+  --seed 42 --jsonl eval/output/agent_eval_v1.jsonl \
+  --summary eval/output/agent_eval_v1_summary.json
 ```
 
-- 加载 `docs/` 下**所有子目录**的 Markdown 文件（用 `rglob` 递归）
-- **`source` 用相对路径**（如 `notes_interview/q01_xxx.md`），避免不同子目录同名文件冲突
-- 当前知识库：98 篇 markdown，切成 617 块
+### 6.8 评估局限（主动说）
 
-### 2. 文档切分
+1. **语料自源**：`docs/` 是本项目笔记/面试题/踩坑故事，测试集由这些 chunk + LLM 生成；evidence + 多金标只能修正"答案在别的文档"，不能消除"自己考自己"的外部效度问题。
+2. **judge 同源**：默认回答与 judge 都是 DeepSeek，存在自评偏好；可换 `JUDGE_*` 模型并人工抽查校准。
+3. **阈值同分布**：门控阈值在 267 正 + 45 负上标定，负样本量小；换语料/换 reranker 后端需重标定。
+4. **小样本**：多轮 40 条、端到端正/负 80/20、hard 负 20 条，CI 仍然较宽。
+5. **Agent 全链路缺数据**：402 阻塞 + sufficiency 未校准 → 默认关闭，不能把部分离线抽查当结论。
+6. **端到端是直接 RAG 链路**：不含 MCP 工具选择、多轮改写与 Agent 循环；这三者由 `eval_agent.py` 覆盖（待跑）。
 
-```python
-splitter = RecursiveCharacterTextSplitter(
-    chunk_size=300,
-    chunk_overlap=50,
-    separators=["\n\n", "\n", "。", "！", "？", " ", ""],
-)
-chunks = splitter.split_documents(documents)
-```
+---
 
-- `chunk_size=300`：每块最多 300 字符
-- `chunk_overlap=50`：相邻块重叠 50 字符，防止关键信息被切断
-- `separators`：按优先级尝试切分，先段落再句子最后字符
-- 中文场景专门加了 `。！？` 分隔符
+## 七、工程化：存储 / 限流 / 配置 / API / 流式
 
-### 3. Embedding
+### 7.1 记忆与 MySQL（单一真相源 + 展示/采集层）
 
-```python
-class LocalEmbeddings(Embeddings):
-    def __init__(self, model_name):
-        self.model = SentenceTransformer(model_name)
-    def embed_documents(self, texts):
-        return self.model.encode(texts).tolist()
-    def embed_query(self, text):
-        return self.model.encode(text).tolist()
-```
+**为什么两套存储分工**：
 
-- 用本地 `BAAI/bge-small-zh-v1.5` 模型，512 维
-- **双塔模型**：query 和 doc 分别编码成向量，算余弦相似度
-- 封装成 LangChain 的 `Embeddings` 接口
-- 完全离线，不消耗 API
-- **HF 缓存路径由 `HF_HOME` 环境变量控制**（三级探测，见面试题 22）
-
-### 4. 向量库 + 持久化
-
-```python
-INDEX_DIR = Path(__file__).resolve().parent.parent / "faiss_index"
-
-if INDEX_DIR.exists():
-    vectorstore = FAISS.load_local(str(INDEX_DIR), embedding, allow_dangerous_deserialization=True)
-else:
-    vectorstore = FAISS.from_documents(chunks, embedding)
-    vectorstore.save_local(str(INDEX_DIR))
-```
-
-- 首次启动：构建索引并保存到磁盘（`index.faiss` + `index.pkl`）
-- 后续启动：直接从磁盘加载，避免重复 embedding
-- 索引文件提交进 Git（617 chunk 约 1~2 MB）
-
-### 5. 检索策略
-
-> **实现位置（2026-10-09 起）**：下面所有检索函数在 `rag_core/search.py`，服务端 `mcp_rag_server.py` 和评估脚本 `eval_retrieval.py` 都从这里 import，保证"评估跑的就是部署的"。
-
-#### 5.1 相似度检索
-
-```python
-results = vectorstore.similarity_search(query, k=3)
-```
-
-最基础的余弦相似度检索。**在 249 条测试集上召回率 50.6%。**
-
-#### 5.2 MMR 检索
-
-```python
-results = vectorstore.max_marginal_relevance_search(query, k=3, fetch_k=10)
-```
-
-- **MMR（最大边际相关性）**：兼顾相关性和多样性
-- 公式：`λ × 相关性 - (1-λ) × 与已选 chunk 的最大相似度`（默认 λ=0.5）
-- **chunk 级别多样性**，不是文档级别
-- 同一文档里差异大的 chunk，MMR 也可能都选
-- 想保证"Top-3 来自不同文档"，需要额外按文档去重
-
-**在 249 条测试集上的表现**：召回率只有 **37.8%**——在"精确匹配"任务上吃亏，但多样性较高（2.79）。
-
-#### 5.3 混合检索（加权 RRF）
-
-**为什么需要**：纯向量检索对关键词不敏感，用户用口语化表达时和文档术语之间有语义鸿沟。
-
-**实现**（`rag_core/search.py`）：
-
-```python
-def hybrid_search(query, vectorstore, bm25, all_docs, k=3, rrf_k=60,
-                  vector_weight=0.7, bm25_weight=0.3, max_distance=MAX_DISTANCE):
-    # 向量检索（带距离分数）
-    vector_results_with_scores = vectorstore.similarity_search_with_score(query, k=k*3)
-
-    if not vector_results_with_scores:
-        return []
-
-    # 降级判断：最佳向量距离太大 → 认为知识库中无相关内容
-    best_distance = vector_results_with_scores[0][1]
-    if best_distance > max_distance:
-        return []
-
-    # 拆出文档
-    vector_results = [doc for doc, _ in vector_results_with_scores]
-    vector_ranks = {doc.page_content: i for i, doc in enumerate(vector_results)}
-
-    # BM25 检索
-    tokenized_query = list(jieba.cut(query))
-    bm25_scores = bm25.get_scores(tokenized_query)
-    bm25_top_indices = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)[:k*3]
-    bm25_ranks = {all_docs[i].page_content: rank for rank, i in enumerate(bm25_top_indices)}
-
-    # 加权 RRF
-    all_contents = set(vector_ranks.keys()) | set(bm25_ranks.keys())
-    rrf_scores = {}
-    for content in all_contents:
-        score = 0
-        if content in vector_ranks:
-            score += vector_weight / (rrf_k + vector_ranks[content])
-        if content in bm25_ranks:
-            score += bm25_weight / (rrf_k + bm25_ranks[content])
-        rrf_scores[content] = score
-
-    top_contents = sorted(rrf_scores.keys(), key=lambda c: rrf_scores[c], reverse=True)[:k]
-    content_to_doc = {doc.page_content: doc for doc in all_docs}
-    return [content_to_doc[c] for c in top_contents]
-```
-
-**RRF 公式**：
-```
-RRF_score(doc) = Σ 权重 / (k + 排名)
-```
-
-- `k=60` 是平滑常数
-- 权重控制两路的影响
-- 排名越靠前分数越高
-- 两路都出现的文档，分数叠加
-
-**加权 RRF 的调优**：
-- 等权（0.5/0.5）：97% 召回率（反而变差）
-- 加权（0.7/0.3）：100% 召回率
-- **向量检索更可靠，给它更高权重**
-
-**在 249 条测试集上的表现**：混合检索召回率 **52.6%** > 纯相似度 50.6%（**+2.0%**）。
-
-#### 5.4 Rerank 精排
-
-**为什么需要**：混合检索是"双塔 + 关键词"的粗排，速度快但精度有限。Rerank 用交叉编码器把 Top-20 精排到 Top-3，精度更高。
-
-**双塔 vs 交叉编码器**：
-
-| 类型 | 代表模型 | 输入 | 速度 | 精度 |
-|---|---|---|---|---|
-| 双塔（Embedding） | bge-small-zh-v1.5 | 单条文本 | 快（毫秒级） | 粗 |
-| 交叉编码器（Rerank） | bge-reranker-base | **(query, doc) 对** | 慢（CPU 上秒级） | 精 |
-
-**实现**：
-
-```python
-from sentence_transformers import CrossEncoder
-
-RERANKER_MODEL = "BAAI/bge-reranker-base"
-_reranker = None  # 懒加载
-
-def _get_reranker():
-    global _reranker
-    if _reranker is None:
-        _reranker = CrossEncoder(RERANKER_MODEL, max_length=512)
-    return _reranker
-
-def rerank(query, docs, top_k=3):
-    reranker = _get_reranker()
-    pairs = [(query, doc.page_content) for doc in docs]
-    scores = reranker.predict(pairs)
-    ranked = sorted(zip(docs, scores), key=lambda x: float(x[1]), reverse=True)
-    return [doc for doc, _ in ranked[:top_k]]
-
-def hybrid_search_with_rerank(query, vectorstore, bm25, all_docs,
-                               recall_k=20, final_k=3, **hybrid_kwargs):
-    candidates = hybrid_search(query, vectorstore, bm25, all_docs, k=recall_k, **hybrid_kwargs)
-    if not candidates:
-        return []
-    return rerank(query, candidates, top_k=final_k)
-```
-
-**效果**（249 条测试项，覆盖 83 篇文档）：
-
-| 策略 | 召回率 | 精确率 | MRR | 多样性 |
-|---|---|---|---|---|
-| 混合检索 | 52.6% | 0.24 | 0.42 | 2.57 |
-| **混合检索 + Rerank** | **57.0%** | **0.25** | **0.47** | 2.56 |
-
-- 召回率 **+4.4%**，MRR **+0.05**
-- **Rerank 提升的主要是召回率**——混合检索直接返回 Top-3 会漏掉"相关但排名 4~20"的 chunk，Rerank 拿 Top-20 重新排，有机会把关键 chunk 顶上来
-
-**懒加载设计**：Reranker 模型约 1.1 GB（278M 参数），加载要数秒。用全局变量 `_reranker = None` 做单例，第一次调用 `rerank()` 时才加载，**不拖慢服务启动**。
-
-**性能问题**：Rerank 要逐对推理。249 条查询 × 20 候选 = 4980 次推理，CPU 上精排 20 候选约 2~7 秒（本机实测），249 条跑完约 10~30 分钟。高并发场景需要优化（更小模型 / GPU / ONNX 量化）。
-
-> **订正（2026-10-16）**：早先写的"单次 50~100 ms"**从未实测**，且与"249 条 4~8 分钟"（≈1~2 s/query）自相矛盾。实测口径见 `docs/notes/08`。
-
-#### 5.5 降级策略（避免幻觉）
-
-**问题**：检索不到相关内容时，如果直接调 LLM，模型可能基于无关片段产生幻觉。
-
-**方案**：在检索层加距离阈值，超过就返回"没找到"。
-
-```python
-# 通过 eval/calibrate_distance.py 标定（2026-10-12）：
-# Precision=0.990, Recall=1.000, F1=0.995
-# 相比旧阈值 1.0（P=0.967），精确率提升，负样本误入更少
-MAX_DISTANCE = 0.96
-```
-
-**阈值标定实验（2026-10-12）**：
-
-- 正样本 100 条（从 `test_set_v2.json` 抽样，seed=42）+ 负样本 25 条（`negatives.json`）
-- 对每条问题算 `best_distance`（top-1 的 L2 距离）
-- 距离分布：
-  - 正样本：0.363 ~ 0.958（中位数 0.709）
-  - 负样本：0.813 ~ 1.420（中位数 1.176）
-  - **重叠区：[0.813, 0.958]**，宽 0.145
-
-**候选阈值对比**：
-
-| 阈值 | Precision | Recall | F1 | 业务含义 |
-|---|---|---|---|---|
-| 1.00（旧） | 0.967 | 0.967 | 0.967 | 旧标定 |
-| **0.96（最终）** | **0.990** | **1.000** | **0.995** | **幻觉率约 1.0%，漏答 0%** |
-
-**为什么选 0.96 而不是旧 1.00**：
-- 正样本距离上界是 0.958，取 0.96 可以全收正样本
-- 比 1.0 更紧，能减少负样本误入上下文
-- RAG 场景用户对"编造"的容忍度远低于"不知道"，优先保精确率
-- 新标定 P=0.990、R=1.000、F1=0.995，整体优于旧阈值
-
-**产出**：
-- `eval/calibrate_distance.py`（标定脚本，可复现）
-- `eval/negatives.json`（25 条负样本）
-- `eval/output/distance_distribution.png`（距离分布图）
-- `eval/output/pr_curve.png`（PR 曲线）
-
-**为什么用向量距离，不用 RRF 分数**：
-- RRF 分数范围窄（0.005~0.02），无法区分好坏
-- 向量 L2 距离直接反映语义相似度，范围 0~2，好判断
-
-## 六、遇到的坑（面试重点）
-
-| 坑 | 原因 | 解决方案 |
+| 组件 | 角色 | 原因 |
 |---|---|---|
-| DeepSeek 不支持 json_schema | 模型 API 限制 | 改用 PydanticOutputParser，本地解析 |
-| 中文引号混入字符串 | 复制时带入全角引号 | 统一用英文半角引号 |
-| fastmcp 4.x 与 langchain-mcp-adapters 冲突 | mcp 版本要求矛盾（<2.0 vs >=2.0） | 降级 fastmcp 到 3.4.8 |
-| HuggingFace 联网卡住 | 国内无法访问 huggingface.co | 设 HF_HUB_OFFLINE=1，用本地缓存路径 |
-| uvicorn --reload 下调 asyncio.run 报错 | 事件循环嵌套 | 改用 FastAPI lifespan 异步钩子 |
-| MCP 工具同步调用报错 | MCP 工具是异步的 | Agent 改用 astream / ainvoke |
-| stream 输出吞进中间步骤 | 工具调用前的英文思考也被流式输出 | 记录 tool 节点位置，只输出它之后的内容 |
-| Docker 构建慢 | 模型下载 + 依赖安装 | 分层缓存；模型下载移出构建期 |
-| MCP Server 里的 print 看不到 | MCP 协议占用 stdout | 改成输出到 stderr |
-| 等权混合检索反而变差 | RRF 奖励两路都出现的文档，BM25 判断错会被放大 | 加权 RRF（向量 0.7 / BM25 0.3） |
-| 多轮对话缓存串台 | 同一问题在不同上下文答案不同 | 缓存 key 加 thread_id |
-| 缓存命中率结构性为 0 | context_version 每轮 +2，同一问题第二次必然 miss | **删掉缓存**，承认是负优化 |
-| 无关问题触发幻觉 | 检索无相关内容时直接调 LLM | 距离阈值降级，返回"没找到"不调 LLM |
-| 单一评估指标误导 | 只看召回率无法区分策略 | 加精确率、MRR、多样性 |
-| 双源记忆打架 | InMemorySaver + MySQL 手动拼历史 | 统一到 LangGraph checkpointer（AsyncSqliteSaver） |
-| **错误信息泄漏** | `str(e)` 直接返回客户端，可能泄漏 API key / 路径 | 映射成 `friendly_error` 友好提示 |
-| **friendly_error 子串误判** | `"rate" in msg` 会匹配 generate / operate | 改用异常类型 + HTTP 状态码判断 |
-| **finally 里 yield 报错** | 客户端断连时 `aclose()` 抛 GeneratorExit | `[DONE]` 移出 finally，加 `except asyncio.CancelledError` |
-| **requirements.txt 缺依赖** | 逐个 pip install，忘了同步回清单 | 干净 venv 里 `pip install -r requirements.txt` 验证 |
-| **Docker 构建 `unpigz corrupted`** | C 盘 0 字节，镜像层解压时写入失败 | 清理 C 盘 → Docker 数据迁到 D 盘 |
-| **Docker 数据占满 C 盘 57 GB** | WSL2 vhdx 默认存在 C 盘 | Settings → Resources → Disk image location 改到 `D:\Docker` |
-| **pip 清华源 ReadTimeout** | 容器内下载 CUDA 全家桶（triton 248MB、cudnn 500MB、nccl 200MB） | 换阿里云源 + 长超时 + 重试；再用 CPU 版 torch 砍掉 CUDA 全家桶 |
-| **Windows wheel 不能给 Linux 容器用** | 宿主机是 `win_amd64` + `cp314`，容器是 `manylinux` + `cp312` | wheelhouse 作废，改用容器内直接下载 CPU 版 |
-| **MCP Server 硬编码 HF 缓存路径** | 代码写死 `Path.home()/.cache/huggingface/hub/models--BAAI--bge-small-zh-v1.5/snapshots` | 改成三级探测（环境变量 > 容器默认挂载点 > 项目 hf_cache） |
-| **checkpoints.db 无 volume** | DB 存在容器内部，`docker compose down` 后记忆全丢 | compose 加 `./data:/app/data`，代码用 `DATA_DIR` 环境变量 |
-| **评估脚本和服务端代码分叉** | 两份 `hybrid_search`，参数还不一样 | 抽到 `rag_core/search.py`，两边都 import |
-| **MAX_DISTANCE 拍脑袋定** | 原值 1.1 是跑了几条样例的约数，无统计支撑 | `eval/calibrate_distance.py` 标定 → 0.96（P=0.990, R=1.000, F1=0.995；正样本 100 条） |
-| **Rerank 收益被语料规模压制** | 旧语料只有 2 篇 102 chunk，天花板效应 | 扩语料到 98 篇 583 chunk，Rerank 增益稳定为召回 +4.4%、MRR +0.05 |
-| **测试集太小导致判别力不足** | 30 条测试项，随机基线 84.1%，判别空间只有 15.9 个点 | 扩到 249 条 + 98 篇文档，随机基线降到 3.0%，判别空间 54.0 个点 |
-| **拆笔记文件 chunk 太集中** | `notes/07` 一个文件 74 chunks（含 25 道面试题） | 按 `###` 拆成 25 个独立文件，判别力提升 |
-| **接口裸奔 + 越权** | 一开始没鉴权；后来又发现 `/history` 无鉴权 + `thread_id` 有默认值，能按 thread_id 读任意会话（IDOR） | Bearer token + `Depends`；多 key 租户隔离 + `thread_id` 必填 + 历史表按 `owner` 过滤 |
-| **改代码每次 rebuild** | 代码/语料通过 COPY 打进镜像，改一行就要 rebuild | 开发期 volume 挂载，改代码 `docker compose restart` 即可；收尾时改回 COPY |
-| **限流未做** | Redis 依赖一直是"预留"，从没真正用过 | 按 API Key 限流（`incr + expire`），fail-open |
+| LangGraph `AsyncSqliteSaver` | Agent 记忆唯一真相源 | 框架统一管理消息状态，避免手动拼历史导致格式混用/重复累积 |
+| MySQL `conversations` | 历史展示层（`/history`） | 用户查阅历史、按租户隔离；写失败只记日志，不阻断回答 |
+| MySQL `feedback` | 反馈采集层（`/feedback`） | up/down + 问题/回答/评论，供 bad case 回流 |
 
-## 七、面试可能被问的问题（附答案要点）
+- 路径由 `DATA_DIR` 决定（容器 `/app/data`，本地 `rag_api/data`），compose 挂 `./data:/app/data`，`docker compose down` 后记忆不丢。
+- `SummarizationMiddleware`：`HISTORY_TRIGGER_MESSAGES=20` 触发摘要，`HISTORY_KEEP_MESSAGES=10` 保留最近消息；settings 校验 keep < trigger；避免 token/延迟/DB 无限增长。
+- MySQL 用 `aiomysql.create_pool`（lazy 双检锁，`MYSQL_POOL_SIZE=5`，`connect_timeout=5`，`autocommit=False`），写操作显式 `commit()`；lifespan 关闭时 `pool.close()` + `wait_closed()`。
+- `save_exchange` 合并写入 human+ai 同一事务，减少连接/提交次数；`ensure_table()` 幂等建 `conversations` 与 `feedback`。
+- `/history` 查询带 `owner = principal`，按 `id` 稳定排序（同秒不飘），`limit` 夹在 1~100。
 
-### 1. 为什么用 MCP，而不是普通 @tool？
+### 7.2 Redis 限流（P0 落地细节）
 
-- 普通 @tool：工具和 Agent 同进程，硬编码，只能自己用
-- MCP：工具独立成 Server，跨进程通信，任何支持 MCP 的 Client 都能调用
-- 好处：解耦、可复用、可独立部署、可跨语言
+- 客户端：`redis.asyncio.Redis`（非阻塞事件循环），超时 2s。
+- **Lua 原子脚本**：`INCR` 与 `TTL/EXPIRE` 整体在 Redis 单线程执行；若 `INCR` 与 `EXPIRE` 分两条命令，进程在中间崩溃会留下无 TTL 的 key，租户被永久限流。脚本同时对 `ttl < 0` 的历史脏 key 补 `EXPIRE`。
+- 维度：按 `principal`（不是原始 key，避免日志泄漏密钥），key 为 `rate:{principal}`；窗口 60s；超限返回 429 + `Retry-After`（剩余 TTL）。
+- **fail-open**：Redis 连接异常只记日志并放行 + 指标 `rag_redis_fail_open_total`；限流是保护措施，不能成为新单点。
+- `/chat`、`/chat/stream`、`/feedback` 限流；`/history` 不限流（展示层流量小）。
 
-### 2. RAG 的完整流程？
+### 7.3 鉴权、租户隔离与输入边界
 
-1. 文档加载（Document）
-2. 切分（chunking）
-3. Embedding（向量化）
-4. 存入向量库
-5. 用户提问 → 向量化 → 相似度检索 Top-K
-6. 检索结果拼进 Prompt
-7. 模型生成回答
+- `verify_key`：缺 Header / 非 Bearer → 401；key 不在列表 → 403；匹配用 `hmac.compare_digest` 恒时比较；返回 `principal_of(key) = sha256(key)[:16]`（不含密钥本身）。
+- **生产 fail-closed**：`APP_ENV=production` 时未配置 `API_KEY/API_KEYS` 启动直接报错；配置了默认 `dev-key-change-me` 也报错。开发环境允许默认 key 并打印警告。
+- 多 key：`API_KEYS=key_alice,key_bob`，每个 key 一个租户；`API_KEYS` 优先于 `API_KEY`。
+- 输入边界：`Message` 字符串约束（1~`MAX_MESSAGE_CHARS=8000`，空白裁剪）→ 超长 422；`thread_id` 1~48 必填；`FeedbackRequest` 各字段有长度上限、`rating` 仅 `up/down`。
+- 隔离：记忆 key `principal:thread_id`；MySQL 历史/反馈按 `owner` 过滤。
 
-**进阶版（你项目用的）**：
-1. 文档加载 → 2. 切分 → 3. Embedding → 4. 存入 FAISS
-5. 用户提问 → **混合检索召回 Top-20（向量 + BM25 + RRF）**
-6. **Rerank 精排 Top-3（CrossEncoder）**
-7. **降级判断（距离阈值 0.96）**
-8. 检索结果拼进 Prompt → 模型生成回答
+### 7.4 配置（pydantic-settings）
 
-### 3. 怎么防止 RAG 幻觉？
+`rag_api/settings.py::Settings` 统一读取 `.env`/环境变量：
 
-**两层防护 + Rerank**：
+- 字段覆盖：`APP_ENV`、DeepSeek/模型、护栏（`RECURSION_LIMIT/MAX_TOKENS`）、输入/历史窗口、query rewrite、sufficiency、限流、MySQL/连接池、Redis、DATA_DIR、CORS。
+- 校验：`Field(ge=1)`、`gt=0`；`model_validator` 检查 `HISTORY_KEEP_MESSAGES < HISTORY_TRIGGER_MESSAGES`；`cors_origin_list` 在 production 拒绝空或 `*`；rewrite/sufficiency 模型缺省回退 `AGENT_MODEL`。
+- `api_agent.py` 从 `settings` 派生模块常量（保留模块级名字，测试用 monkeypatch，如 `m.RATE_LIMIT_PER_MINUTE`、`m.ENABLE_QUERY_REWRITE`）。
 
-**第一层（Prompt 软约束）**：
-- Prompt 里加"只使用资料中的信息，不要编造"
+### 7.5 API 一览
 
-**第二层（检索层硬降级）**：
-- 用向量距离做阈值（标定 0.96），超过就返回"知识库中没有相关信息"
-- 不调 LLM，从根源上避免幻觉
-
-**加分项（精排）**：
-- 混合检索的 Top-20 用 Reranker 精排，把不相关的候选挤下去
-- 召回率 52.6% → 57.0%
-
-### 4. InMemorySaver 和 PostgresSaver 区别？
-
-- InMemorySaver：存内存，进程结束即丢失，适合开发测试
-- PostgresSaver：存数据库，持久化，多实例共享，适合生产
-- **本项目用 AsyncSqliteSaver**：存 SQLite 文件，持久化，单机部署方便
-
-### 5. 流式输出怎么实现的？
-
-- Agent 用 `astream(..., stream_mode="messages")`
-- 每拿到一个 token chunk，用 SSE 格式 `data: {json}\n\n` 发给客户端
-- 客户端用 EventSource / fetch reader 逐块接收并渲染
-- 最后发 `data: [DONE]\n\n` 结束
-
-### 6. 为什么要用 Docker？
-
-- 环境一致性：换机器不用担心依赖问题
-- 隔离：不污染宿主机环境
-- 部署简单：一条 `docker compose up -d`
-- 可复现：镜像=代码+环境+依赖
-
-**追问：你的 Docker 镜像多大？怎么优化的？**
-
-> "从 3.51 GB 优化到 2.42 GB。三个关键点：
-> ① **多阶段构建**：builder 阶段装 build-essential（编译器 300MB+），运行时不带，只 `COPY --from=builder /install /usr/local`；
-> ② **CPU 版 torch**：原来默认装 CUDA 版，会拉 triton 248MB + cudnn 500MB + nccl 200MB + nvshmem 100MB，换成 `--extra-index-url https://download.pytorch.org/whl/cpu` 后，bge-small 这种小模型在 CPU 上毫秒级，根本用不上 GPU；
-> ③ **模型下载移出构建期**：原来 Dockerfile 里有一行 `RUN python -c "...下载 embedding 模型..."`，构建耗时 33 分钟且容易网络超时。改成运行时 volume 挂载 `hf_cache`，构建期不下载。"
-
-### 7. 并发量高怎么优化？
-
-- Agent 改用异步（astream / ainvoke）
-- MCP Server 常驻（**已落地**：`client.session()` + `load_mcp_tools`，子进程只 spawn 一次，不再每次调用重启）
-- 向量库换 FAISS / Chroma 持久化版本
-- **加 Redis 限流（incr + expire）—— 已落地**
-- 多 worker 部署（uvicorn --workers N 或 gunicorn）
-- 反向代理（Nginx）分担负载
-- **Reranker 是瓶颈**：CPU 上精排 20 候选约 2~7 秒（本机实测），249 条约 10~30 分钟；高并发可换更小 Reranker / ONNX 量化 / 加缓存
-
-### 8. 文档切分参数怎么定？
-
-- `chunk_size=300`：中文短句语义密度高，300 字符约一段
-- `chunk_overlap=50`：约为 chunk_size 的 15%，防止边界信息丢失
-- `separators`：中文加 `。！？`，优先在段落边界切
-
-### 9. MMR 是什么？
-
-**全称**：Maximal Marginal Relevance（最大边际相关性）。
-
-**公式**：
-```
-MMR = λ × Sim(query, chunk) - (1-λ) × max(Sim(chunk, 已选chunk))
-```
-
-**关键理解**：
-- MMR 在 **chunk 级别**做多样性，不是文档级别
-- 它避免的是"内容重复"，不是"来源重复"
-- 同一个文档里的两个差异大的 chunk，MMR 也会都选
-- 想保证"Top-3 来自不同文档"，需要额外按文档去重
-
-**在 249 条测试集上的表现**：
-- MMR 召回率只有 37.8%（低于相似度 50.6%）——**在"精确匹配"任务上吃亏**
-- 多样性 2.79（高于相似度 2.63）—— **多样性导向是对的**
-
-### 10. 混合检索是什么？
-
-**全称**：Hybrid Search。
-
-**组合方式**：
-- 向量检索：按语义相似度找
-- BM25：按关键词精确匹配找
-- 两路并行，结果用 RRF 合并
-
-**RRF 公式**：
-```
-RRF_score(doc) = Σ 权重 / (k + 排名)
-```
-
-**关键理解**：
-- RRF 奖励"两路都出现"的文档
-- 如果 BM25 判断错，错误会被放大
-- 用加权 RRF 让更可靠的一路权重更高（我用向量 0.7 / BM25 0.3）
-
-**在 249 条测试集上的表现**：
-- 混合检索 52.6% > 纯相似度 50.6%（**+2.0%**）
-- 说明 BM25 补的关键词匹配确实有用
-
-### 11. 怎么防止 Agent 死循环？
-
-**两道护栏**：
-
-1. **`recursion_limit=10`**：Agent 最多循环 10 次，超过抛异常
-2. **`max_tokens=2000`**：单次输出最多 2000 token
-
-**触发后怎么办**：异常被 `try/except` 捕获，以 SSE 格式返回友好错误，服务不崩。
-
-**面试话术**：
-> "我给 Agent 设了两道护栏：一是 recursion_limit=10，超过自动抛异常终止；二是 max_tokens=2000，限制单次输出。第一道防止 Agent 无限调用工具，第二道防止单次回答过长。"
-
-### 12. Agent 多轮对话怎么实现？
-
-**方案**：LangGraph checkpointer + thread_id。
-
-```python
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global agent
-    data_dir = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent / "data"))
-    data_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = str(data_dir / "checkpoints.db")
-    async with AsyncSqliteSaver.from_conn_string(checkpoint_path) as saver:
-        agent = create_agent(model, tools=tools, checkpointer=saver, system_prompt="...")
-        yield
-
-# 调用
-config = {"configurable": {"thread_id": thread_id}}
-result = await agent.ainvoke(
-    {"messages": [{"role": "user", "content": payload.message}]},
-    config=config
-)
-```
-
-**关键点**：
-
-| 概念 | 作用 |
-|---|---|
-| `AsyncSqliteSaver` | 持久化 checkpointer，存 SQLite 文件 |
-| `checkpointer=saver` | 把存储器挂到 Agent |
-| `thread_id` | 区分不同会话，相同 ID 共享历史 |
-| `DATA_DIR` | 决定 DB 路径，本地/容器两套值 |
-
-**测试验证**：
-1. `test_001` 问"MMR 是什么？" → 正常回答
-2. **`docker compose down` 完全销毁容器**
-3. `docker compose up -d` 重建
-4. `test_001` 问"它和普通相似度检索有什么区别？" → 仍能理解"它"指 MMR ✅
-
-**面试话术**：
-> "我的记忆用 LangGraph 的 checkpointer 做唯一真相源，持久化用 AsyncSqliteSaver（生产环境会换 PostgresSaver）。每次请求只传当前这一轮的消息，Agent 自动从 checkpointer 加载该 thread_id 的历史。之前我试过手动从 MySQL 加载历史拼进 messages，但发现和 checkpointer 的 state 会打架——消息格式混用、历史可能重复累积。后来统一到 checkpointer，MySQL 只做展示层给 /history 接口用。另外我把 checkpoints.db 挂到宿主机的 ./data/，这样 docker compose down 后容器重建也不丢。"
-
-### 13. 检索不到内容怎么处理？
-
-**降级策略**：
-
-1. **检索层**：用向量距离做阈值（`MAX_DISTANCE = 0.96`，标定得出），超过就返回空
-2. **工具层**：收到空结果时返回"知识库中没有找到相关信息"
-3. **不调 LLM**：从根源上避免模型基于无关片段产生幻觉
-
-**阈值怎么定**：
-- 标定实验：正样本 100 条 + 负样本 25 条
-- 距离分布：正 0.363~0.958，负 0.813~1.420
-- 选 0.96：P=0.990, R=1.000, F1=0.995（详见面试题 24）
-
-**面试话术**：
-> "我在检索层加了降级策略。用相似度距离做阈值，超过阈值就返回'知识库中没有相关信息'，不调 LLM。这样避免模型在缺乏依据时产生幻觉。阈值不是拍脑袋定的——我构造了 100 条正样本和 25 条负样本做标定实验，最终取 0.96，精确率 99.0%，召回率 100%，幻觉率约 1.0%，漏答 0%。"
-
-### 14. RAG 评估用什么指标？
-
-**四个指标 + 随机基线**：
-
-| 指标 | 公式 | 含义 |
-|---|---|---|
-| 召回率 | 命中数 / 总数 | 该找的有没有找到 |
-| 精确率 | 平均（相关结果数 / Top-K 总数） | 找到的有多少是对的 |
-| MRR | 平均（1 / 第一个正确结果的排名） | 第一个正确结果排多前 |
-| 多样性 | 平均（Top-K 里不同文档数） | 结果覆盖多少不同来源 |
-| 随机基线 | 1 - C(N-n,k)/C(N,k) | 从 N 个 chunk 里随机抽 k 个，命中期望 source 的概率 |
-
-**实测数据（v2 历史口径；v3 见文首/README）**（249 个测试项，覆盖 83 篇文档）：
-
-| 策略 | 召回率 | 精确率 | MRR | 多样性 |
-|---|---|---|---|---|
-| 普通相似度 | 50.6% | 0.23 | 0.39 | 2.63 |
-| MMR | 37.8% | 0.15 | 0.33 | 2.79 |
-| MMR + 去重 | 40.6% | 0.14 | 0.34 | **3.00** |
-| 混合检索 | 52.6% | 0.24 | 0.42 | 2.57 |
-| **混合检索 + Rerank** | **57.0%** | **0.25** | **0.47** | 2.56 |
-| **随机基线** | **3.0%** | — | — | — |
-
-**面试话术**：
-> "我评估 RAG 用了四个指标 + 随机基线。随机基线用组合公式精确计算——从 583 个 chunk 里随机抽 3 个，命中期望 source 的概率是 3.0%。这里有个关键：**早期版本语料只有 2 篇文档、测试集只有 30 条，随机基线高达 84.1%，判别空间只有 15.9 个点**——Rerank 的提升被天花板效应压制，只有 +0.04 精确率。**扩语料到 98 篇、测试集到 249 条后**，随机基线降到 3.0%，判别空间 54.0 个点，**Rerank 的增益变成召回率 +4.4%、MRR +0.05**——这才是真实的增益。"
-
-### 15. 错误信息怎么处理？
-
-**问题**：直接返回 `str(e)` 可能泄漏 API key、文件路径、SQL 结构等内部信息。
-
-**方案**：用 `friendly_error` 映射成用户可读的提示。**用异常类型 + HTTP 状态码判断，不做自然语言子串匹配。**
-
-```python
-def friendly_error(e: Exception) -> str:
-    status = getattr(e, "status_code", None)
-    if status == 401:
-        return "模型服务认证失败，请联系管理员"
-    if status == 429:
-        return "请求过于频繁，请稍后再试"
-    if isinstance(e, asyncio.TimeoutError):
-        return "请求超时，请稍后再试"
-    if isinstance(e, pymysql.MySQLError):
-        return "存储服务暂时不可用，请稍后再试"
-    return "服务暂时不可用，请稍后再试"
-```
-
-**为什么不用子串匹配**：`"rate" in msg` 会误匹配 `generate`、`operate`、`separate` 等词，导致错误分类。
-
-### 16. 如果让你重做，会改什么？
-
-- 用 uv + 虚拟环境管理依赖，避免全局冲突
-- 加 LangSmith 可观测性
-- ~~写单元测试和集成测试~~ → **已做（2026-10-16，见第 29 节）**
-- **评估升级到 chunk 级标注**（现在是文档级）
-- **加端到端评估**（LLM-as-judge 或人工标注）
-
-### 17. Docker 构建失败怎么排查？
-
-**案发现场**：
-```
-#16 exporting to image
-#16 ERROR: failed to extract layer sha256:f7df...: 
-    exit status 1: unpigz: skipping: <stdin>: corrupted -- incomplete deflate data
-failed to solve: Unavailable: error reading from server: EOF
-```
-
-**排查思路**：
-1. **看错误阶段**：报在 `exporting to image` / `unpacking` → 是写盘阶段，不是编译阶段
-2. **查磁盘空间**：`Get-PSDrive C` → 显示 Free = 0.00 GB ✅ 命中
-3. **查 Docker 数据位置**：`wsl -d docker-desktop df -h` → `/mnt/host/c` 100% 满
-
-**根因**：C 盘 200 GB 用满，Docker 解压镜像层时写不进去，管道被截断。
-
-**解法**：
-1. 清 C 盘（cleanmgr + 手动删 Temp/SoftwareDistribution/HF cache）
-2. Docker 数据迁到 D 盘（Settings → Disk image location）
-3. C 盘从 10 GB → 65 GB 可用
-
-### 18. 为什么 pip 突然开始超时？
-
-**触发点**：我改 Dockerfile 时，pip 命令加了 `--prefix=/install`，Docker 层缓存失效，必须重新下载所有依赖。
-
-**原来为什么"不超时"**：之前的构建命中旧缓存层，pip 实际没走网络。
-
-**超时原因**：torch 默认拉 CUDA 全家桶，光 triton 就 248 MB，加上 cudnn (500 MB) + nccl (200 MB) + nvshmem (100 MB)，总量 3~5 GB。清华源大包容易超时。
-
-**解法**：
-- 换阿里云源（比清华稳定）
-- 加 `--timeout 300 --retries 10`
-- **根本解法**：requirements.txt 加 `--extra-index-url https://download.pytorch.org/whl/cpu`，用 CPU 版 torch，下载量从 5 GB → 600 MB
-
-### 19. Windows 下载的 wheel 能给 Linux 容器用吗？
-
-**不能。** 三个维度都必须匹配：
-
-| 维度 | Windows 宿主机 | Linux 容器 |
-|---|---|---|
-| 操作系统 | `win_amd64` | `manylinux*` |
-| Python 版本 | `cp314`（本机 3.14） | `cp312`（容器 3.12） |
-| ABI | Windows ABI | Linux ABI |
-
-**验证方法**：看 wheel 文件名后缀。
-- `torch-2.14.1+cpu-cp314-cp314-win_amd64.whl` ❌ 容器用不了
-- `torch-2.x.x+cpu-cp312-cp312-manylinux_2_28_x86_64.whl` ✅ 容器能用
-
-**教训**：**别在宿主机给容器下 wheel**，除非用 `pip download --platform manylinux2014_x86_64 --python-version 3.12 --only-binary=:all:` 明确指定平台。
-
-### 20. 多阶段构建的好处是什么？
-
-```dockerfile
-# Stage 1: builder
-FROM python:3.12-slim AS builder
-RUN apt-get install build-essential   # 编译器，300MB+
-RUN pip install --prefix=/install -r requirements.txt
-
-# Stage 2: runtime
-FROM python:3.12-slim
-COPY --from=builder /install /usr/local   # 只拷依赖，不拷编译器
-```
-
-**好处**：
-- 运行时镜像**不含 build-essential**（编译器 + 头文件 ~300 MB）
-- 减少攻击面（没有 gcc/g++ 可被利用）
-- 镜像更小（3.51 GB → 2.42 GB）
-
-### 21. Docker 容器重建后，LangGraph 的记忆会丢吗？
-
-**会，如果不做持久化。**
-
-`AsyncSqliteSaver` 默认把 `checkpoints.db` 写到容器内部，`docker compose down` 一销毁就全没了。README 里说"服务重启不丢历史"，对**进程重启**成立，对**容器重建**不成立。
-
-**修法**：把 checkpoints 目录挂载到宿主机。
-
-```python
-# api_agent.py：用 DATA_DIR 环境变量决定路径
-data_dir = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent / "data"))
-data_dir.mkdir(parents=True, exist_ok=True)
-checkpoint_path = str(data_dir / "checkpoints.db")
-async with AsyncSqliteSaver.from_conn_string(checkpoint_path) as saver:
-    ...
-```
-
-```yaml
-# docker-compose.yml：加 volume + 环境变量
-environment:
-  - DATA_DIR=/app/data
-volumes:
-  - ./data:/app/data
-```
-
-**验证方法**：
-1. 问一个问题
-2. `docker compose down`（完全销毁容器）
-3. `docker compose up -d`
-4. 用代词问 → 能理解"它"指上一轮 MMR ✅
-
-**为什么不直接挂载 `./checkpoints.db:/app/rag_api/checkpoints.db`**：如果宿主机文件不存在，Docker 会**创建一个同名目录**挂进去，导致 SQLite 打不开。挂目录比挂文件稳。
-
-### 22. 为什么要让 HF_HOME 三级探测？
-
-**问题**：MCP Server 是 `api_agent.py` 用 stdio 拉起的**子进程**，`MultiServerMCPClient` 起子进程时环境变量可能不完整传递，导致容器里 `HF_HOME` 为空，代码 fallback 到项目内 `hf_cache/`（容器里不存在），最终 `FileNotFoundError`。
-
-**解法**：
-
-```python
-def _resolve_hf_home() -> str:
-    if os.environ.get("HF_HOME"):           # 1. 显式环境变量
-        return os.environ["HF_HOME"]
-    container_default = Path("/root/.cache/huggingface")
-    if container_default.exists():          # 2. 容器默认挂载点
-        return str(container_default)
-    return str(Path(__file__).resolve().parent.parent / "hf_cache")   # 3. 本地开发
-```
-
-**为什么不硬编码**：硬编码 `Path.home()/.cache/huggingface/.../snapshots` 依赖精确的目录结构，换环境必崩，且不易发现。
-
-**为什么不只用环境变量**：子进程可能拿不到，本地开发时也常常忘了设。
-
-### 23. 为什么要抽公共 `hybrid_search` 模块？
-
-**问题**：评估脚本和服务端各有一份 `hybrid_search` 实现，参数不一样（评估脚本缺距离降级），所以"评估跑的数字"描述的不是"部署的系统"。
-
-**修法**：抽到 `rag_core/search.py`，服务端和评估脚本都 `from rag_core.search import hybrid_search`。
-
-**Dockerfile 也要加 COPY**：
-```dockerfile
-COPY rag_core/ ./rag_core/
-```
-
-**`mcp_rag_server.py` 加 sys.path hack**（脚本在 `mcp_test/` 子目录，找不到项目根的 `rag_core`）：
-```python
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
-
-from rag_core.search import hybrid_search, ...
-```
-
-**收益**：
-- 评估结果真实反映部署行为
-- 改一处，两端生效
-- 面试报的每个数字都能被复现
-
-### 24. `MAX_DISTANCE` 阈值怎么定的？
-
-**不是拍脑袋定的，是标定出来的。**
-
-**方法**：
-1. 构造正样本（100 条知识库有问题，从 `test_set_v2.json` 抽样，seed=42）+ 负样本（25 条知识库没有的问题）
-2. 对每条问题算 `best_distance`（top-1 的 L2 距离）
-3. 画正负样本距离分布直方图，看分离点
-4. 扫 101 个候选阈值（0.5~1.5），计算 Precision / Recall / F1
-
-**结果**：
-
-| 阈值 | Precision | Recall | F1 |
+| 方法 | 路径 | 鉴权/限流 | 说明 |
 |---|---|---|---|
-| 1.00（旧） | 0.967 | 0.967 | 0.967 |
-| **0.96（当前）** | **0.990** | **1.000** | **0.995** |
-
-**为什么选 0.96 而不是旧 1.00**：
-- 正样本距离上界是 0.958，取 0.96 可以全收正样本
-- 比 1.0 更紧，能减少负样本误入上下文
-- RAG 场景用户对"编造"的容忍度远低于"不知道"
-- 新标定 P=0.990、R=1.000、F1=0.995，精确率和召回率都更好
-
-**产出**：
-- `eval/calibrate_distance.py`（标定脚本）
-- `eval/negatives.json`（25 条负样本）
-- `eval/output/distance_distribution.png`（距离分布图）
-- `eval/output/pr_curve.png`（PR 曲线）
-
-**面试话术**：
-> "MAX_DISTANCE=0.96 不是拍脑袋定的。我构造了 100 条正样本和 25 条负样本，对每条跑 best_distance，画分布直方图看分离点，再扫阈值从 0.5 到 1.5 画 PR 曲线。最终取 0.96——因为这个点上精确率 99.0%，召回率 100%，F1 0.995；正样本距离上界是 0.958，0.96 刚好全收正样本，同时比旧阈值 1.0 更紧，能减少负样本误入。标定脚本和结果图都在仓库里，可以复现。"
-
-### 25. 为什么要加 Rerank？
-
-**问题**：混合检索（向量 + BM25 + RRF）是"双塔 + 关键词"的粗排——快但精度有限。Top-3 里可能混进一些语义上相关但实际帮助不大的 chunk。
-
-**方案**：用 `bge-reranker-base` 交叉编码器对混合检索召回的 Top-20 精排到 Top-3。
-
-**双塔 vs 交叉编码器**：
-
-| 维度 | 双塔（bge-small） | 交叉编码器（bge-reranker） |
-|---|---|---|
-| 结构 | query 和 doc 分别编码 | (query, doc) 拼一起送进模型 |
-| 速度 | 快（毫秒级） | 慢（CPU 上秒级） |
-| 精度 | 粗 | 精 |
-| 用途 | 大规模召回 | 小规模精排 |
-
-**关键设计：两阶段检索**
-1. **粗排**：混合检索召回 Top-20（保证召回率）
-2. **精排**：Reranker 打分保留 Top-3（保证精确率）
-
-**为什么不能只用 Reranker**：要对每条 (query, doc) 跑一次模型。583 个 chunk → 583 次推理，按实测约 0.1~0.35 秒/对算，单查询要 1~3 分钟——太慢。所以先用双塔快速筛到 20 条，再用 Reranker 精排。
-
-**效果**（249 条测试项，覆盖 83 篇文档）：
-
-| 策略 | 召回率 | 精确率 | MRR | 多样性 |
-|---|---|---|---|---|
-| 混合检索 | 52.6% | 0.24 | 0.42 | 2.57 |
-| **混合检索 + Rerank** | **57.0%** | **0.25** | **0.47** | 2.56 |
-
-- 召回率 **+4.4%**
-- MRR **+0.05**
-- **Rerank 提升的主要是召回率**（把 Top-20 里被埋没的相关 chunk 顶上来）
-
-**诚实的局限**：
-- 249 条查询 × 20 候选 = 4980 次推理，CPU 上精排 20 候选约 2~7 秒（本机实测），249 条约 10~30 分钟
-- 高并发场景需要优化（更小模型 / GPU / ONNX 量化）
-
-**面试话术**：
-> "我加了两阶段检索：混合检索召回 Top-20，用 bge-reranker-base 交叉编码器精排 Top-3。在 249 条测试集上召回率从 52.6% 提到 57.0%，MRR 从 0.42 提到 0.47。Reranker 是懒加载的——第一次调用才加载约 1.1 GB 模型，不拖慢服务启动。不过性能要诚实说：Rerank 在 CPU 上精排 20 候选约 2~7 秒，249 条跑完要十几到几十分钟，高并发场景得换更小的 reranker 或上 ONNX 量化。"
-
-### 26. 为什么要加 API Key 鉴权？
-
-**问题**：接口完全裸奔，任何人知道 URL 就能调。后来又发现一个更隐蔽的问题：`/history` 没有鉴权、`thread_id` 有默认值 + 只有单个共享 key，等于**任何人能按 thread_id 读到别人的会话**（越权 / IDOR）。
-
-**方案**：Bearer token + FastAPI `Depends` 依赖注入，并且**把数据按租户隔离**。
-
-```python
-_RAW_KEYS = os.getenv("API_KEYS") or os.getenv("API_KEY", "dev-key-change-me")
-_API_KEYS = [k.strip() for k in _RAW_KEYS.split(",") if k.strip()]
-
-def principal_of(token: str) -> str:              # key → 租户 id（不含密钥本身）
-    return hashlib.sha256(token.encode()).hexdigest()[:16]
-
-async def verify_key(authorization: str = Header(default="")) -> str:
-    # ...解析 Bearer...
-    token = authorization[7:].strip()
-    matched = next((k for k in _API_KEYS if hmac.compare_digest(k, token)), None)
-    if matched is None:
-        raise HTTPException(403, detail="API Key 无效")
-    return principal_of(matched)                  # 返回租户 id，不是 key
-
-@app.post("/chat")
-async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
-    effective_thread = f"{principal}:{payload.thread_id}"   # 命名空间隔离
-    ...
-```
-
-**关键设计**：
-
-| 点 | 说明 |
-|---|---|
-| `Header` | FastAPI 自动从请求头取值 |
-| `Depends` | 依赖注入，接口调用前先跑 `verify_key` |
-| `401` vs `403` | 401 = 没带凭证；403 = 带了但不对 |
-| `API_KEY` / `API_KEYS` 环境变量 | 密码外置，代码里不出现真实密钥 |
-| `hmac.compare_digest` | 恒时比较，避免 `==` 比密钥引入时序侧信道 |
-| `verify_key` 返回租户 id | 供限流 + 数据隔离用（不是 key 本身） |
-| **认证 ≠ 授权** | 认证只证明"你是谁"，"能读哪些数据"要各接口按 principal 过滤 |
-
-**面试话术**：
-> "接口加了 API Key 鉴权。用 FastAPI 的 `Header` + `Depends` 做依赖注入，鉴权逻辑和业务逻辑解耦。`API_KEY` 从环境变量读，代码里不出现真实密钥。后来我又发现两个问题：一是 `/history` 没加鉴权，二是 `thread_id` 有默认值 + 单个共享 key，导致**任何人都能按 thread_id 读别人的会话**（越权 / IDOR）。修法是：`/history` 加鉴权、`thread_id` 必填、并**把数据按租户隔离**——记忆用 `{租户}:{thread_id}` 做命名空间，历史表加 `owner` 列只查自己租户的。关键认知是**认证不等于授权**：光有 key 只能证明你是谁，还得在数据层按身份过滤。"
-
-### 27. 为什么开发期用 volume 挂载？
-
-**问题**：`api_agent.py` 和 `docs/` 等通过 `COPY` 打进镜像，每次改代码都要 `docker compose down && build && up`，迭代慢，磁盘越吃越多。
-
-**方案**：开发期把频繁变动的目录改成 volume 挂载。
-
-```yaml
-volumes:
-  - ./rag_api:/app/rag_api
-  - ./mcp_test:/app/mcp_test
-  - ./rag_core:/app/rag_core
-  - ./docs:/app/docs
-  - ./faiss_index:/app/faiss_index
-```
-
-**关键调整**：`DATA_DIR` 从 `/app/rag_api/data` 改成 `/app/data`（避免和 `./rag_api` 挂载冲突）。
-
-**效果**：
-
-| 改了什么 | 挂载前 | 挂载后 |
-|---|---|---|
-| 代码 | `down` + `build` + `up` | `docker compose restart agent-api` |
-| 语料 | 同上 | restart |
-| 时间 | 几秒到几分钟 | 2~3 秒 |
-| 磁盘 | 每次涨 | 零增长 |
-
-**收尾时改回 COPY**：项目结束、要交付时，把开发挂载注释掉，重新 build，镜像"冻结"。
-
-**面试话术**：
-> "开发期我把代码和语料目录挂载进容器，改代码只要 `docker compose restart`，不用 rebuild。因为项目早期每次改一行都要 build，磁盘也越吃越多——`docker system df` 一看，镜像 28 GB、缓存 11 GB。挂载后改代码 2 秒生效，磁盘零增长。收尾时把挂载注释掉重新 build，镜像就是自包含的，不依赖宿主机文件。开发期追求迭代速度，生产期追求可复现性。"
-
-### 28. Redis 限流怎么做的？
-
-**问题**：加了鉴权只防"谁能调"，不防"调多少次"。一个 Key 可以无限打。
-
-**方案**：固定窗口限流，按 API Key 计，20 次/分钟。
-
-```python
-RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "20"))
-
-def rate_limit(key: str):
-    try:
-        r = _get_redis()
-        redis_key = f"rate:{key}"
-        current = r.incr(redis_key)
-        if current == 1:
-            r.expire(redis_key, 60)   # 第一次访问设置 60 秒过期
-        if current > RATE_LIMIT_PER_MINUTE:
-            raise HTTPException(429, detail="请求过于频繁...")
-    except HTTPException:
-        raise
-    except redis.RedisError as e:
-        print(f"[限流] Redis 不可用，放行：{e}")
-```
-
-**接口挂上**：
-
-```python
-@app.post("/chat")
-async def chat(payload: ChatRequest, token: str = Depends(verify_key)):
-    rate_limit(token)
-    ...
-```
-
-**关键设计**：
-
-| 点 | 说明 |
-|---|---|
-| 维度 | 按 API Key 限流，复用鉴权拿到的 token |
-| 算法 | 固定窗口（`incr + expire`），不做滑动窗口 |
-| fail-open | Redis 挂了放行，限流不能成为新单点 |
-| 配额 | 环境变量 `RATE_LIMIT_PER_MINUTE`，默认 20 |
-| `/history` 不限流 | 展示层流量小 |
-
-**验证**：
-
-```cmd
-for /L %i in (1,1,21) do @curl.exe ... -w "%i : %{http_code}\n" ...
-:: 前 20 次 200，第 21 次 429
-```
-
-Redis 计数器：
-
-```cmd
-docker exec -it agent-redis redis-cli get "rate:wzyyqw106"
-:: "21"
-docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
-:: 47
-```
-
-**面试话术**：
-> "我把 Redis 从'预留'变成'落地'——按 API Key 限流，20 次/分钟。用 `incr + expire` 做固定窗口，比滑动窗口简单，够用。关键设计是 **fail-open**：Redis 挂了就放行，限流是保护措施，不能让它成为新的单点故障。鉴权 + 限流是生产环境的两层保护：鉴权防'谁能调'，限流防'调多少次'。"
-
-### 29. 为什么要加测试和 CI？
-
-**问题**：功能全跑通，但**零自动化测试**——所有验证靠手工（起服务 + curl + 肉眼），改一行不知道会不会碰坏别处。
-
-**方案**：pytest 分两层 + GitHub Actions。
-
-| 层 | 覆盖 | 需要模型 |
-|---|---|---|
-| 单元 | 鉴权、租户隔离、`/history` 越权、输入校验、错误映射、限流（含 fail-open） | 否（打桩） |
-| 集成 | 索引加载、`hybrid_search`、距离阈值降级、精排开关 | 是（`pytest -m integration`） |
-
-**关键设计**：
-
-| 点 | 说明 |
-|---|---|
-| 接口测试**打桩** | 假 Agent / 假 MySQL / 假 Redis，不依赖真实 LLM/DB，2 秒跑完 |
-| 集成测试用 marker | 要下几百 MB 模型，不该每次 push 跑 → CI 跳过 |
-| 降级测试用**机制** | 把 `max_distance` 调到 `-1.0` 确定性触发，不赌某条查询的距离 |
-| CI 只跑单元测试 | push / PR 触发，防止"在我机器上能跑" |
-
-**顺带发现**：`eval/`、`scripts/` 在 import 时就执行，**无法被 pytest 导入**——可测试性是设计出来的，脚本要拆 `main()` 才能测。
-
-**面试话术**：
-> "项目一开始零自动化测试。加测试时发现 `eval/` 和 `scripts/` 在 import 时就执行、根本没法被测——这是可测试性的设计问题。我按测试金字塔分两层：单元测试打桩（假 Agent / 假 MySQL / 假 Redis），断言租户隔离和 SQL 条件；集成测试标记 `integration`，要下模型所以 CI 跳过。还踩了个坑：测'降级'不能靠一条查询赌它距离超阈值，把阈值调到不可能满足来确定性触发分支更可靠。最后加了 GitHub Actions，push 就自动跑单元测试——**CI 是'作品'和'工程'的分界线**。"
-
-## 八、项目数据（面试时能报的具体数字）
-
-> 评估数字以根目录 README 和 `eval/output/*.json` 为准；本节保留汇总快照。切分块数以当前索引为准（617）。
-> 工具数量：1 个（search_knowledge）
-- **知识库文档数：98 篇 markdown（5 个子目录）**
-- **切分后块数：583 块**
-- Embedding 模型：BAAI/bge-small-zh-v1.5（512 维，双塔，192 MB）
-- **Rerank 模型：BAAI/bge-reranker-base（CrossEncoder，约 1.1 GB）**
-- 向量库：FAISS（本地持久化）
-- 检索策略：**两阶段检索**（混合检索召回 Top-20 + Rerank 精排 Top-3）
-- RRF 参数：k=60, vector_weight=0.7, bm25_weight=0.3
-- 降级阈值：MAX_DISTANCE=0.96（标定得出，P=0.990, R=1.000, F1=0.995）
-- 幻觉率：约 1.0%，漏答 0%（新标定）
-- 护栏参数：recursion_limit=10, max_tokens=2000
-- 鉴权：Bearer token（`/chat`、`/chat/stream`、`/history`），`API_KEY`/`API_KEYS` 从环境变量读，多 key 按租户隔离
-- 限流：Redis 固定窗口（`incr + expire`），按 API Key 限流 20 次/分钟，fail-open
-- 记忆：LangGraph checkpointer + AsyncSqliteSaver（SQLite 文件，重启不丢）
-- 展示层：MySQL（表 conversations）
-- **评估集：249 个测试项（自动生成），覆盖 83 篇文档**
-- **随机检索基线：3.0%**（判别空间 54.0 个点）
-- 首次 Docker 构建耗时：约 19 分钟（CUDA）→ **5~10 分钟**（CPU）
-- 单次请求耗时：约 7 秒（warm，本机 CPU 实测）；服务启动时一次性加载模型约 24 秒
-- 镜像大小：10.4 GB → **2.42 GB**（content 519 MB）
-- Docker 数据位置：`D:\Docker`（55.73 GB）
-- C 盘可用空间：10.20 GB → **65.25 GB**
-- pip 下载量：3~5 GB（CUDA）→ **~600 MB**（CPU）
-- FAISS 索引：已提交 Git（583 chunk 约 1~2 MB）
-- checkpoints 持久化：`./data/checkpoints.db`（volume 挂载，容器重建不丢）
-- 开发期挂载：`rag_api`、`mcp_test`、`rag_core`、`docs`、`faiss_index`、`data`、`hf_cache`
-- `DATA_DIR=/app/data`（从 `/app/rag_api/data` 改过来，避免和 `rag_api` 挂载冲突）
-- data/ 目录：`.gitignore` 已忽略
-- 公共模块：`rag_core/search.py`（服务端 + 评估脚本共用）
-- Redis 服务：`redis:7` 镜像，容器名 `agent-redis`，端口 6379
-- 评估可复现：`python eval/eval_retrieval.py` 一条命令跑出所有数字
-- 测试集自动生成：`python scripts/generate_testset.py`（成本约 ¥0.2）
-- 阈值标定：`python eval/calibrate_distance.py`（正样本 100 + 负样本 25）
-
-## 九、可演示的操作
-
-1. 打开 Swagger UI：http://127.0.0.1:8000/docs
-2. 测普通对话：POST /chat（带 Bearer token）
-3. 测流式对话：POST /chat/stream（带 Bearer token）
-4. 查看对话历史：GET /history?thread_id=user_001（需 Bearer token，只返回自己租户的）
-5. **演示鉴权**：不带 token → 401；错误 token → 403；正确 token → 200
-6. **演示限流**：连打 21 次 → 前 20 次 200，第 21 次 429
-7. **演示持久化记忆**：问"MMR 是什么" → **`docker compose down` 完全销毁容器** → `up -d` → 问"它和普通相似度有什么区别" → 仍能理解
-8. 演示会话隔离：换 thread_id 问"它是什么"
-9. 演示降级策略：问"今天天气怎么样？" → 返回"知识库中没有找到相关信息"
-10. 用浏览器打开 client.html，看打字机效果
-11. 展示 Docker 一键启动：`docker compose up -d`
-12. **展示评估可复现**：`python eval/eval_retrieval.py` → 输出 5 种策略 + 3.0% 随机基线
-13. **展示阈值标定**：`python eval/calibrate_distance.py` → 输出正负样本距离分布 + PR 曲线
-14. **展示测试集自动生成**：`python scripts/generate_testset.py` → 从 98 篇文档生成 249 条测试项
-15. **展示两阶段检索日志**：`docker logs agent-api` → 看到 `[Rerank] 候选 20 条 → Top-3`
-16. **展示开发期热更新**：改一行代码 → `docker compose restart agent-api` → 生效，不用 build
-17. **展示 Redis 计数器**：`docker exec -it agent-redis redis-cli get "rate:<token>"`
-18. 展示 GitHub 仓库：https://github.com/wzy106/rag-agent-service
-
-## 十、RAG 延伸知识点（面试加分）
-
-### 向量库选型对比
-
-| 向量库 | 定位 | 特点 |
-|---|---|---|
-| InMemoryVectorStore | 内存向量库 | 简单，重启丢数据，适合测试 |
-| FAISS | 向量索引库 | 快、轻量，需手动持久化 |
-| Chroma | 向量数据库 | 自动持久化、支持元数据过滤 |
-| Milvus | 分布式向量库 | 企业级、支持亿级向量 |
-| pgvector | PostgreSQL 扩展 | 复用现有 PG |
-
-**FAISS vs Chroma**：
-- FAISS 是索引库，只做向量检索，需要手动 save/load
-- Chroma 是数据库，自动持久化，支持元数据过滤
-- 我选 FAISS 是因为项目规模小、只需向量检索
-
-### Embedding 模型选型
-
-| 模型 | 维度 | 特点 |
-|---|---|---|
-| bge-small-zh-v1.5 | 512 | 轻量，中文好，我用这个（召回） |
-| bge-base-zh-v1.5 | 768 | 效果更好，慢一点 |
-| bge-large-zh-v1.5 | 1024 | 效果最好，吃内存 |
-| text-embedding-3-small | 1536 | OpenAI 官方，需付费 |
-
-### Rerank 模型选型
-
-| 模型 | 参数量 | 大小 | 特点 |
-|---|---|---|---|
-| bge-reranker-base | 278M | 1.1 GB | 我用这个，中英双语 |
-| bge-reranker-large | 560M | 2.2 GB | 效果更好，慢 2 倍 |
-| bge-reranker-v2-m3 | 568M | 2.3 GB | 最新，多语言 |
-| Cohere Rerank | 闭源 | API | 需付费，无需部署 |
-
-**bge-reranker-base 的选择理由**：
-- 中英双语都支持
-- 约 1.1 GB / 278M 参数，CPU 上精排 20 候选约 2~7 秒（本机实测）
-- 有开源权重，完全离线
-
-### Rerank 是什么
-
-- **向量检索**：双塔模型，query 和 doc 分别编码，算余弦相似度——**快但粗**
-- **Rerank**：交叉编码器，把 `(query, doc)` 拼一起送进模型打分——**慢但精**
-- **流程**：向量检索 Top-20 → Rerank → 取 Top-3
-- **为什么两阶段**：Reranker 逐条推理太慢，先粗排缩小范围
-
-### RAG 评估指标
-
-| 指标 | 公式 | 含义 |
-|---|---|---|
-| 召回率 | 命中数 / 总数 | 相关文档有没有被检索到 |
-| 精确率 | 平均（相关结果数 / Top-K 总数） | 检索到的有多少是相关的 |
-| MRR | 平均（1 / 第一个正确结果的排名） | 第一个正确结果排多前 |
-| 多样性 | 平均（Top-K 里不同文档数） | 结果覆盖多少不同来源 |
-| 忠实度 | 人工 / RAGAS | 回答是否忠于检索结果 |
-| 答案相关性 | 人工 / RAGAS | 回答是否切题 |
-
-工具：RAGAS
-
-### 切分策略
-
-- 固定长度：简单，可能切断语义
-- 递归切分：按优先级尝试分隔符（我用这个）
-- 语义切分：效果最好但最慢
-- 按文档结构切：Markdown 按标题切
-
-### 混合检索
-
-- 向量检索：语义相似，但可能漏关键词
-- BM25：关键词精确匹配，但不懂语义
-- 混合检索：两者加权合并，取长补短
-- RRF 是标准合并算法，公式 `Σ 权重/(k+排名)`
-
-## 十一、MySQL 展示层 + Redis 限流（工程化）
-
-### 为什么还需要 MySQL
-
-| 问题 | 解法 |
-|---|---|
-| 用户要查看历史对话 | MySQL 展示层，给 /history 接口用 |
-| Agent 的记忆 | 交给 LangGraph checkpointer，不经过 MySQL |
-
-**角色划分**：
-- **checkpointer（SQLite）**：Agent 的记忆，唯一真相源
-- **MySQL**：只做展示层，给 `/history` 接口用
-- **Redis**：限流（已落地，`incr + expire`）
-
-### MySQL 对话历史（展示层）
-
-```sql
-CREATE TABLE conversations (
-    id INT PRIMARY KEY AUTO_INCREMENT,
-    owner VARCHAR(32) NOT NULL,            -- 租户 id（API key 派生），用于隔离
-    thread_id VARCHAR(64) NOT NULL,
-    role VARCHAR(20),
-    content TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    INDEX idx_owner_thread (owner, thread_id)
-);
-```
-
-**数据流**：
-```text
-用户提问
-    ↓
-调 Agent（checkpointer 自动加载历史）
-    ↓
-写 MySQL 展示层（失败不影响主流程）
-```
-
-**关键设计**：
-- MySQL 写入包 try/except，失败只打日志
-- `/history` 接口加 `limit` 上限保护（最大 100）
-
-### Redis 限流（已落地）
-
-**从预留到落地**：原来 Redis 依赖只是"留着备用"，现在正式用于限流。
-
-**方案**：固定窗口，按 API Key 限流，默认 20 次/分钟。
-
-```python
-def rate_limit(key: str):
-    try:
-        r = _get_redis()
-        redis_key = f"rate:{key}"
-        current = r.incr(redis_key)
-        if current == 1:
-            r.expire(redis_key, 60)
-        if current > RATE_LIMIT_PER_MINUTE:
-            raise HTTPException(429, detail="请求过于频繁...")
-    except HTTPException:
-        raise
-    except redis.RedisError as e:
-        print(f"[限流] Redis 不可用，放行：{e}")
-```
-
-**关键设计**：
-
-| 点 | 说明 |
-|---|---|
-| 维度 | 按 API Key 限流，复用鉴权拿到的 token |
-| 算法 | 固定窗口（incr + expire），简单够用 |
-| fail-open | Redis 挂了放行，限流不能挂掉主流程 |
-| 配额 | 环境变量 `RATE_LIMIT_PER_MINUTE`，默认 20 |
-| `/history` 不限流 | 展示层流量小 |
-
-**为什么保留依赖并落地**：
-- 之前删缓存后，Redis 依赖成了"占位符"
-- 限流是 Redis 的经典场景，30 行代码就能落地
-- "预留做限流" → "已经做了限流"，是两种信誉
-
-### 完整数据流（当前版本）
-
-```text
-用户提问（带 thread_id + Bearer token）
-    ↓
-verify_key 鉴权（错误 → 401/403）
-    ↓
-rate_limit 限流（超限 → 429；Redis 挂了 → 放行）
-    ↓
-调 Agent（checkpointer 自动加载历史）
-    ↓
-写 MySQL 展示层（失败不影响主流程）
-    ↓
-返回答案
-```
-
-### 面试答题要点
-
-| 问题 | 答案 |
-|---|---|
-| 对话历史怎么持久化？ | LangGraph checkpointer + AsyncSqliteSaver |
-| MySQL 用来做什么？ | 展示层，给 /history 接口用 |
-| 为什么删掉 Redis 缓存？ | 命中率结构性为 0，是负优化 |
-| Redis 现在用来做什么？ | 限流（incr + expire），按 API Key 限流 20/分钟 |
-| 限流为什么 fail-open？ | 限流是保护措施，Redis 挂了放行，不能成为新单点 |
-| 多实例部署怎么共享状态？ | checkpointer 换 PostgresSaver；限流用 Redis |
-
-### 可优化方向
-
-- Redis 加密码和连接池，生产环境必须
-- 用连接池代替每次新建 MySQL 连接（性能优化）
-- MySQL 写入改异步（aiomysql）
-- 限流算法升级：固定窗口 → 滑动窗口 / 令牌桶（当前规模不需要）
-
-## 十二、FastAPI 服务层设计（面试重点）
-
-### 1. Pydantic 请求/响应模型
-
-```python
-class ChatRequest(BaseModel):
-    message: str
-    thread_id: str = "user_001"
-
-class ChatResponse(BaseModel):
-    reply: str
-```
-
-**作用**：
-- 定义请求体和响应体的结构
-- FastAPI 自动做类型校验，字段错/类型错返回 422
-- 自动生成 Swagger UI 文档
-- IDE 有自动补全
-
-### 2. lifespan 生命周期
-
-```python
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global agent
-    ...
-    data_dir = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent / "data"))
-    data_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = str(data_dir / "checkpoints.db")
-    async with AsyncSqliteSaver.from_conn_string(checkpoint_path) as saver:
-        agent = create_agent(model, tools=tools, checkpointer=saver, ...)
-        ensure_table()
-        yield
-
-app = FastAPI(lifespan=lifespan)
-```
-
-**为什么不用模块顶层？**
-- 顶层代码在 import 时就执行，FastAPI 事件循环还没启动
-- 在顶层调 `asyncio.run()` 会和 uvicorn 事件循环冲突
-- lifespan 在事件循环里执行，可以 `await`
-
-**为什么用 `async with`**：`AsyncSqliteSaver` 需要在生命周期内保持连接。`async with` 保证服务停止时正确关闭。
-
-### 3. MySQL 幂等建表
-
-```python
-def ensure_table():
-    conn = pymysql.connect(...)
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS conversations (...)
-            """)
-        conn.commit()
-    finally:
-        conn.close()
-```
-
-**关键点**：
-- `IF NOT EXISTS`：表存在则跳过，**幂等**
-- 在 lifespan 启动时调用，**服务自愈**
-- `try/finally` 保证连接一定关闭
-
-### 4. SSE 流式接口的中间步骤过滤
-
-**问题**：Agent 在调用工具前会有英文思考，不该给用户看。
-
-**解法**：用 `saw_tool` 标志区分。
-
-```python
-saw_tool = False
-pending = []
-started = False
-
-async for chunk in agent.astream(...):
-    msg_chunk, metadata = chunk
-    if msg_chunk.type == "tool":
-        saw_tool = True
-        pending = []
-        continue
-    if not msg_chunk.content:
-        continue
-    if saw_tool:
-        yield f"data: {json.dumps({'text': msg_chunk.content})}\n\n"
-        started = True
-    else:
-        pending.append(msg_chunk.content)
-
-# 兜底：模型不输出文本时给友好提示
-if not started and not pending:
-    fallback = "抱歉，我无法生成回答。"
-    yield f"data: {json.dumps({'text': fallback})}\n\n"
-```
-
-**已知不足**：用三个布尔变量表达状态，边界情况可能出错。生产环境应该用 `metadata["langgraph_node"]` 做来源判断 + 显式状态机。
-
-### 5. SSE 格式规范
-
-```python
-yield f"data: {json.dumps({'text': msg_chunk.content}, ensure_ascii=False)}\n\n"
-```
-
-| 部分 | 作用 |
-|---|---|
-| `data: ` | SSE 协议要求的前缀 |
-| `json.dumps(...)` | 转成 JSON |
-| `ensure_ascii=False` | 保留中文 |
-| `\n\n` | 两条换行表示结束 |
-
-**结束标记**：`yield "data: [DONE]\n\n"`
-
-**重要设计**：`[DONE]` **不能放在 `finally`**。客户端断连时会调 `aclose()`，在 `finally` 里 `yield` 会抛 `RuntimeError: async generator ignored GeneratorExit`。
-
-**正确做法**：
-```python
-try:
-    ...
-    yield "data: [DONE]\n\n"      # 成功路径
-except asyncio.CancelledError:
-    logger.info("客户端断连")       # 不要 yield
-    raise
-except Exception as e:
-    yield f"data: {json.dumps({'error': friendly_error(e)})}\n\n"
-    yield "data: [DONE]\n\n"      # 失败路径
-finally:
-    # 只做清理，不 yield
-    print(f"[请求] 耗时 ...")
-```
-
-### 6. 异常处理（友好错误提示）
-
-```python
-def friendly_error(e: Exception) -> str:
-    status = getattr(e, "status_code", None)
-    if status == 401:
-        return "模型服务认证失败，请联系管理员"
-    if status == 429:
-        return "请求过于频繁，请稍后再试"
-    if isinstance(e, asyncio.TimeoutError):
-        return "请求超时，请稍后再试"
-    if isinstance(e, pymysql.MySQLError):
-        return "存储服务暂时不可用，请稍后再试"
-    return "服务暂时不可用，请稍后再试"
-```
-
-**为什么不子串匹配**：`"rate" in msg` 会误匹配 `generate`、`operate`。用异常类型 + HTTP 状态码更准确。
-
-**服务端**：完整异常打日志，方便排查
-**客户端**：只看到友好提示，不泄漏内部信息
-
-### 7. MySQL 连接参数用环境变量
-
-```python
-conn = pymysql.connect(
-    host=os.getenv("MYSQL_HOST", "localhost"),
-    port=int(os.getenv("MYSQL_PORT", "3306")),
-    user=os.getenv("MYSQL_USER", "root"),
-    password=os.getenv("MYSQL_PASSWORD", "root123"),
-    database=os.getenv("MYSQL_DATABASE", "agent"),
-    charset="utf8mb4"
-)
-```
-
-**为什么**：本地开发用 `localhost`，Docker 容器里要用服务名 `mysql`。写死了容器里连不上。
-
-### 8. Agent 护栏
-
-**问题**：Agent 可能无限调用工具，或者单次输出过长。
-
-**方案**：两道护栏。
-
-```python
-RECURSION_LIMIT = 10
-MAX_TOKENS = 2000
-
-model = ChatOpenAI(..., max_tokens=MAX_TOKENS)
-config = {"recursion_limit": RECURSION_LIMIT}
-```
-
-### 9. 持久化记忆（AsyncSqliteSaver）
-
-**问题**：`InMemorySaver` 是进程内存，服务重启后记忆丢失。手动从 MySQL 加载历史又和 checkpointer 打架。
-
-**方案**：用 `AsyncSqliteSaver` 做持久化 checkpointer，路径由 `DATA_DIR` 决定。
-
-```python
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-
-data_dir = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent / "data"))
-data_dir.mkdir(parents=True, exist_ok=True)
-checkpoint_path = str(data_dir / "checkpoints.db")
-async with AsyncSqliteSaver.from_conn_string(checkpoint_path) as saver:
-    agent = create_agent(
-        model, tools=tools,
-        checkpointer=saver,
-        system_prompt="..."
-    )
-```
-
-**关键设计**：
-
-| 角色 | 之前 | 之后 |
-|---|---|---|
-| 记忆源 | InMemorySaver + MySQL 手动拼 | AsyncSqliteSaver（唯一真相源） |
-| MySQL | 记忆源 | 降级为展示层（给 /history 用） |
-| 消息格式 | OpenAI dict 手动拼 | 统一交给 LangGraph |
-| DB 路径 | 硬编码在源码目录 | `DATA_DIR` 环境变量，本地/容器两套值 |
-| 容器重建 | DB 丢失 | volume 挂载，不丢 |
-
-### 10. API Key 鉴权
-
-**问题**：接口完全裸奔，任何人都能调。
-
-**方案**：用 `Header` + `Depends` 做 Bearer token 校验。
-
-```python
-API_KEY = os.getenv("API_KEY", "dev-key-change-me")
-
-async def verify_key(authorization: str = Header(default="")) -> str:
-    if not authorization:
-        raise HTTPException(401, detail="缺少 Authorization 头")
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(401, detail="Authorization 格式错误")
-    token = authorization[7:].strip()
-    if token != API_KEY:
-        raise HTTPException(403, detail="API Key 无效")
-    return token
-
-@app.post("/chat")
-async def chat(payload: ChatRequest, token: str = Depends(verify_key)):
-    ...
-```
-
-**关键设计**：
-
-| 点 | 说明 |
-|---|---|
-| `Header` | FastAPI 自动从请求头取值 |
-| `Depends` | 依赖注入，接口调用前先跑 `verify_key` |
-| `401` vs `403` | 401 = 没带凭证；403 = 带了但不对 |
-| `API_KEY` 环境变量 | 密码外置，代码里不出现真实密钥 |
-| `${API_KEY:-默认}` | compose 从宿主机读，注入容器 |
-
-**验证**：
-
-```cmd
-:: 不带 token → 401
-curl -X POST http://127.0.0.1:8000/chat -H "Content-Type: application/json" -d '{"message":"MMR 是什么？"}'
-{"detail":"缺少 Authorization 头"}
-
-:: 错误 token → 403
-curl ... -H "Authorization: Bearer wrong" ...
-{"detail":"API Key 无效"}
-
-:: 正确 token → 200
-curl ... -H "Authorization: Bearer your-secret-key-here" ...
-{"reply":"..."}
-```
-
-**面试能讲**：从"裸奔"到"有鉴权"，是生产化的第一步。用 `Depends` 让鉴权逻辑和业务逻辑解耦，`/chat` 和 `/chat/stream` 共用同一个 `verify_key`。`API_KEY` 从环境变量读，本地 `.env` 一份、生产服务器一份，代码里不出现真实密钥。
-
-### 10.5 Redis 限流
-
-**问题**：加了鉴权只防"谁能调"，不防"调多少次"。一个 Key 可以无限打。
-
-**方案**：固定窗口限流，按 API Key 计，20 次/分钟。
-
-```python
-RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "20"))
-
-def rate_limit(key: str):
-    try:
-        r = _get_redis()
-        redis_key = f"rate:{key}"
-        current = r.incr(redis_key)
-        if current == 1:
-            r.expire(redis_key, 60)
-        if current > RATE_LIMIT_PER_MINUTE:
-            raise HTTPException(429, detail="请求过于频繁...")
-    except HTTPException:
-        raise
-    except redis.RedisError as e:
-        print(f"[限流] Redis 不可用，放行：{e}")
-```
-
-**接口挂上**：
-
-```python
-@app.post("/chat")
-async def chat(payload: ChatRequest, token: str = Depends(verify_key)):
-    rate_limit(token)
-    ...
-```
-
-`verify_key` 从 `-> None` 改成 `-> str`，返回 token 供限流用。
-
-**关键设计**：
-
-| 点 | 说明 |
-|---|---|
-| 维度 | 按 API Key 限流，复用鉴权拿到的 token |
-| 算法 | 固定窗口（`incr + expire`），不做滑动窗口 |
-| fail-open | Redis 挂了放行，限流不能成为新单点 |
-| 配额 | 环境变量 `RATE_LIMIT_PER_MINUTE`，默认 20 |
-| `/history` 不限流 | 展示层流量小 |
-
-**验证**：
-
-```cmd
-for /L %i in (1,1,21) do @curl.exe ... -w "%i : %{http_code}\n" ...
-:: 前 20 次 200，第 21 次 429
-```
-
-**面试话术**：从"预留依赖"到"真实使用"，Redis 的角色从"负优化"（之前删掉的缓存）变成"限流"。用 `incr + expire` 做固定窗口，比滑动窗口简单，够用。**Redis 挂了要放行**——限流是保护措施，不能让它成为新的单点故障。鉴权 + 限流是生产环境的两层保护：鉴权防"谁能调"，限流防"调多少次"。
-
-### 11. 面试高频问题
-
-| 问题 | 答案要点 |
-|---|---|
-| Pydantic 在 FastAPI 里做什么？ | 请求/响应模型、类型校验、自动文档 |
-| lifespan 是什么？ | 启动和关闭钩子，替代废弃的 on_event |
-| 为什么用 lifespan 不用顶层代码？ | 顶层会和 uvicorn 事件循环冲突 |
-| 流式接口怎么过滤中间步骤？ | `saw_tool` 标志分界，`pending` 缓存工具前内容 |
-| SSE 格式是什么？ | `data: 内容\n\n`，结束发 `[DONE]` |
-| 为什么 [DONE] 不能放 finally？ | 客户端断连时 aclose() 抛 GeneratorExit，finally 里 yield 会抛 RuntimeError |
-| Agent 死循环怎么防？ | `recursion_limit=10` + `max_tokens=2000` |
-| Agent 多轮对话怎么实现？ | LangGraph checkpointer + AsyncSqliteSaver + DATA_DIR |
-| 容器重建后记忆怎么不丢？ | checkpoints volume 挂载到宿主机 ./data/ |
-| 错误信息怎么处理？ | `friendly_error` 映射，用异常类型判断 |
-| 检索不到内容怎么处理？ | 距离阈值降级（标定 0.96），返回"没找到"，不调 LLM |
-| 接口鉴权怎么做？ | Bearer token + `Depends` 依赖注入；`API_KEY`/`API_KEYS` 从环境变量读；认证 ≠ 授权，数据按租户过滤 |
-| 限流怎么做？ | Redis 固定窗口 `incr + expire`，按 API Key，fail-open |
-| 为什么用 `Depends` 不用手动调？ | 鉴权逻辑抽出来，多接口共用，改一处生效 |
-| 开发期怎么快速迭代？ | volume 挂载代码/语料，`docker compose restart` 不用 rebuild |
-| RAG 评估用什么指标？ | 召回率 + 精确率 + MRR + 多样性 + 随机基线 |
-| 评估怎么保证可复现？ | 抽公共 `rag_core/search.py`，一条命令跑出所有数字 |
-| 阈值怎么定？ | 正负样本距离分布 + PR 曲线标定（100 正 + 25 负） |
-| 为什么要 Rerank？ | 双塔召回粗，交叉编码器精排 |
-
-## 十三、RAG 评估（面试重点）
-
-> 本节保留 v2 历史口径（source 级、249 条）。v3 已升级为 evidence chunk + 多金标 + source/chunk 双粒度 + 端到端 judge；当前数字见文首和 README。
-
-### 评估方法
-
-构建 **249 条测试项**（覆盖 83 篇文档），测试集用脚本自动生成：
-1. 遍历所有 chunk，按 source 分组
-2. 每篇文档挑 2 个最长 chunk
-3. 调 DeepSeek API 生成 3 个问题
-4. 标注 `expected_sources = 该文档的 source`
-
-**关键设计**：
-- 问题口语化、角度多样、能被对应文档回答
-- 13 篇极短文档（chunk < 2）被跳过
-- 平均每篇 3 题
-
-### 测试集自动生成脚本
-
-`scripts/generate_testset.py`：
-
-```python
-async def generate_questions(source: str, chunks: list, sem: asyncio.Semaphore):
-    async with sem:
-        # 挑两个最长 chunk
-        sorted_chunks = sorted(chunks, key=lambda c: len(c.page_content), reverse=True)
-        picked = sorted_chunks[:CHUNKS_PER_DOC]
-        if len(picked) < 2:
-            return None
-
-        prompt = PROMPT_TEMPLATE.format(
-            chunk1=picked[0].page_content[:800],
-            chunk2=picked[1].page_content[:800],
-        )
-        resp = await client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.7,
-            max_tokens=500,
-        )
-        content = resp.choices[0].message.content.strip()
-        # 去掉可能的 ```json ``` 包裹
-        if content.startswith("```"):
-            content = content.split("```")[1]
-            if content.startswith("json"):
-                content = content[4:]
-            content = content.strip()
-        questions = json.loads(content)
-        return {"source": source, "questions": questions[:QUESTIONS_PER_DOC]}
-```
-
-**成本**：约 ¥0.2（98 篇 × 1 次 API 调用）
-**时间**：并发 5，约 1~2 分钟
-
-### 评估脚本核心
-
-```python
-def evaluate_full(search_fn, name, k=3):
-    hit = 0
-    precision_sum = 0
-    mrr_sum = 0
-    diversity_sum = 0
-
-    for item in test_set:
-        results = search_fn(item["question"], k)
-        sources = [doc.metadata["source"] for doc in results]
-        unique_sources = set(sources)
-
-        # 召回率
-        if any(exp in sources for exp in item["expected_sources"]):
-            hit += 1
-
-        # 精确率
-        if sources:
-            relevant = sum(1 for s in sources if s in item["expected_sources"])
-            precision_sum += relevant / len(sources)
-
-        # MRR
-        for rank, s in enumerate(sources, 1):
-            if s in item["expected_sources"]:
-                mrr_sum += 1 / rank
-                break
-
-        # 多样性
-        diversity_sum += len(unique_sources)
-
-    n = len(test_set)
-    return {
-        "recall": hit / n,
-        "precision": precision_sum / n,
-        "mrr": mrr_sum / n,
-        "diversity": diversity_sum / n,
-    }
-```
-
-### 随机基线（组合公式精确计算）
-
-```python
-from math import comb
-from collections import Counter
-
-def random_baseline(test_set, all_docs, k=3):
-    """
-    从全部 chunk 里随机抽 k 个，算 source 级召回率期望。
-    P(至少命中一个期望 source) = 1 - C(N - n_expected, k) / C(N, k)
-    """
-    n_total = len(all_docs)
-    source_counts = Counter(doc.metadata["source"] for doc in all_docs)
-
-    total = 0.0
-    for item in test_set:
-        n_expected = sum(source_counts.get(s, 0) for s in item["expected_sources"])
-        prob = 1 - comb(n_total - n_expected, k) / comb(n_total, k)
-        total += prob
-    return total / len(test_set)
-```
-
-### 评估结果（98 篇文档 / 583 chunk / 249 测试项）
-
-| 策略 | 召回率 | 精确率 | MRR | 平均多样性 |
-|---|---|---|---|---|
-| 普通相似度 | 50.6% | 0.23 | 0.39 | 2.63 |
-| MMR | 37.8% | 0.15 | 0.33 | 2.79 |
-| MMR + 按来源去重 | 40.6% | 0.14 | 0.34 | **3.00** |
-| 混合检索（带降级 0.96） | 52.6% | 0.24 | 0.42 | 2.57 |
-| **混合检索 + Rerank** | **57.0%** | **0.25** | **0.47** | 2.56 |
-| 随机基线 | **3.0%** | — | — | — |
-
-> **可复现**：`python eval/eval_retrieval.py` 一条命令跑出上面所有数字。评估脚本从 `rag_core.search` import 检索函数，和服务端部署的是同一份代码。
-
-### 关键发现
-
-**1. 随机基线从 84.1% 降到 3.0%——判别空间 54.0 个点**
-
-- 旧语料：2 篇文档 / 102 chunk / 30 测试项 → 随机基线 84.1%，判别空间 15.9 个点
-- 新语料：98 篇文档 / 583 chunk / 249 测试项 → 随机基线 3.0%，判别空间 **54.0 个点**
-- **旧数字全 100% 是"天花板效应"**——测试集太简单，看不出策略差异
-
-**2. Rerank 是精确率的最后一块拼图**
-
-- 混合检索召回率 52.6% → Rerank 后 **57.0%**（+4.4%）
-- MRR 0.42 → **0.47**（+0.05）
-- **主要提升召回率**——Rerank 把 Top-20 里被埋没的相关 chunk 顶上来
-
-**3. 混合检索优于纯相似度**
-
-- 52.6% vs 50.6%（**+2.0%**）
-- 说明 BM25 补的关键词匹配确实有用
-
-**4. MMR 在"精确匹配"任务上吃亏**
-
-- 召回率只有 37.8%（低于相似度 50.6%）
-- 但多样性较高（2.79）
-- **多样性导向的代价**——选多角度的结果，但可能漏掉最相关的
-
-**5. 精确率和多样性呈明显 trade-off**
-
-| 策略 | 精确率 | 多样性 |
-|---|---|---|
-| 混合检索 + Rerank | 0.25 | 2.56 |
-| MMR + 去重 | 0.14 | **3.00** |
-
-**6. 选哪个策略取决于业务**
-
-| 场景 | 推荐策略 |
-|---|---|
-| 追求精确（如事实查询） | **混合检索 + Rerank** |
-| 需要多角度（如分析任务） | MMR + 去重 |
-| 平衡 | MMR |
-
-### 失败案例分析
-
-**案例 1**：口语化表达
-- 用户问："怎么让回答一个字一个字显示出来？"
-- 期望文档：`readme/04_启动.md`
-- 实际命中：`notes_interview/q05_流式输出怎么实现的.md`
-- 原因：口语化表达和文档术语有语义鸿沟
-
-**案例 2**：跨主题问题
-- 用户问："多 Agent 系统怎么保证消息不丢？"
-- 期望文档：`stories/18_故事_17双源记忆打架架构重构.md`
-- 实际命中：`notes_interview/q12_Agent_多轮对话怎么实现.md`
-- 原因：语义相近但主题不同
-
-### 已知不足
-
-**评估层面**：
-- **文档级召回而非 chunk 级**：用 `source`（相对路径）判断命中，同一文档的多个 chunk 算命中。粒度还可以更细
-- **source 级评估可能高估效果**：估计高估 8~14 个百分点；后续需要 chunk 级标注或人工复核
-- **chunk 级标注成本高**：需要人工标注每个问题的"正确 chunk id"，耗时大
-- **没有端到端指标**：检索对了不等于回答对了。应该加 LLM-as-judge 或人工标注的 answer correctness
-
-**架构层面**：
-| 位置 | 问题 | 生产级解法 |
-|---|---|---|
-| `/chat` 和 `/chat/stream` | pymysql 是**同步客户端**，在 async 路径上会阻塞事件循环 | 用 `aiomysql` |
-| `save_conversation` | 每次请求新建连接，没有连接池 | 用连接池（如 `DBUtils`） |
-| 流式状态机 | 用三个布尔变量表达状态，边界情况可能出错 | 改用 `metadata["langgraph_node"]` + 显式状态机 |
-| MCP Server 用了私有 API | `vectorstore.docstore._dict` 是内部 API，版本升级可能坏 | 构建索引时自己维护 chunks 列表并 pickle 落盘 |
-| **Reranker 性能** | CPU 精排 20 候选约 2~7 秒，249 条约 10~30 分钟 | 更小模型 / GPU / ONNX 量化 |
-| **chunk 级评估** | 现在是文档级 | 标注 chunk id |
-
-### 改进方案
-
-| 方案 | 原理 | 状态 |
-|---|---|---|
-| 混合检索 | 向量 + BM25，加权合并 | ✅ 已做 |
-| 降级策略 | 距离阈值拦截无关问题 | ✅ 已做 |
-| 多指标评估 | 召回率 + 精确率 + MRR + 多样性 | ✅ 已做 |
-| 随机基线 | 组合公式精确计算 | ✅ 已做 |
-| 友好错误提示 | friendly_error 映射 | ✅ 已做 |
-| 删掉无效缓存 | 命中率结构性为 0 | ✅ 已做 |
-| Docker 多阶段构建 | 3.51 GB → 2.42 GB | ✅ 已做 |
-| CPU 版 torch | 下载量 5 GB → 600 MB | ✅ 已做 |
-| 模型缓存 volume 挂载 | 重建不重下 | ✅ 已做 |
-| checkpoints volume 挂载 | 容器重建不丢记忆 | ✅ 已做 |
-| 开发期 volume 挂载 | 改代码不用 rebuild | ✅ 已做 |
-| HF_HOME 三级探测 | 本地/容器都能跑 | ✅ 已做 |
-| 抽公共检索模块 | rag_core/search.py | ✅ 已做 |
-| 阈值标定 | 正负样本距离分布 + PR 曲线 | ✅ 已做（MAX_DISTANCE 1.0→0.96） |
-| Rerank 精排 | bge-reranker-base 对 Top-20 重排 | ✅ 已做（召回率 +4.4%） |
-| API Key 鉴权 | Bearer token + Depends | ✅ 已做 |
-| **鉴权加固** | 多 key 租户隔离 + `/history` 鉴权 + `thread_id` 必填（修越权 IDOR） | ✅ 已做（2026-10-16） |
-| Redis 限流 | 按 API Key，20/分钟，fail-open | ✅ 已做 |
-| **语料扩充** | 2 篇 → 98 篇 | ✅ 已做 |
-| **测试集自动生成** | 30 条 → 249 条 | ✅ 已做 |
-| **MCP 常驻 session** | `client.session()` + `load_mcp_tools`，子进程只 spawn 一次 | ✅ 已做（2026-10-16） |
-| **检索可配置** | `RAG_RECALL_K` / `RAG_RERANK_MAX_LENGTH` / `RAG_ENABLE_RERANK` | ✅ 已做（2026-10-16） |
-| Chunk 级评估 | 标注 chunk id，不只标文档 | ⏳ 待做 |
-| 端到端评估 | LLM-as-judge 或人工标注 | ⏳ 待做 |
-
-### 面试答题模板
-
-> "我构建了 249 个测试项的 RAG 评估集，故意让问题不含文档关键词。测试集是通过脚本自动生成的——遍历 98 篇文档的 chunk，每篇挑 2 个最长 chunk，调 DeepSeek API 生成 3 个问题。用了四个指标 + 随机基线：召回率、精确率、MRR、多样性。随机基线用组合公式精确算，从 583 个 chunk 里随机抽 3 个，命中期望 source 的概率是 3.0%。检索 pipeline 是两阶段：混合检索召回 Top-20（向量 + BM25 + 加权 RRF），再用 bge-reranker-base 交叉编码器精排 Top-3。Rerank 把召回率从 52.6% 提到 57.0%，MRR 从 0.42 提到 0.47。降级阈值 MAX_DISTANCE 也是标定出来的——正样本 100 条 + 负样本 25 条，扫 101 个候选点，最终取 0.96，P=0.990、R=1.000、F1=0.995。所有数字都能用 `python eval/eval_retrieval.py` 复现。**这里有个真实的迭代故事**：我第一版语料只有 2 篇文档、测试集 30 条，随机基线 84.1%——天花板效应让 Rerank 提升看起来只有 +0.04 精确率。**扩语料到 98 篇、测试集到 249 条后**，随机基线降到 3.0%，Rerank 的真实增益才显现出来，召回率 +4.4%、MRR +0.05。"
-
-## 十四、Docker 部署完整方案（面试重点）
-
-### 14.1 最终 Dockerfile
+| GET | `/` | 无 | 存活简单信息 |
+| GET | `/healthz` | 无 | 存活探针：进程能响应即 ok |
+| GET | `/readyz` | 无 | 就绪探针：Agent/MCP 为核心；MySQL/Redis 只报告不阻断；核心未就绪 503 |
+| GET | `/metrics` | 无 | Prometheus 文本指标（`prometheus_client`） |
+| GET | `/demo` | 无 | 同源返回 `client.html` 演示前端 |
+| POST | `/chat` | Bearer + 限流 | 一次性回答：`{reply, thread_id, citations, invalid_citations}` |
+| POST | `/chat/stream` | Bearer + 限流 | SSE 具名事件流 `token/tool/citations/error/done` |
+| GET | `/history?thread_id=&limit=` | Bearer | 只返回本租户该 thread 记录，limit 夹 1~100 |
+| POST | `/feedback` | Bearer + 限流 | `{thread_id, rating: up\|down, question?, answer?, comment?}` → 写 feedback 表 |
+
+### 7.6 SSE 真流式与事件协议
+
+- `iter_answer_text(agent, message, config)` 从 `agent.astream(..., stream_mode="messages")` 过滤：跳过 ToolMessage、跳过带 `tool_call_chunks` 的 AI chunk；其余 AI 文本立即逐块产出——**不依赖"是否调用过工具"的布尔状态机**，所以纯文本回答也能真流式，工具调用前的说明文字也不会丢。
+- 事件格式：`event: <type>\ndata: <json>\n\n`：
+  - `token`：`{"text": "..."}` 逐 token；
+  - `tool`：`{"name":"search_knowledge","calls":N,"empty":bool}`（从最终 state 的 ToolMessage 解析）；
+  - `citations`：`{"items":[{source, chunk_id, ref, cited}], "invalid_refs":[...]}`（仅当有引用时发）；
+  - `error`：`{"error":"..."}`（友好错误，不泄漏内部信息）；
+  - `done`：`{"thread_id","elapsed_ms","error"?: true}`。
+- **中间件拒答不走 token 流**：流结束后若没有 token，`_last_state_answer` 从最终 state 的最后一条 AI 消息取固定拒答并作为 token 发出。
+- **客户端断连**：`except asyncio.CancelledError` 只记录不 yield，`finally` 只做清理；绝不在 `finally` 中 yield（避免 `GeneratorExit` / `RuntimeError`）。
+- 非流式 `/chat` 同步返回 `citations` / `invalid_citations`。
+
+### 7.7 错误处理
+
+`friendly_error(e)` 按异常类型 + HTTP 状态码映射（401 认证失败、429 请求过频、超时、MySQL 不可用等），不返回 `str(e)`，避免泄漏 API key/路径/SQL；服务端完整异常打日志。`/history` 读失败返回 503；回答过程中 MySQL 写失败只记日志不影响回答；Redis 故障 fail-open。
+
+---
+
+## 八、可观测性
+
+1. **结构化日志**（`rag_core/logging_utils.py`）：单行 JSON 写 stderr，覆盖 `ts/level/event` + 请求字段（method/path/status/elapsed_ms/request_id/trace_id）。中间件生成/透传 `X-Request-ID`，并在响应头返回 `X-Trace-ID`。
+2. **Prometheus 指标**（`rag_core/metrics.py`，基于 `prometheus_client`）：
+   - HTTP：`rag_http_requests_total{method,path,status}`、`rag_http_request_duration_seconds`；
+   - 对话：`rag_chat_requests_total{channel}`、`rag_stream_chunks_total`；
+   - 限流：`rag_rate_limited_total`、`rag_redis_fail_open_total`；
+   - 改写：`rag_query_rewrite_total/_changed_total/_failed_total`；
+   - 充分性：`rag_sufficiency_checks_total/_insufficient_total/_errors_total`；
+   - 引用/反馈：`rag_citations_returned_total`、`rag_invalid_citations_total`、`rag_feedback_total{rating}`；
+   - 业务结果：`rag_empty_retrieval_total`、`rag_refusal_total`、`rag_no_tool_call_total`。
+   - 标签必须低基数（不把 thread_id/query 当标签）。
+   - **多 worker 聚合**：设置 `PROMETHEUS_MULTIPROC_DIR`（启动 Python 前，目录存在可写且清空）时 `render()` 用 `MultiProcessCollector`；单进程用独立 `CollectorRegistry`。
+3. **监控栈**（可选）：
+   - `monitoring/prometheus.yml`：15s 抓取 `agent-api:8000/metrics`，加载告警规则；
+   - `monitoring/alerts.yml`：5xx 比例、P95 延迟、限流尖峰、Redis fail-open、空检索率、拒答率、改写失败、非法引用、充分性错误；
+   - `monitoring/grafana/provisioning` + `rag-agent.json` 仪表盘；
+   - `docker-compose.monitoring.yml`：Prometheus + Grafana（11.3.0）+ Jaeger（all-in-one 1.62.0），端口只绑 127.0.0.1；给 agent-api 开 OTel 并指向 Jaeger OTLP。
+4. **OpenTelemetry**（`rag_core/tracing.py`，默认关闭）：`OTEL_TRACING_ENABLED=1` 时初始化 `TracerProvider` 并通过 OTLP HTTP 导出；未装 SDK/未开启为 no-op，不影响启动；中间件创建 `http.request` span（method/path/status/request.id）；`X-Trace-ID` 与日志 `trace_id` 关联。
+5. **边界**：MCP 子进程指标/span 未接入主进程（待独立服务化）；告警阈值是工程起点，需按线上分布调整；Grafana 默认密码需改；`/metrics` `/demo` 生产需隔离/鉴权。
+
+---
+
+## 九、Docker 与部署
+
+### 9.1 当前 Dockerfile 要点（非 root 多阶段）
 
 ```dockerfile
-# ---------- Stage 1: 构建依赖 ----------
+# Stage 1: builder —— 只负责编译/装依赖
 FROM python:3.12-slim AS builder
 WORKDIR /app
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
+COPY requirements.lock .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.lock \
+    -i https://mirrors.aliyun.com/pypi/simple/ \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
+    --trusted-host mirrors.aliyun.com --trusted-host download.pytorch.org \
+    --timeout 300 --retries 10
 
-COPY requirements.txt .
-
-# 阿里云源 + PyTorch CPU 源
-RUN pip install --no-cache-dir --prefix=/install \
-        -r requirements.txt \
-        -i https://mirrors.aliyun.com/pypi/simple/ \
-        --extra-index-url https://download.pytorch.org/whl/cpu \
-        --trusted-host mirrors.aliyun.com \
-        --trusted-host download.pytorch.org \
-        --timeout 300 \
-        --retries 10
-
-# ---------- Stage 2: 运行时 ----------
+# Stage 2: runtime —— 不带编译器，非 root 运行
 FROM python:3.12-slim
 WORKDIR /app
-
 COPY --from=builder /install /usr/local
-
-ENV HF_HOME=/root/.cache/huggingface
+ENV HOME=/home/app
+ENV HF_HOME=/home/app/.cache/huggingface
 ENV HF_ENDPOINT=https://hf-mirror.com
-
 COPY docs/ ./docs/
 COPY rag_core/ ./rag_core/
 COPY faiss_index/ ./faiss_index/
 COPY mcp_test/mcp_rag_server.py ./mcp_test/mcp_rag_server.py
 COPY rag_api/api_agent.py ./rag_api/api_agent.py
-
+COPY rag_api/settings.py ./rag_api/settings.py
+COPY rag_api/client.html ./rag_api/client.html
+RUN groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid 10001 --home-dir /home/app --no-create-home \
+       --shell /usr/sbin/nologin app \
+    && mkdir -p /app/data /home/app/.cache/huggingface \
+    && chown -R app:app /app /home/app
+USER app
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
 EXPOSE 8000
 CMD ["uvicorn", "rag_api.api_agent:app", "--host", "0.0.0.0", "--port", "8000"]
 ```
 
-### 14.2 最终 docker-compose.yml
+### 9.2 Compose 要点
 
-```yaml
-services:
-  mysql:
-    image: mysql:8
-    container_name: agent-mysql
-    ports:
-      - "3306:3306"
-    environment:
-      MYSQL_ROOT_PASSWORD: root123
-      MYSQL_DATABASE: agent
-    volumes:
-      - mysql_data:/var/lib/mysql
-    networks:
-      - agent-net
+- `mysql`：`mysql:8`，端口 `127.0.0.1:3306:3306`，密码 `${MYSQL_PASSWORD:-root123}`，healthcheck `mysqladmin ping`；
+- `redis`：`redis:7`，端口 `127.0.0.1:6379:6379`，healthcheck `redis-cli ping`；
+- `agent-api`：build `.`、固定 `image: rag-agent:smoke`、`env_file: .env`，注入 `MYSQL_HOST=mysql`、`REDIS_HOST=redis`、`HF_HOME=/home/app/.cache/huggingface`、`DATA_DIR=/app/data`、`APP_ENV/CORS_ORIGINS/MYSQL_POOL_SIZE` 等；`depends_on` 用 `condition: service_healthy`；
+- 卷：`./hf_cache:/home/app/.cache/huggingface`、`./data:/app/data`；开发期额外挂载 `rag_api/mcp_test/rag_core/docs/faiss_index`（改代码 `restart` 即可，收尾生产冻结时注释掉挂载重新 build）；
+- 非 root 挂载权限：Linux 宿主机需 `sudo chown -R 10001:10001 hf_cache data`。
+- 监控 overlay：`docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d`。
+- 本地 DB/Redis 单独启动：`docker compose -f docker-compose.db.yml up -d`。
 
-  redis:
-    image: redis:7
-    container_name: agent-redis
-    ports:
-      - "6379:6379"
-    networks:
-      - agent-net
-    restart: unless-stopped
+### 9.3 部署排障与已知阻塞
 
-  agent-api:
-    build: .
-    container_name: agent-api
-    ports:
-      - "8000:8000"
-    env_file:
-      - .env
-    environment:
-      - MYSQL_HOST=mysql
-      - MYSQL_PORT=3306
-      - MYSQL_USER=root
-      - MYSQL_DATABASE=agent
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - HF_ENDPOINT=https://hf-mirror.com
-      - HF_HOME=/root/.cache/huggingface
-      - HF_HUB_OFFLINE=1
-      - TRANSFORMERS_OFFLINE=1
-      - DATA_DIR=/app/data
-      - API_KEY=${API_KEY:-dev-key-change-me}
-      - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-20}
-    volumes:
-      - ./hf_cache:/root/.cache/huggingface
-      - ./data:/app/data
-      # === 开发期挂载：改代码不用 rebuild ===
-      - ./rag_api:/app/rag_api
-      - ./mcp_test:/app/mcp_test
-      - ./rag_core:/app/rag_core
-      - ./docs:/app/docs
-      - ./faiss_index:/app/faiss_index
-    depends_on:
-      - mysql
-      - redis
-    networks:
-      - agent-net
-    restart: unless-stopped
-
-volumes:
-  mysql_data:
-
-networks:
-  agent-net:
-    driver: bridge
-```
-
-### 14.3 requirements.txt 关键两行
-
-```
---extra-index-url https://download.pytorch.org/whl/cpu
-torch
-```
-
-**原理**：PyTorch 官方 CPU 源里 torch 版本是 `2.9.0+cpu`，按 PEP 440 规则 `2.9.0+cpu > 2.9.0`，pip 自动选 CPU 版。
-
-### 14.4 部署踩坑时间线
-
-**2026-10-08（Docker 部署问题闭环）**
-
-| 时间 | 问题 | 动作 |
-|---|---|---|
-| 19:00 | `unpigz corrupted`，构建失败 | 查 C 盘 → 0 字节 |
-| 19:10 | 清理 C 盘 | Free 10 GB |
-| 19:20 | 项目搬到 D:\Projects\Agent | robocopy 绕过文件锁 |
-| 19:30 | Docker 数据迁移 | Settings → `D:\Docker` → C 盘 65 GB |
-| 19:50 | 重建 Dockerfile | 构建成功，2.42 GB |
-| 20:00 | 启动容器 | ✅ |
-| 20:10 | 首次 `/chat` 报 `FileNotFoundError` | MCP Server 找不到模型缓存 |
-| 20:20 | 宿主机 `snapshot_download` | 192 MB 下完 |
-| 20:30 | 重启容器 | ✅ |
-| 21:00 | 发现 `docker compose down` 后记忆全丢 | checkpoints 无 volume |
-| 21:10 | 改 `DATA_DIR` + compose 加 volume | ✅ |
-
-**2026-10-09**：抽公共模块 + 加随机基线
-
-**2026-10-10**：正负样本标定 MAX_DISTANCE 1.1→1.0
-
-**2026-10-11**：Rerank 精排 + 语料 2→96 篇 + 测试集 30→249 条
-
-**2026-10-12**：阈值重标定 MAX_DISTANCE 1.0→0.96；notes/07 拆成 25 个独立面试题文件，语料同步为 98 篇 / 583 chunk
-
-**2026-10-13**：加 API Key 鉴权 + 开发期 volume 挂载
-
-**2026-10-14**：加 Redis 限流（`incr + expire`，fail-open）
-
-### 14.5 面试话术（Docker 部署）
-
-> "我的项目用 Docker 多阶段构建 + CPU 版 torch，镜像从 3.51 GB 优化到 2.42 GB。Docker 数据落在 D 盘避免占满 C 盘。MCP Server 需要两个模型：bge-small-zh-v1.5（embedding，192 MB）和 bge-reranker-base（rerank，约 1.1 GB），我都下到宿主机 `hf_cache/` 然后 volume 挂载进容器。checkpoints.db 也挂到宿主机 `./data/`，这样 `docker compose down` 后容器重建，Agent 的记忆也不会丢。检索逻辑抽到 `rag_core/search.py`，服务端和评估脚本共用同一份代码。降级阈值 MAX_DISTANCE 通过正负样本距离分布标定为 0.96，P=0.990、R=1.000、F1=0.995。检索用两阶段 pipeline：混合检索召回 Top-20 + Rerank 精排 Top-3，召回率从 52.6% 提到 57.0%。当前知识库 98 篇文档 / 583 chunk，评估集 249 条，随机基线 3.0%。接口加了 API Key 鉴权和 Redis 限流——鉴权防'谁能调'，限流防'调多少次'，限流用 `incr + expire` 固定窗口，fail-open。开发期把代码和语料目录做成 volume 挂载，改代码只要 `docker compose restart`，不用 rebuild。docker compose up -d 一条命令就能起完整服务：MySQL + Redis + Agent API。"
-
-## 十五、项目新增数据（更新）
-
-### 性能修复（2026-10-16）
-
-**问题**：文档里写的"MCP Server 常驻""单次请求 2~3 秒""Rerank 单次 50~100 ms"**从未实测**，与代码实际行为不符。
-
-**实测（本机 CPU，负载波动大）**：
-- `client.get_tools()` 是**每次工具调用新建 session** → 重新 spawn `mcp_rag_server.py` 子进程 + 重载全部模型：**第 1 次 44.1s / 第 2 次 35.2s**。
-- 进程内拆解单次检索：embed 9ms、向量检索 15ms、BM25 <1ms，**Rerank 占绝对大头**（20 候选，空闲约 2~7s）。
-
-**修复**：
-1. MCP 改**常驻 session**（`client.session()` + `load_mcp_tools`）→ 每调用 **44s/35s → 12.9s / 7.3s / 7.3s**。
-2. MCP 工具改 async + `anyio.to_thread`，避免同步检索阻塞 MCP server 事件循环。
-3. Rerank 配置化（不改变默认口径）：`RAG_RECALL_K`（默认 20）、`RAG_RERANK_MAX_LENGTH`、`RAG_ENABLE_RERANK`。
-4. 服务启动时预热一次检索，把 reranker 加载成本前移到启动阶段。
-
-**候选数取舍**：实测候选 20→10 能让精排耗时近似减半，但 **Rerank 召回从 57.0% 掉到 53.8%、增益从 +4.4 塌缩到 +1.2**，故默认保留 20。
-
-**订正的数字**：Rerank 模型 3.36 GB → **约 1.1 GB（278M 参数）**；单次请求 2~3 秒 → **约 7~13 秒（warm）**；Rerank 单次 50~100 ms → **约 2~7 秒（20 候选）**。
-
-### 工程化：测试与 CI（2026-10-16）
-
-- 加 **pytest** 测试套件（`tests/`）：单元测试覆盖鉴权、租户隔离、越权、输入校验、错误映射、限流；集成测试覆盖检索层
-- 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库，2~3 秒跑完
-- 集成测试用 `@pytest.mark.integration` 标记（需下载模型），CI 跳过
-- 加 **GitHub Actions**（`.github/workflows/ci.yml`）：push / PR 跑单元测试
-- 顺带发现：`eval/`、`scripts/` 在 import 时就执行，**无法被 pytest 导入**——要拆 `main()` 才能纳入测试（已知不足）
-
-### 安全修复：越权读取（2026-10-16）
-
-**问题**：`/history` 无鉴权 + `thread_id` 有默认值 `user_001` + 只有单个共享 key → **任何人按 thread_id 就能读到别人的会话**（越权 / IDOR）。
-
-**修复**：
-1. `/history` 加 `Depends(verify_key)` 鉴权。
-2. `thread_id` 去掉默认值，改为必填（`Field(min_length=1, max_length=48)`）。
-3. 支持多 key（`API_KEYS`，逗号分隔），**每个 key 一个独立租户**：
-   - 鉴权返回租户 id（`sha256(key)[:16]`），不是 key 本身
-   - 记忆按 `{租户}:{thread_id}` 命名空间隔离
-   - 历史表加 `owner` 列，`/history` 查询带 `owner = 当前租户`
-4. 密钥校验改用 `hmac.compare_digest`（恒时比较，避免时序侧信道）。
-
-**核心认知**：**认证（你是谁）≠ 授权（你能访问什么）**。光有 API key 只能证明调用方身份，还必须在数据层按身份过滤。
-
-### 部署相关（2026-10-08 ~ 2026-10-14）
-
-- Docker 数据位置：`D:\Docker`（55.73 GB）
-- C 盘可用空间：10.20 GB → **65.25 GB**
-- 镜像大小：3.51 GB → **2.42 GB**（content 519 MB）
-- 构建耗时：33 分钟（CUDA）→ **5~10 分钟**（CPU）
-- pip 下载量：3~5 GB → **~600 MB**
-- checkpoints 持久化：`./data/checkpoints.db`（volume 挂载）
-- 开发期挂载：`rag_api`、`mcp_test`、`rag_core`、`docs`、`faiss_index`
-- 公共模块：`rag_core/search.py`
-- 阈值标定：`eval/calibrate_distance.py`（正样本 100 + 负样本 25）
-- MAX_DISTANCE：1.1 → 1.0 → **0.96**
-- 阈值标定结果：P=0.990、R=1.000、F1=0.995
-- 幻觉率：9.1% → **约 1.0%**（漏答 0%）
-- Reranker 模型：bge-reranker-base（约 1.1 GB，本地缓存）
-- **Rerank 提升：召回率 52.6% → 57.0%，MRR 0.42 → 0.47**
-- **语料扩充：2 篇 → 98 篇，chunk 102 → 583**
-- **测试集扩充：30 条 → 249 条，随机基线 84.1% → 3.0%**
-- **判别空间：15.9 个点 → 54.0 个点**
-- **API Key 鉴权**：Bearer token + `Depends` 依赖注入
-- **Redis 限流**：按 API Key，20 次/分钟，`incr + expire`，fail-open
-- **开发期 volume 挂载**：改代码不用 rebuild
-
-### Git 仓库状态（最新）
-
-- 新增 commit：
-  - `59e67a3` feat: add API Key auth + dev volume mounts
-  - `72e038c` docs: sync notes, docs corpus, faiss index after threshold recalibration
-  - `a4a7757` feat: 阈值重标定 + notes/07 拆分后语料同步（98 篇 / 583 chunk，MAX_DISTANCE 0.96）
-  - `2eb5ccb` feat: 扩测试集 30→249 条（覆盖 83 篇文档），拆分面试题为 25 文件，随机基线 84.1%→3.5%
-  - `5fe1817` feat: 扩语料 2 篇 → 72 篇（拆分三个笔记 + LangChain 笔记），chunk 102 → 547
-  - `7feaade` docs: 补充 Rerank 精排的说明、评估数据和踩坑记录
-  - `37d47f1` feat: 加 Rerank 精排（bge-reranker-base），精确率 0.86 → 0.90
-  - `f89cda3` docs: 补充 MAX_DISTANCE 阈值标定（1.1 → 1.0）的说明和实验数据
-  - `466e671` feat: 标定 MAX_DISTANCE 阈值（1.1 → 1.0），幻觉率从 9.1% 降到 3.3%
-  - `99af642` refactor: 抽公共 hybrid_search 到 rag_core，评估脚本加随机基线
-  - `6f9f286` fix: 修复 HF 缓存路径和 checkpoints 持久化
-- GitHub：https://github.com/wzy106/rag-agent-service
-
-## 十六、项目数据汇总（最新）
-
-- MySQL 表名：`conversations`（展示层）
-- 新增接口：`GET /history?thread_id=user_001&limit=20`
-- **知识库：98 篇文档 / 583 chunk**
-- 子目录文件数：langchain 12、notes 15、notes_interview 25、readme 13、stories 33
-- **评估集：249 个测试项（覆盖 83 篇文档，脚本自动生成）**
-- **随机检索基线：3.0%**（判别空间 54.0 个点）
-- 相似度：召回率 50.6%，精确率 0.23，MRR 0.39，多样性 2.63
-- MMR：召回率 37.8%，精确率 0.15，MRR 0.33，多样性 2.79
-- MMR + 去重：召回率 40.6%，精确率 0.14，MRR 0.34，多样性 **3.00**
-- 混合检索：召回率 52.6%，精确率 0.24，MRR 0.42，多样性 2.57
-- **混合检索 + Rerank：召回率 57.0%，精确率 0.25，MRR 0.47，多样性 2.56**
-- 混合检索参数：rrf_k=60, vector_weight=0.7, bm25_weight=0.3
-- Rerank 参数：recall_k=20, final_k=3, RERANKER_MODEL="BAAI/bge-reranker-base"
-- 降级阈值：MAX_DISTANCE=0.96（标定得出，P=0.990, R=1.000, F1=0.995）
-- 阈值标定：正样本 100 条（test_set_v2.json，seed=42）+ 负样本 25 条
-- 正样本距离：0.363~0.958，中位数 0.709
-- 负样本距离：0.813~1.420，中位数 1.176
-- Rerank 增益：召回率 +4.4%，MRR +0.05
-- 混合检索 vs 相似度：+2.0%
-- 护栏参数：recursion_limit=10, max_tokens=2000
-- 鉴权：Bearer token（`/chat`、`/chat/stream`、`/history`），`API_KEY`/`API_KEYS` 从环境变量读，多 key 按租户隔离
-- 限流：Redis 固定窗口（`incr + expire`），按 API Key 限流 20 次/分钟，fail-open
-- Redis 服务：`redis:7` 镜像，容器名 `agent-redis`，端口 6379
-- 记忆：LangGraph checkpointer + AsyncSqliteSaver（容器重建不丢）
-- 公共模块：`rag_core/search.py`
-- 开发期挂载：`rag_api`、`mcp_test`、`rag_core`、`docs`、`faiss_index`、`data`、`hf_cache`
-- `DATA_DIR=/app/data`（从 `/app/rag_api/data` 改过来，避免和 `rag_api` 挂载冲突）
-- 评估可复现：`python eval/eval_retrieval.py`
-- 测试集生成：`python scripts/generate_testset.py`（成本约 ¥0.2）
-- 阈值标定：`python eval/calibrate_distance.py`
-- GitHub 仓库：https://github.com/wzy106/rag-agent-service
+- 镜像：3.51 GB → **2.42 GB**（多阶段去编译器 + CPU 版 torch 下载量 5 GB→600 MB + 模型下载移出构建期走 volume）。
+- 历史踩坑：C 盘满导致 `unpigz corrupted`；Docker 数据迁 D 盘；compose 变量插值 `MYSQL_ROOT_PASSWORD` 与 API 的 `MYSQL_PASSWORD` 一致；Windows wheel 不能给 Linux 容器用；HF 缓存路径三级探测；checkpoints 必须挂目录而不是文件。
+- 当前验证状态：`docker compose ... config -q`（base 与 monitoring）通过；**本机 Docker Desktop daemon 未启动**，镜像实际构建/非 root 运行/HEALTHCHECK/全栈启动未实测 → `scripts/docker_smoke.py` 与手动 `.github/workflows/docker-smoke.yml` 已有，需在可用 Docker 环境执行。
 
 ---
 
-**备注**：如果新对话需要，可以直接复制本笔记。当前项目已**完整跑通、评估可复现、阈值有实验支撑、Rerank 精排就位、API Key 鉴权、Redis 限流、开发期 volume 挂载、语料 98 篇 / 583 chunk、测试集 249 条**，可进入面试冲刺阶段。
+## 十、工程门禁与仓库约定
+
+| 项 | 当前状态 |
+|---|---|
+| 测试 | pytest：121 单元 + 4 集成 = 125；单元用假 Agent/MySQL 池/Redis，秒级；集成需 hf_cache 模型与 faiss_index |
+| Lint / 类型 | `ruff check .` 全过；`mypy` 只覆盖 8 个纯逻辑/设置模块（`rag_core/citations/feedback_export/logging_utils/metrics/query_rewrite/sufficiency/tracing` + `rag_api/settings.py`） |
+| CI | `.github/workflows/ci.yml`：push/PR 跑 ruff + mypy + 单元测试（集成跳过） |
+| Docker Smoke | `scripts/docker_smoke.py`（build → id=10001 → HEALTHCHECK → compose 全栈健康/探针/清理）+ 手动 workflow |
+| 依赖锁定 | `requirements.lock` 锁定直接依赖（含 `torch==2.14.1+cpu`、`prometheus-client==0.27.0`、OTel 1.46.1）；`requirements-dev.txt` 锁定 pytest/httpx/ruff/mypy；传递依赖未全量哈希锁定 |
+| 仓库清理 | 已删 `first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本；`mcp_test/` 仅 `mcp_rag_server.py`；`.dockerignore`/`pyproject.toml` 失效项同步清理 |
+| 语料冻结 | `docs/` 是 RAG 语料（98 篇 / 617 chunk），与 `faiss_index/index_manifest.json` 指纹绑定；改 docs 必须重建索引并重跑评估；根目录笔记不进语料；`scripts/split_notes.py` 会覆盖 docs，勿随意运行 |
+
+---
+
+## 十一、面试高频问答（按主题）
+
+### A. 基础与架构
+
+#### 1. 为什么用 MCP，而不是普通 `@tool`？
+
+- 普通 `@tool` 与 Agent 同进程、硬编码；MCP 把工具独立成 Server，经 stdio 跨进程通信，任何 MCP Client 可调用。
+- 好处：工具与 Agent 解耦、可独立部署/重启/复用/跨语言；代价是运维复杂度与性能（子进程环境变量传递、session 管理）。
+- 本项目使用常驻 session：`MultiServerMCPClient` + `load_mcp_tools(session)`，且有断线重建，不是每次调用重开子进程。
+
+#### 2. 完整数据流？
+
+`/chat` 或 `/chat/stream` → verify_key（principal）→ rate_limit（Redis Lua）→ 有历史时 resolve_query 改写 → Agent（AnswerabilityMiddleware + SummarizationMiddleware + checkpointer）→ MCP 常驻 session → search_knowledge → 距离门控 0.96 → 混合检索 Top-20 → Rerank Top-5 → reranker 门控 0.45 → `[source#chunk_id]` → 空结果 middleware 拒答 / 非空生成 → 引用校验 → SSE 具名事件 / JSON 响应 → MySQL 展示层。记忆由 `AsyncSqliteSaver` 持久化。
+
+#### 3. 为什么 RAG，不直接微调？
+
+1. **知识更新**：改文档→重建索引，微调要重训；2. **可溯源**：返回 `source#chunk_id` 和 citations，微调不能；3. **成本**：本地 embedding 192MB + 离线；4. **可控拒答**：检索层门控 + middleware 拒答。微调适合改风格/格式/领域语感，RAG 管"说什么"，可以叠加。
+
+#### 4. 为什么要 Docker？镜像怎么从 3.51GB 到 2.42GB？
+
+环境一致/隔离/一条命令启动/可复现。三招：多阶段构建去掉 build-essential；CPU 版 torch 砍掉 CUDA 全家桶（下载 5GB→600MB）；模型移出构建期走 volume。另加部署硬化：非 root uid 10001、HEALTHCHECK、DB/Redis 只绑 127.0.0.1、requirements.lock。
+
+### B. 检索与多想一步
+
+#### 5. chunk_size 怎么定？
+
+`chunk_size=300`、`overlap=50`，分隔符 `\n\n → \n → 。！？ → 空格`。理由：中文短句语义密度高，300 字符约一段；overlap 15% 防止边界切断；中文加句号/问号/叹号。诚实说：**没有系统网格搜索**，是经验值 + 效果观察，是可改进点。
+
+#### 6. MMR 是什么？
+
+Maximal Marginal Relevance：`λ·Sim(query,chunk) - (1-λ)·max Sim(chunk,已选)`（默认 λ=0.5）。它在 **chunk 级**做多样性，不是文档级；同文档差异大的 chunk 也可能都选。项目里 MMR 多样性最高但精确匹配吃亏（v3 chunk any 40.4% vs 相似度 55.4%），想按来源去重需额外做 `diverse_by_source`。
+
+#### 7. 混合检索与 RRF？
+
+向量检索语义相似但对关键词/术语不敏感；BM25 字面匹配强但不懂语义。加权 RRF：`Σ weight/(k+rank)`（k=60，向量 0.7 / BM25 0.3）。RRF 用**排名**融合，绕开不同检索器分数量纲不可比的问题。等权 0.5/0.5 实测反而比纯向量差——较弱一路被拉高话语权。同分按 `chunk_id` 稳定排序保证确定性。
+
+#### 8. Rerank 为什么要两阶段？实测多少？
+
+交叉编码器要把 `(query, doc)` 拼一起 token 级交互，每个候选一次前向；617 chunk 全量单查询要几分钟，不可行。双塔独立编码可预计算毫秒级，先筛 20，再精排 5。实测 CPU 20 候选约 1.45s（基准 6 query；冷查询 1.4~7s，负载高可达 13s）。Reranker 模型约 1.1GB/278M 参数，懒加载 + 双检锁 + 并发上限 1。
+
+#### 9. 检索不到内容怎么办？（拒答三层）
+
+- 检索层两级门控：距离 0.96（拦明显离题）→ reranker top-1 < 0.45 视为资料不足返回空；
+- Agent middleware：空检索 `jump_to=end` 注入「根据现有资料无法回答。」，不再调用模型；
+- 可选充分性检查（默认关）：非空资料再 LLM-as-checker，false 拒答，失败 fail-open；
+- prompt 规则与引用要求是最后软约束。
+- 真实取舍：hard FPR 95%→10%，正样本接受率 90.3%；残余 2 条 hard 负样本说明不能消灭近域负样本，需要充分性/更强模型。
+
+#### 10. `MAX_DISTANCE=0.96` 和 `MIN_RERANK_SCORE=0.45` 怎么定的？
+
+- 第一级：100 正 + 45 负（easy 25 + hard 20）算 top-1 距离分布 + 扫 101 个阈值；0.96 在 100 正上覆盖上界且优于 1.0；但 hard 负样本 FPR 仍 95% → 引入第二级。
+- 第二级：`rerank_experiment.py` 记录 267 正 + 45 负的 rerank 分数，`analyze_rerank.py` 扫阈值；规则为正样本接受率 ≥ 90% 下负样本误放行最少，扫描最优 0.46、线上取 0.45；hard FPR 10%，combined 4.4%。
+- 口径诚实：阈值是检索层接受率不是幻觉率；在同分布测试集标定、负样本量小，换语料/reranker 要重标定；`RAG_MIN_RERANK_SCORE=off` 可关。
+- 不能只用距离阈值：第一级 F1 最大点 0.87 时 hard FPR 仍 60%——近域但库内没有的问题需要语义/回答层判断。
+
+#### 11. 多轮追问为什么直接检索不行？query rewrite 怎么评估？
+
+指代/省略追问缺少独立语义（"那它为什么……"），直接检索命中率 37.5%。`resolve_query` 从 checkpointer 读最近历史，用独立 rewriter 生成独立查询，失败/超时回退原问题；与评估共用 prompt/清洗。评估要配对比较 raw vs rewritten：40 条样本 raw 37.5% → 改写 85.0%，配对 bootstrap 差 +47.5%（p<0.001）；同时记录 both/only_rewritten/neither 与改写失败数，避免"没改写成功所以没变化"的误读。边界：只评检索命中、同模型生成偏置、40 条 CI 宽。
+
+#### 12. 怎么防止 Agent 死循环 / Token 爆炸 / 记忆膨胀？
+
+- `recursion_limit=10`：超过抛异常，友好错误返回；
+- `max_tokens=2000`；
+- `SummarizationMiddleware`：20 条触发摘要、保留 10 条；
+- 输入 `MAX_MESSAGE_CHARS=8000`；空检索 middleware 提前结束少一轮模型调用；系统 prompt 约束简洁。
+- 话术：护栏分确定性（空检索跳转、递归/长度上限）→ 语义级（充分性检查）→ 软约束（system prompt）。
+
+### C. 评估
+
+#### 13. RAG 评估用了什么指标 / 方法？
+
+- 检索：source strict/relaxed、chunk any/all、candidate@20、precision、MRR、nDCG@5、diversity；Wilson CI + 配对 bootstrap；随机基线组合公式精确算。
+- 门控：FPR/FDR（按 easy/hard/combined 分组），不是"幻觉率"。
+- 端到端：LLM-as-judge 评 faithfulness / relevance / unsupported claim / refusal，2×2（retrieval_hit × faithful）区分检索问题与生成问题。
+- 多轮：raw vs rewritten 配对检索命中率。
+- Agent：`eval_agent.py` 真实 MCP + Agent + middleware + multi-turn + judge（待跑）。
+
+#### 14. 为什么同时报 source 级和 chunk 级？
+
+source 级只要同文档任一 chunk 命中就算对，会高估（v3：74.5% vs chunk any 65.5%，差 9.0pp）；但单凭 source 也会因为近重复/多 answer 文档低估，所以用 evidence chunk + 近重复多金标（3-gram Jaccard ≥ 0.8）扩展 `gold_chunk_ids/gold_sources`，同时报 strict/relaxed 与 chunk any/all。**同一个改动在 source 级可能不显著、chunk 级显著**（Rerank vs 混合：source +1.1% p=0.659 vs chunk +6.0% p=0.009）。
+
+#### 15. 随机基线有什么用？
+
+没有基线就不知道 57% 是高还是低。组合公式 `1 - C(N-n,k)/C(N,k)` 精确算期望命中（不是模拟）。早期 2 篇/30 条时基线 84.1%，所有策略近 100% 是天花板效应；扩语料+测试集后基线降到 3.0%（旧口径）/ v3 5.3%（source strict）/0.9%（chunk any），Rerank 等差异才显现。它也说明"测试集大小/语料规模决定评估可信度"。
+
+#### 16. 你的评估有什么局限？
+
+主动说：① 语料/测试集同源 + LLM 生成，缺人工留出集与独立 judge（默认与回答同模型）；② 阈值同分布标定、负样本小；③ 多轮 40 条/端到端 80+20 样本 CI 宽；④ Agent 全链路 60 条未跑（402）；⑤ 端到端是直接 RAG 链路，不等于 Agent 全链路；⑥ 检索/标注仍是瓶颈（17/60 未命 gold 但回答对上下文忠实 = faithfulness ≠ correctness）。
+
+#### 17. 端到端 / 多轮 / Agent 评估结果怎么报？
+
+按第六节：端到端 60 作答/20 拒答，faithfulness/relevance 100%（上界），负样本拒答 100%；多轮 37.5%→85.0%；Agent 全链路当前只有冒烟，诚实说明 402 阻塞 + sufficiency 默认关，**不拿部分抽查当结论**。
+
+### D. 记忆与 Agent 机制
+
+#### 18. 多轮记忆怎么实现？为什么不用 MySQL 存记忆？
+
+LangGraph checkpointer 唯一真相源，`AsyncSqliteSaver` 持久化 `./data/checkpoints.db`，每请求只传当前轮消息，Agent 自动按 thread_id 加载历史；容器重建靠 volume 保留。MySQL 只做展示层：早期手动从 MySQL 拼历史与 checkpointer state 打架（消息格式混用、历史重复累积）；统一后展示层与状态层解耦。SummarizationMiddleware 控制历史窗口。
+
+#### 19. InMemorySaver vs PostgresSaver vs AsyncSqliteSaver？
+
+InMemory 进程内存、重启丢，适合测试；Sqlite 持久化到文件，单机/容器 volume 方便；Postgres 多实例共享，适合生产多 worker（尚未接入）。当前 SQLite 单进程是已知限制。
+
+#### 20. thread_id 跨用户会串吗？认证和授权的区别？
+
+- 修过真实越权（IDOR）：原来 `thread_id` 默认 `user_001` + 单共享 key + `/history` 无鉴权 → 任何人可按 thread_id 读别人会话。
+- 现在：`thread_id` 必填；`API_KEYS` 多 key 每 key 一租户；记忆 key `principal:thread_id` 结构性隔离；历史表 `owner=principal` 过滤；`hmac.compare_digest` 恒时比较；生产禁止默认 key（fail-closed）。
+- **认证（你是谁）≠ 授权（你能读什么）**：给 `/history` 挂 Depends 只是认证，根因是系统没有"身份"；必须引入租户身份并在数据层过滤。水平越权 vs 垂直越权、401 vs 403、限流 fail-open vs 鉴权 fail-closed 都要能区分。
+
+### E. 安全、API 与流式
+
+#### 21. API Key 鉴权 + 限流怎么设计？
+
+见 7.3、7.2：`Header` + `Depends` 依赖注入；401 缺凭证 / 403 无效 key；principal = sha256(key)[:16]；多 key 租户隔离；限流按 principal，`redis.asyncio` + Lua 原子 `INCR/EXPIRE`，60s 固定窗口，20 次/分钟，429 + Retry-After，fail-open（Redis 故障不能拖垮主流程）；Redis 崩溃/脏 key 不能永久拉黑租户。
+
+#### 22. 为什么用 `incr + expire` 会有坑？怎么修？
+
+两条命令非原子：`INCR` 后进程崩溃/网络异常未执行 `EXPIRE`，key 永不过期，计数只增不减 → 租户被永久限流。修法：Lua 脚本把 `INCR` + `TTL` + 条件 `EXPIRE` 在 Redis 单线程原子执行；对历史 `ttl<0` 的 key 补过期时间；异步客户端避免阻塞事件循环。
+
+#### 23. SSE 流式怎么实现的？为什么旧版是"假流式"？
+
+- 旧版用 `saw_tool/pending/started` 布尔状态机，只有调用过工具后才向外 yield，纯文本回答要等 Agent 全部结束才一次性吐出 → 假流式。
+- 现在用 `stream_mode="messages"`，过滤 ToolMessage 与带 `tool_call_chunks` 的 AI chunk，其余文本立即产出（`iter_answer_text`），不依赖"是否调用过工具"。
+- 协议升级为具名事件 `event: token|tool|citations|error|done` + JSON data；客户端按空行切帧并缓冲跨 chunk 内容（TextDecoder `{stream:true}` 防多字节截断）；`citations` 解析自最终 state 的 ToolMessage（不经 token 回调）。
+- 断连：`CancelledError` 不 yield；`finally` 只清理不 yield，避免 `GeneratorExit`/`RuntimeError`。
+
+#### 24. 错误信息怎么处理？
+
+`friendly_error` 用异常类型 + HTTP 状态码映射友好提示，不把 `str(e)` 返回客户端（防泄漏 API key/路径/SQL）；日志记完整异常。不要用自然语言子串匹配（`"rate" in msg` 会误匹配 generate/operate）。
+
+#### 25. MySQL 为什么用 aiomysql 连接池？展示层怎么容错？
+
+同步 PyMySQL 在 async 路径阻塞事件循环，之前只能 `to_thread`，每次新建连接无复用。现在 `aiomysql.create_pool` 懒加载（双检锁）、`MYSQL_POOL_SIZE=5`、`autocommit=False` 显式 commit、lifespan 优雅关闭；`save_exchange` 合并写两行；展示层写失败只打日志不阻断回答，读失败返回 503。
+
+#### 26. 配置和部署怎么硬化？
+
+- pydantic-settings 统一模型/范围/关系校验（keep < trigger）；生产 CORS 禁 `*`；生产无 key/默认 key 启动即失败。
+- Docker：非 root uid 10001、HOME/HF_HOME 改 `/home/app`、HEALTHCHECK `/healthz`、镜像只 COPY 需要的文件（含 settings.py/client.html）；compose：DB/Redis 只绑 `127.0.0.1`、healthcheck + `depends_on: service_healthy`、密码变量统一；requirements.lock 锁直接依赖 + CPU torch；启动日志/环境变量文档同步。
+
+### F. 性能、评估工程与运维
+
+#### 27. 最难定位的性能问题？
+
+MCP 每次工具调用 35~44s。读 `langchain_mcp_adapters` 源码发现 `client.get_tools()` 文档写着每次 tool call 新建 session——等于每次重开子进程 + 重载 torch/embedding/FAISS/BM25/reranker。改 `client.session()` + `load_mcp_tools` 常驻 session：44s → 12.9/7.3/7.3s；再修工具同步函数为 async + `anyio.to_thread` 避免阻塞 MCP server 事件循环；加读超时与启动预热。教训：**不要相信没测过的数字**（旧文档 2~3s / 50~100ms 都是错的）；演进：P0 加断线自动重建。
+
+#### 28. 并发高怎么优化？现在还有什么瓶颈？
+
+已做：全程 async（Agent astream/ainvoke、MCP 工具 async + 线程池）、MCP 常驻 session、Redis 异步限流 Lua、aiomysql 池、检索精确 query LRU 缓存、Rerank 并发上限 + 懒加载双检锁、模型预热。瓶颈：CPU 上 Rerank 1.4~7s 是延迟大头；多 worker 下 SQLite checkpointer 不共享（需 PostgresSaver）；`PROMETHEUS_MULTIPROC_DIR` 支持指标聚合但状态层未多进程；限流固定窗口有边界 2× 突发，可换滑动窗口/令牌桶（当前规模够用）。Rerank 优化别盲目上 ONNX/INT8（已实测无收益/漂移），有效的是缓存 + 并发控制 + 预热。
+
+#### 29. 缓存怎么从"删掉"到"重新加上"？
+
+早期 Redis 聊天缓存 key 含 `context_version`（MySQL 行数），每轮 +2 → 命中率结构性 0，删掉。P1 重新设计为**精确 query 的进程内 LRU 缓存**（默认 256，key = query + recall_k/final_k/阈值等配置 + 开关），只对完全相同的检索查询复用结果，不依赖对话版本；进程级（多副本各自预热），命中跳过粗排/精排；缓存 API 与测试保证阈值变化不会命中旧结果。面试可讲：不是"缓存不好"，是原来的 key 假设错了；加缓存前先算命中率与失效条件。
+
+#### 30. Reranker 性能基准（负结果）？
+
+6 query × 20 候选：torch 14 线程/512 1.447s 为基线；max_length 384/256 无收益（文本未触及截断）；8/4 线程更慢（2.2/2.4s）；ONNX FP32 0.80x 更慢；INT8 0.98x 且分数漂移（top5 重合 4.33/5，max diff 0.35）→ 不采用。保持 torch 默认与 512，现有 0.45 门控标定继续有效；换后端必须重标定。教训：先测量再优化、负结果也写进仓库、max_length 是上限不是耗时。
+
+#### 31. 测试与 CI 体系？可测试性问题？
+
+单元测试 121 个：FastAPI 假 Agent/假 MySQL 池/假 Redis，覆盖鉴权、租户隔离、校验、限流、SSE 协议、引用、middleware 拒答、query rewrite、settings/CORS、指标/日志、tracing（InMemorySpanExporter）、chunk_id/manifest/索引一致性；集成 4 个需要本地模型/索引并打 `integration` marker，CI 跳过。CI：ruff + mypy（8 模块）+ pytest 单元；Docker Smoke 手动 workflow；本地 `scripts/docker_smoke.py`。早期发现 `eval/`/`scripts/` import 即执行无法测试 → 拆 `main()`/纯函数，可测试性是设计出来的；降级测试用阈值 `-1.0` 确定性触发。
+
+#### 32. 可观测性怎么做的？
+
+三支柱：logs（单行 JSON stderr，request_id/trace_id）、metrics（prometheus_client，低基数标签，histogram bucket 累计，多 worker `PROMETHEUS_MULTIPROC_DIR` + MultiProcessCollector）、traces（可选 OTel OTLP，默认 no-op；中间件 http.request span；X-Trace-ID 响应头与日志关联）。配套 Prometheus 抓取/9 条告警规则/Grafana provisioning+仪表盘/Jaeger overlay。注意 `/metrics` 不是监控系统，必须有采集/告警/展示；MCP 子进程未接入。
+
+#### 33. 如果让你重做，会改什么？
+
+按优先级：① 让 `eval_agent.py` 跑出全量并校准 sufficiency（当前受 402）；② 多 worker/Postgres checkpointer + 过期清理；③ MCP 拆独立 HTTP 服务并接入指标/追踪；④ 评估外部效度（独立 judge/人工留出集/多轮扩充）；⑤ 检索质量（父子文档/chunk 参数/recall_k 实验）；⑥ 工程门禁扩大（mypy 覆盖 api_agent/脚本/测试、传递依赖哈希锁、Docker Smoke 进 CI runner）；⑦ 产品安全收尾（引用语义核验、/metrics /demo 生产隔离、Grafana 密码、反馈自动回流、前端 E2E）；⑧ 用 uv/lock 管理依赖（当前已锁直接依赖）。
+
+---
+
+## 十二、项目数据速查
+
+| 项 | 值 |
+|---|---|
+| 知识库 | 98 篇 / 617 chunk（langchain 12、notes 15、notes_interview 25、readme 13、stories 33） |
+| 测试集 | v3 267 条（89 篇，多金标）；多轮集 40 条 |
+| 向量模型 | bge-small-zh-v1.5（512 维，192MB）；Reranker bge-reranker-base（278M，约 1.1GB） |
+| 检索参数 | `RAG_RECALL_K=20`、`RAG_FINAL_K=5`、RRF k=60 / 0.7 / 0.3、`RAG_RERANK_MAX_LENGTH=512`、`RAG_RERANK_CONCURRENCY=1`、`RAG_RETRIEVAL_CACHE_SIZE=256` |
+| 门控 | `MAX_DISTANCE=0.96`、`RAG_MIN_RERANK_SCORE=0.45`、空检索固定拒答、充分性检查 `ENABLE_SUFFICIENCY_CHECK=0`（默认关） |
+| 检索结果（v3） | source strict 74.5% / source relaxed 74.9% / chunk any 65.5% / chunk all 61.0% / candidate@20 77.9% / precision 0.141 / MRR 0.494 / nDCG@5 0.516 / diversity 3.55 |
+| 端到端 | 80 正+20 负：60 作答、20 拒答（12 空检索）；faithfulness 100%、relevance 100%、负样本拒答 100% |
+| 多轮 | raw 37.5% → 改写 85.0%（40 条，配对 +47.5%，p<0.001） |
+| 阈值标定 | 第一级 100 正+45 负（easy FPR 4%、hard 95%）；第二级 267 正+45 负（接受 90.3%、easy 0%、hard 10%、combined 4.4%） |
+| 护栏 | `recursion_limit=10`、`max_tokens=2000`、`MAX_MESSAGE_CHARS=8000`、历史 20 触发摘要/保留 10 |
+| 限流 | `RATE_LIMIT_PER_MINUTE=20` 按租户，Lua 原子固定窗口 60s，fail-open，429 Retry-After |
+| 存储 | AsyncSqliteSaver `./data/checkpoints.db`；MySQL conversations/feedback（aiomysql pool=5）；Redis 限流 |
+| 接口 | GET `/` `/healthz` `/readyz` `/metrics` `/demo` `/history`；POST `/chat` `/chat/stream` `/feedback` |
+| SSE | 具名事件 `token/tool/citations/error/done`；`citations` items cited + invalid_refs |
+| 测试 / 门禁 | 121 单元 + 4 集成 = 125；ruff；mypy 8 模块；CI；Docker Smoke（待真实 Docker 验证） |
+| 镜像 | 2.42 GB；非 root uid 10001；HEALTHCHECK；DB/Redis 绑 127.0.0.1 |
+| 观测 | JSON 日志；`/metrics` prometheus_client（multiproc 支持）；Prometheus/Grafana/Jaeger overlay；OTel 默认关 |
+| 最新提交 | `563ac0e`（仓库清理 `58acf52` + 文档同步；本地 CLAUDE/INTERVIEW_DRILL 不入库） |
+
+---
+
+## 十三、可演示操作
+
+```bash
+# 本地基础依赖
+docker compose -f docker-compose.db.yml up -d
+cd rag_api && uvicorn api_agent:app --reload
+# 演示页：http://127.0.0.1:8000/demo  |  文档：/docs
+
+# 鉴权：不带 token 401 / 错误 token 403 / 正确 200
+curl -s -X POST http://127.0.0.1:8000/chat \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"message":"MMR 是什么？","thread_id":"demo-1"}'
+
+# SSE 具名事件流
+curl -N -X POST http://127.0.0.1:8000/chat/stream \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"message":"MMR 是什么？","thread_id":"demo-1"}'
+
+# 多轮改写：第二轮用代词
+curl -s -X POST http://127.0.0.1:8000/chat ... -d '{"message":"那它和普通相似度有什么区别？","thread_id":"demo-1"}'
+
+# 历史与反馈
+curl -s "http://127.0.0.1:8000/history?thread_id=demo-1" -H "Authorization: Bearer $API_KEY"
+curl -s -X POST http://127.0.0.1:8000/feedback \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"thread_id":"demo-1","rating":"down","question":"...","answer":"...","comment":"..."}'
+
+# 探针 / 指标 / 演示页
+curl -s http://127.0.0.1:8000/healthz
+curl -s http://127.0.0.1:8000/readyz
+curl -s http://127.0.0.1:8000/metrics | head
+
+# 限流演示：连打 21 次，前 20 次 200，第 21 次 429（带 Retry-After）
+# 降级演示：问"今天天气怎么样？" → 空检索 → 固定拒答
+# 持久化演示：问一轮 → docker compose down → up -d → 用代词追问仍能理解
+
+# 评估与基准（注意 API 余额/耗时）
+python eval/eval_retrieval.py --test-set eval/test_set_v3_gold.json --k 5 --bootstrap 2000 --json eval/output/retrieval_v3.json
+python eval/rerank_experiment.py --workers 4 --output eval/output/rerank_experiment_v3.json
+python eval/analyze_rerank.py --experiment eval/output/rerank_experiment_v3.json --threshold 0.45 --output eval/output/rerank_analysis_v3.json
+python eval/calibrate_distance.py --positives eval/test_set_v3_gold.json --negatives eval/negatives.json eval/negatives_hard.json --output eval/output/calibration_v3.json
+python eval/eval_e2e.py --test-set eval/test_set_v3_gold.json --negatives eval/negatives.json eval/negatives_hard.json --answerable 80 --negative 20 --seed 42 --concurrency 3
+python eval/eval_multiturn.py --test-set eval/multiturn_test_set_v1.json --jsonl eval/output/multiturn_v1.jsonl --summary eval/output/multiturn_v1_summary.json
+python eval/benchmark_rerank.py --sample 6 --output eval/output/rerank_benchmark_v1.json
+
+# 反馈 bad case 导出
+python scripts/export_feedback_badcases.py --rating down --limit 100 --output eval/output/feedback_badcases.jsonl
+
+# 测试 / 静态检查 / Docker 冒烟
+python -m pytest -m "not integration" -q
+python -m pytest -m integration -q
+ruff check . && mypy
+docker compose -f docker-compose.yml config -q
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
+python scripts/docker_smoke.py --skip-build --skip-stack
+```
+
+---
+
+## 十四、RAG 延伸知识点
+
+### 向量检索与距离
+
+- embedding 把文本映射为高维向量（bge-small-zh-v1.5 为 512 维），语义相近方向接近。
+- 归一化后 `||v||=||u||=1`，有 `||v-u||² = 2 - 2(v·u) = 2 - 2cos`，因此 **L2 距离与余弦单调对应**，可用 L2 排序；`MAX_DISTANCE=0.96` 是 L2 距离口径。FAISS 用 `IndexFlatL2` 暴力精确搜索，617 条规模毫秒级，百万级才需要 IVF/HNSW。
+- bge 模型 query 侧是否加指令前缀是可优化点；当前 query/doc 都未加，应诚实说明。
+
+### 向量库 / Embedding / Rerank 选型
+
+| 向量库 | 定位 |
+|---|---|
+| InMemoryVectorStore | 内存，重启丢，适合测试 |
+| FAISS | 索引库，快/轻量，需手动持久化（本项目选它） |
+| Chroma | 向量数据库，自动持久化、元数据过滤 |
+| Milvus / pgvector | 分布式亿级 / PG 扩展复用 |
+
+| Embedding | 维度 | 特点 |
+|---|---|---|
+| bge-small-zh-v1.5 | 512 | 轻量中文好（本项目） |
+| bge-base-zh-v1.5 / large | 768 / 1024 | 更准更慢更大 |
+| text-embedding-3-small | 1536 | OpenAI 付费 |
+
+| Rerank | 参数/大小 | 特点 |
+|---|---|---|
+| bge-reranker-base | 278M / 1.1GB | 本项目，中英双语，CPU 1.4~7s/20 候选 |
+| bge-reranker-large | 560M / 2.2GB | 更准更慢 |
+| bge-reranker-v2-m3 | 568M / 2.3GB | 多语言新版 |
+| Cohere Rerank | 闭源 API | 需付费 |
+
+### 双塔 vs 交叉编码器
+
+- 双塔：query/doc 独立编码，可预计算，快但粗，用于大规模召回。
+- 交叉编码器：`(query, doc)` 拼一起过模型，token 级交互，准但没法预计算，用于小规模精排。
+- 两阶段：粗排 Top-20 → 精排 Top-5；`final_k` 是召回/上下文成本取舍。
+
+### 混合检索 / RRF / MMR / 切分
+
+- BM25：TF-IDF 改进，关键词匹配强；中文需 jieba 分词。
+- RRF 用排名融合，规避量纲不同；加权版本让更可靠路权重更高；加权实验说明等权不总是更好。
+- MMR 是 chunk 级多样性，不保证来源不同；按来源去重需要额外逻辑（`diverse_by_source`）。
+- 切分策略：固定长度 / 递归字符（本项目 300/50 + 中英文分隔符）/ 语义切分 / 按 Markdown 结构切；太大混合主题 embedding 被平均，太小语义不完整。
+- 评估指标：召回/精确/MRR/nDCG/多样性 + 随机基线 + 置信区间 + 端到端 faithfulness/relevance；阈值指标用 FPR/FDR；`1 - precision` 不是幻觉率。
+
+### 工程化速查
+
+- SSE 帧以空行结束，客户端要按帧缓冲并处理 UTF-8 多字节；事件协议升级是破坏性变更。
+- asyncio：同步 I/O 必须移出事件循环；Redis/MySQL 用原生异步客户端 + 连接池；取消/断连时不要在 finally yield。
+- Redis 原子性：多条命令组合需 Lua/事务；限流 fail-open、鉴权 fail-closed。
+- 依赖/构建：CPU torch 省 90% 下载；wheel 平台相关；Docker 数据位置不要占 C 盘；dev volume vs 生产 COPY。
+- 可测试性：import 时执行是设计缺陷；纯函数抽离便于单测；集成 marker 隔离重依赖；CI 是回归门禁。
+- 文档即数据：`docs/` 语料与索引指纹强绑定，改文档必须重建索引并重跑评估。
+
+---
+
+## 十五、踩坑索引、迭代时间线与后续路线
+
+### 15.1 踩坑索引（详细故事见 `LESSONS_LEARNED.md`，工程细节见 `P0_OPTIMIZATION_NOTES.md`）
+
+| 类别 | 相关记录 |
+|---|---|
+| 模型 API / 依赖 / 网络 | LESSONS 故事 1–3 |
+| 异步编程 / 生命周期 | LESSONS 4–5；P0 #1–3 |
+| 流式输出 / 协议 | LESSONS 6；P0 #1；P3/P5 SSE 章节 |
+| Docker / 磁盘 / 构建 | LESSONS 7、21–27、33；P6 配置/部署硬化 |
+| MCP 协议 / session 性能 / 重连 | LESSONS 8；故事 26；性能故事；P0 #4 |
+| 检索算法（RRF/MMR/Rerank/门控） | LESSONS 9–10、29–31；P0 P2 章节 |
+| 评估可信度 / 测试集 / 语料 | LESSONS 15、28–31；P0 P2/P3/P4 |
+| 记忆 / checkpointer / 摘要 | LESSONS 12–13、16–17；P0 #8 |
+| 安全（错误泄漏/鉴权/越权/密钥） | LESSONS 18、32；P0 #5、#7 |
+| 缓存演进 | LESSONS 19；P1 精确 query LRU 缓存 |
+| 限流 | LESSONS 34；P0 #3（Lua 原子 + asyncio） |
+| 配置 / 可观测性 / 门禁 | P0 P6/P7；`monitoring/` |
+| 仓库清理 / 文档冻结 | P0 第十三章 |
+| 依赖/环境/打包 | LESSONS 20、23–25；P6 requirements.lock |
+
+### 15.2 迭代时间线
+
+- **2026-10-08 ~ 10-14**：Docker 部署闭环（2.42GB）、抽公共模块 + 随机基线、两轮阈值标定（1.1→1.0→0.96）、Rerank 精排、扩语料/测试集、notes/07 拆题、API Key 鉴权、开发期 volume、Redis 限流。
+- **2026-10-16 ~ 10-17**：MCP 常驻 session 修复 44s 慢问题；错误泄漏与越权修复；pytest/CI 起步；v3 267 条 + 617 chunk + 多金标 + source/chunk 双粒度 + 端到端 judge（旧口径 source 69.3% / chunk 59.9%）。
+- **P0 稳定性**：真 SSE 流式、异步 Redis/MySQL、Lua 限流、MCP 断线重建、生产 fail-closed key、输入边界、`/history` 稳定排序、摘要窗口。
+- **P1 性能/架构**：精确 query LRU 缓存、Rerank 并发上限、懒加载双检锁、`RAG_FINAL_K` 可配、index manifest、`/healthz` `/readyz`、`X-Request-ID`。
+- **P2 可答性门控**：`final_k` 3→5；reranker 分数门控 0.45；重跑检索/端到端（当前数字：chunk any 65.5%、hard FPR 95%→10%、候选@20 77.9%）。
+- **P3 Agent 拒答 + 多轮改写**：`AnswerabilityMiddleware`、`resolve_query`、40 条多轮集（37.5%→85.0%）。
+- **P4 回答层充分性 + Agent 评估脚本**：`rag_core/sufficiency.py`、`eval_agent.py`（默认关、402 阻塞）；MCP 输出 `[source#chunk_id]`。
+- **P5 产品化**：SSE 具名事件 + 引用校验 + `/feedback` + `/demo` + `client.html`；aiomysql 连接池；Reranker 基准负结果。
+- **P6 硬化 + 可观测性**：pydantic-settings、CORS 白名单、非 root/HEALTHCHECK/端口收敛、requirements.lock、JSON 日志 + `/metrics`、反馈导出。
+- **P7 观测闭环 + 门禁**：prometheus_client 多进程、Prometheus/Grafana/Jaeger、OTel 可选追踪、mypy、Docker Smoke workflow。
+- **2026-12-18 仓库清理与文档同步**：`58acf52` 删除早期学习/临时脚本并清理配置；`563ac0e` 记录清理并同步 README；`PROJECT_NOTES.md` / `LESSONS_LEARNED.md` / `INTERVIEW_DRILL.md` 对齐 P0–P7（根目录笔记，不进 `docs/` 语料，索引不动）。
+- **GitHub**：https://github.com/wzy106/rag-agent-service
+
+### 15.3 剩余路线（与 `P0_OPTIMIZATION_NOTES.md` 第十四章一致）
+
+1. API 余额恢复后补跑 `eval_agent.py`（60 条 + `--sufficiency`/`--no-rewrite` 消融），校准充分性 prompt 再决定是否开启。
+2. MCP 独立 HTTP 服务，补超时/重试/熔断，并接入主进程监控/trace。
+3. Postgres checkpointer 支持多 worker；过期 thread/checkpoint 清理。
+4. 工程门禁补全：全量传递依赖哈希 lock；mypy 扩到 `api_agent.py`/脚本/测试；Docker Smoke 在真实 daemon/CI 跑通。
+5. 检索质量：父子文档/chunk 参数/`recall_k=30`；残余 hard 负样本校准。
+6. 评估可信度：独立 judge、人工留出集、多轮集扩充。
+7. 产品闭环：反馈 JSONL 人工复核后自动并入评估集；引用语义核验；前端 Playwright 冒烟。
+8. 安全/部署：密钥管理/TLS/反代、Grafana 默认密码、告警阈值调优。
