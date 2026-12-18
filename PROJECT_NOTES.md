@@ -8,7 +8,7 @@
 > - `README.md`：对外说明（接口、环境变量、复现命令、已知不足）。
 > - `CLAUDE.md`：本地 AI 协作约定（不入库）；`docs/` 是冻结的 RAG 语料（98 篇，与 `faiss_index` 指纹绑定，不要随手改）。
 >
-> 最后更新：2026-12-18（同步 P0–P7 + 仓库清理；当前评估口径为 `final_k=5` + 两级门控，267 条 v3 测试集；最新提交 `563ac0e`）。
+> 最后更新：2026-12-18（同步 P0–P7 + 仓库清理；当前评估口径为 `final_k=5` + 两级门控，267 条 v3 测试集；笔记同步基线提交 `b103dd0`，后续修订见 `git log`）。
 
 ---
 
@@ -759,7 +759,7 @@ MCP 每次工具调用 35~44s。读 `langchain_mcp_adapters` 源码发现 `clien
 | 测试 / 门禁 | 121 单元 + 4 集成 = 125；ruff；mypy 8 模块；CI；Docker Smoke（待真实 Docker 验证） |
 | 镜像 | 2.42 GB；非 root uid 10001；HEALTHCHECK；DB/Redis 绑 127.0.0.1 |
 | 观测 | JSON 日志；`/metrics` prometheus_client（multiproc 支持）；Prometheus/Grafana/Jaeger overlay；OTel 默认关 |
-| 最新提交 | `563ac0e`（仓库清理 `58acf52` + 文档同步；本地 CLAUDE/INTERVIEW_DRILL 不入库） |
+| 笔记同步提交 | `b103dd0`（后续修订见 `git log`；仓库清理 `58acf52` / 文档同步 `563ac0e`；本地 CLAUDE/INTERVIEW_DRILL 不入库） |
 
 ---
 
@@ -910,7 +910,7 @@ python scripts/docker_smoke.py --skip-build --skip-stack
 - **P5 产品化**：SSE 具名事件 + 引用校验 + `/feedback` + `/demo` + `client.html`；aiomysql 连接池；Reranker 基准负结果。
 - **P6 硬化 + 可观测性**：pydantic-settings、CORS 白名单、非 root/HEALTHCHECK/端口收敛、requirements.lock、JSON 日志 + `/metrics`、反馈导出。
 - **P7 观测闭环 + 门禁**：prometheus_client 多进程、Prometheus/Grafana/Jaeger、OTel 可选追踪、mypy、Docker Smoke workflow。
-- **2026-12-18 仓库清理与文档同步**：`58acf52` 删除早期学习/临时脚本并清理配置；`563ac0e` 记录清理并同步 README；`PROJECT_NOTES.md` / `LESSONS_LEARNED.md` / `INTERVIEW_DRILL.md` 对齐 P0–P7（根目录笔记，不进 `docs/` 语料，索引不动）。
+- **2026-12-18 仓库清理与文档同步**：`58acf52` 删除早期学习/临时脚本并清理配置；`563ac0e` 记录清理并同步 README；`b103dd0` 将 `PROJECT_NOTES.md` / `LESSONS_LEARNED.md` / `P0_OPTIMIZATION_NOTES.md` 对齐 P0–P7（`INTERVIEW_DRILL.md` 与 `CLAUDE.md` 仅本地更新，不入库；根目录笔记不进 `docs/` 语料，索引不动）。
 - **GitHub**：https://github.com/wzy106/rag-agent-service
 
 ### 15.3 剩余路线（与 `P0_OPTIMIZATION_NOTES.md` 第十四章一致）
