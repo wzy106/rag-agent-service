@@ -9,6 +9,7 @@ import aiomysql
 import pymysql
 from redis import asyncio as aioredis
 from redis.exceptions import RedisError
+from dataclasses import replace
 from typing import Annotated, Any, Literal
 from datetime import timedelta
 from pathlib import Path
@@ -21,7 +22,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, ModelResponse, SummarizationMiddleware, hook_config
 from langchain_openai import ChatOpenAI
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.tools import load_mcp_tools
@@ -72,6 +73,11 @@ SUFFICIENCY_TIMEOUT = settings.sufficiency_timeout
 REFUSAL_TEXT = "根据现有资料无法回答。"
 EMPTY_RETRIEVAL_MARKER = "知识库中没有找到相关信息"
 LOOP_GUARD_TEXT = "检索步骤过多，已停止继续调用工具。请缩小问题范围或换一种问法后重试。"
+GUARD_FINAL_INSTRUCTION = (
+    "系统提示：已达到单轮工具调用次数上限，已停止执行新的工具调用。"
+    "请严格基于上面已经检索到的资料直接回答用户问题；"
+    "如果资料不足以回答，只回复“根据现有资料无法回答。”。不要再请求调用任何工具。"
+)
 SYSTEM_PROMPT = (
     "你是一个知识助手，回答问题时优先调用 search_knowledge 工具查询知识库。\n"
     "规则：\n"
@@ -477,13 +483,15 @@ class AnswerabilityMiddleware(AgentMiddleware):
 
 
 class ToolRoundGuardMiddleware(AgentMiddleware):
-    """单轮工具调用轮次护栏：超过上限就替换模型响应并停止继续调用工具。
+    """单轮工具调用轮次护栏：超过上限后禁止再调工具，尝试用已有资料作答或收束。
 
     通过 wrap_model_call 包在模型节点内部（不新增图节点，避免挤占
     recursion_limit 步数预算）。只统计最后一条 human 之后「带 tool_calls 的
-    AI 消息」轮数：如果模型准备发起第 max_rounds+1 轮工具调用，就把本次响应
-    替换成 AIMessage(LOOP_GUARD_TEXT)（无 tool_calls → 图自然结束），不再执行
-    工具，也不会撞上 GraphRecursionError。历史轮次的工具调用不累计。
+    AI 消息」轮数：如果模型准备发起第 max_rounds+1 轮工具调用，就不再执行这批
+    工具，而是在同一个模型节点里用 tools=[] + 追加收束指令再调一次模型，
+    让它仅基于已检索到的资料回答（或按 system prompt 拒答）。
+    如果这次收束调用失败/为空/仍输出 tool_calls，则回退固定 LOOP_GUARD_TEXT。
+    历史轮次的工具调用不累计。
     """
 
     def __init__(self, max_rounds: int = 2):
@@ -506,32 +514,82 @@ class ToolRoundGuardMiddleware(AgentMiddleware):
             and (getattr(msg, "tool_calls", None) or [])
         )
 
-    def _maybe_guard(self, request, response):
+    def _needs_guard(self, request, response) -> bool:
         result = getattr(response, "result", None) or []
         if not result:
-            return response
+            return False
         last = result[-1]
         if not (getattr(last, "tool_calls", None) or []):
-            return response
+            return False
         prior_rounds = self._tool_rounds_after_last_human(
             getattr(request, "messages", []) or []
         )
-        if prior_rounds < self.max_rounds:
-            return response
+        return prior_rounds >= self.max_rounds
+
+    @staticmethod
+    def _guard_request(request):
+        messages = [*getattr(request, "messages", []), HumanMessage(content=GUARD_FINAL_INSTRUCTION)]
+        # 清空 tools + tool_choice=None：绑定时不挂工具，模型无法再发起工具调用
+        return replace(request, messages=messages, tools=[], tool_choice=None)
+
+    @staticmethod
+    def _guard_answer(response) -> str:
+        result = getattr(response, "result", None) or []
+        if not result:
+            return ""
+        last = result[-1]
+        if getattr(last, "tool_calls", None):
+            return ""
+        return content_to_text(getattr(last, "content", "")).strip()
+
+    def _finalize_guard(self, response) -> ModelResponse:
+        text = self._guard_answer(response)
+        if text:
+            METRICS.inc("rag_tool_round_guard_answered_total")
+            return ModelResponse(
+                result=[AIMessage(content=text)],
+                structured_response=getattr(response, "structured_response", None),
+            )
+        METRICS.inc("rag_tool_round_guard_fallback_total")
+        return ModelResponse(result=[AIMessage(content=LOOP_GUARD_TEXT)])
+
+    def _mark_guard(self) -> None:
         METRICS.inc("rag_tool_round_limit_total")
         print(
-            f"[护栏] 单轮工具调用超过 {self.max_rounds} 轮，停止继续检索并收束回答"
+            f"[护栏] 单轮工具调用超过 {self.max_rounds} 轮，停止调用工具并用已有资料收束回答"
         )
-        return ModelResponse(
-            result=[AIMessage(content=LOOP_GUARD_TEXT)],
-            structured_response=getattr(response, "structured_response", None),
-        )
+
+    def _guard_sync(self, request, handler) -> ModelResponse:
+        self._mark_guard()
+        try:
+            resp = handler(self._guard_request(request))
+        except Exception as e:  # noqa: BLE001
+            print(f"[护栏] 收束调用失败，使用固定提示：{type(e).__name__}: {str(e)[:200]}")
+            METRICS.inc("rag_tool_round_guard_fallback_total")
+            return ModelResponse(result=[AIMessage(content=LOOP_GUARD_TEXT)])
+        return self._finalize_guard(resp)
+
+    async def _guard_async(self, request, handler) -> ModelResponse:
+        self._mark_guard()
+        try:
+            resp = await handler(self._guard_request(request))
+        except Exception as e:  # noqa: BLE001
+            print(f"[护栏] 收束调用失败，使用固定提示：{type(e).__name__}: {str(e)[:200]}")
+            METRICS.inc("rag_tool_round_guard_fallback_total")
+            return ModelResponse(result=[AIMessage(content=LOOP_GUARD_TEXT)])
+        return self._finalize_guard(resp)
 
     def wrap_model_call(self, request, handler):
-        return self._maybe_guard(request, handler(request))
+        response = handler(request)
+        if not self._needs_guard(request, response):
+            return response
+        return self._guard_sync(request, handler)
 
     async def awrap_model_call(self, request, handler):
-        return self._maybe_guard(request, await handler(request))
+        response = await handler(request)
+        if not self._needs_guard(request, response):
+            return response
+        return await self._guard_async(request, handler)
 
 def _state_messages(state) -> list:
     values = getattr(state, "values", state)

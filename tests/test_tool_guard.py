@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from langchain.agents import create_agent
+from langchain.agents.middleware import ModelRequest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -51,21 +52,47 @@ def test_tool_round_guard_triggers_when_tool_call_round_exceeds_limit():
     mw = m.ToolRoundGuardMiddleware(max_rounds=2)
 
     def request(messages):
-        return SimpleNamespace(messages=messages)
+        return ModelRequest(model=object(), messages=messages, tools=[{"name": "search_knowledge", "description": "d", "parameters": {}}])
 
     def tool_response():
         return m.ModelResponse(result=[_ai_with_tools("call_next")])
 
-    # 前两轮工具调用允许，第三轮工具调用被替换为普通 AI 文本
     msgs = [SimpleNamespace(type="human", content="MMR 是什么？")]
-    assert mw.wrap_model_call(request(msgs), lambda r: tool_response()) is not None
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if not req.tools:  # 护栏收束调用：禁止工具
+            assert any("禁止" in str(getattr(x, "content", "")) or "不要再请求调用任何工具" in str(getattr(x, "content", "")) for x in req.messages)
+            return m.ModelResponse(result=[AIMessage(content="基于已有资料的回答")])
+        return tool_response()
+
+    # 前两轮工具调用允许
+    assert mw.wrap_model_call(request(msgs), handler).result[0].content != "基于已有资料的回答"
     msgs += [_ai_with_tools("call_1"), _ai_with_tools("call_2")]
-    wrapped = mw.wrap_model_call(request(msgs), lambda r: tool_response())
-    assert wrapped.result[0].content == m.LOOP_GUARD_TEXT
+    wrapped = mw.wrap_model_call(request(msgs), handler)
+    assert wrapped.result[0].content == "基于已有资料的回答"
     assert not wrapped.result[0].tool_calls
+    assert len(calls) == 3  # 首次 + 触发轮的模型调用 + tools=[] 的收束调用
+    assert sum(1 for req in calls if not req.tools) == 1
     # 最终回答（无 tool_calls）即使在轮次用满时也照常放行
     final = m.ModelResponse(result=[AIMessage(content="最终答案")])
     assert mw.wrap_model_call(request(msgs), lambda r: final) is final
+
+
+def test_tool_round_guard_falls_back_when_converge_call_fails():
+    mw = m.ToolRoundGuardMiddleware(max_rounds=1)
+    msgs = [SimpleNamespace(type="human", content="MMR 是什么？"), _ai_with_tools("call_1")]
+
+    def handler(req):
+        if not req.tools:
+            raise RuntimeError("guard converge failed")
+        return m.ModelResponse(result=[_ai_with_tools("call_next")])
+
+    req = ModelRequest(model=object(), messages=msgs, tools=[{"name": "search_knowledge", "description": "d", "parameters": {}}])
+    wrapped = mw.wrap_model_call(req, handler)
+    assert wrapped.result[0].content == m.LOOP_GUARD_TEXT
+    assert "rag_tool_round_guard_fallback_total" in m.METRICS.render()
 
 
 def test_tool_round_guard_ignores_previous_turns():
@@ -129,7 +156,8 @@ def test_graph_stops_model_loop_with_guard():
         config={"recursion_limit": 10},
     )
     # 允许 2 轮工具调用，第 3 轮在 after_model 被拦下（不再执行工具）
-    assert model.calls == 3
+    # 第 3 次触发护栏 → 再用 tools=[] 收束调一次；脚本模型仍吐 tool_calls → 回退固定提示
+    assert model.calls == 4
     assert result["messages"][-1].content == m.LOOP_GUARD_TEXT
 
 
@@ -216,7 +244,7 @@ def test_graph_async_guard_works_with_ainvoke():
         return res, model.calls
 
     res, calls = asyncio.run(scenario())
-    assert calls == 2
+    assert calls == 3
     assert res["messages"][-1].content == m.LOOP_GUARD_TEXT
 
 
@@ -271,3 +299,49 @@ def test_full_middleware_stack_two_rounds_fits_default_recursion_limit():
     )
     assert result["messages"][-1].content == "最终答案"
     assert model.calls == 3
+
+
+class _GuardRecoverModel(BaseChatModel):
+    """前 2 次返回 tool_calls，第 3 次（护栏收束调用）返回最终答案。"""
+
+    calls: int = 0
+
+    @property
+    def _llm_type(self):
+        return "guard-recover"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        if self.calls <= 2:
+            msg = AIMessage(content="", tool_calls=[_tool_call(f"call_{self.calls}")])
+        else:
+            msg = AIMessage(content="基于已有资料的回答")
+        return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        return self._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def test_graph_guard_recovers_with_context_answer():
+    search = StructuredTool.from_function(
+        func=lambda query: "[docs/a.md#0123456789abcdef]\nMMR 资料",
+        name="search_knowledge",
+        description="search knowledge",
+    )
+    model = _GuardRecoverModel()
+    agent = create_agent(
+        model,
+        tools=[search],
+        middleware=[m.ToolRoundGuardMiddleware(max_rounds=1)],
+        system_prompt="system",
+    )
+    result = agent.invoke(
+        {"messages": [{"role": "user", "content": "MMR 是什么？"}]},
+        config={"recursion_limit": 10},
+    )
+    assert model.calls == 3               # 1 轮工具 + 护栏收束调用
+    assert result["messages"][-1].content == "基于已有资料的回答"
+    assert "rag_tool_round_guard_answered_total" in m.METRICS.render()

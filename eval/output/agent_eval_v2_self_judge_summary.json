@@ -33,18 +33,18 @@
       "wilson_high": 1.0
     },
     "faithful": {
-      "hits": 19,
+      "hits": 20,
       "n": 20,
-      "value": 0.95,
-      "wilson_low": 0.7638641064874331,
-      "wilson_high": 0.9911187805671268
+      "value": 1.0,
+      "wilson_low": 0.8388698745050667,
+      "wilson_high": 1.0
     },
     "relevant": {
-      "hits": 19,
+      "hits": 20,
       "n": 20,
-      "value": 0.95,
-      "wilson_low": 0.7638641064874331,
-      "wilson_high": 0.9911187805671268
+      "value": 1.0,
+      "wilson_low": 0.8388698745050667,
+      "wilson_high": 1.0
     },
     "errors": 0
   },
@@ -175,8 +175,8 @@
       },
       "faithful": {
         "n": 60,
-        "agree": 56,
-        "rate": 0.9333333333333333
+        "agree": 58,
+        "rate": 0.9666666666666667
       },
       "relevant": {
         "n": 60,
@@ -195,5 +195,5 @@
       "rate": 1.0
     }
   },
-  "elapsed_seconds": 25.0
+  "elapsed_seconds": 25.9
 }

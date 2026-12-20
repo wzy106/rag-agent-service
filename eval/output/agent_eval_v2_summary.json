@@ -51,11 +51,11 @@
       "wilson_high": 0.9721341060158468
     },
     "relevant": {
-      "hits": 19,
+      "hits": 20,
       "n": 20,
-      "value": 0.95,
-      "wilson_low": 0.7638641064874331,
-      "wilson_high": 0.9911187805671268
+      "value": 1.0,
+      "wilson_low": 0.8388698745050667,
+      "wilson_high": 1.0
     },
     "errors": 0
   },
@@ -168,16 +168,16 @@
       "wilson_high": 1.0
     },
     "faithful": {
-      "hits": 9,
+      "hits": 10,
       "n": 10,
-      "value": 0.9,
-      "wilson_low": 0.5958436145024278,
-      "wilson_high": 0.9821242504842788
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
     },
     "errors": 0
   },
   "latency_ms": {
-    "mean": 10704.29265499115,
-    "max": 37427.93416976929
+    "mean": 17973.089996973675,
+    "max": 48173.66933822632
   }
 }
