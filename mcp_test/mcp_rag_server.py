@@ -36,7 +36,7 @@ embedding = LocalEmbeddings(DEFAULT_MODEL)
 # ===== 加载或构建 FAISS 索引 =====
 docs_dir = _PROJECT_ROOT / "docs"
 vectorstore = ensure_index(DEFAULT_INDEX_DIR, docs_dir, embedding)
-print(f"[RAG Server] 索引就绪（{len(vectorstore.docstore._dict)} chunk）", file=sys.stderr)
+print(f"[RAG Server] 索引就绪（{len(vectorstore.index_to_docstore_id)} chunk）", file=sys.stderr)
 
 
 # ===== 构建 BM25 索引 =====

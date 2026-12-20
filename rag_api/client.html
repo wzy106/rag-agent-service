@@ -20,6 +20,8 @@
     .citations { margin-top: 10px; }
     .citation { font-size: 13px; padding: 4px 8px; margin: 4px 0; background: #f6f8fa; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
     .feedback { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    /* 作者样式 .feedback{display:flex} 会覆盖浏览器默认的 [hidden]{display:none}，需显式声明 */
+    .feedback[hidden] { display: none; }
     .muted { color: #57606a; font-size: 13px; }
     .history { margin-top: 8px; font-size: 13px; white-space: pre-wrap; }
     .history-turn { padding: 6px 0; border-bottom: 1px dashed #eaeef2; }

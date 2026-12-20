@@ -1,5 +1,7 @@
 """可观测性（指标/JSON 日志）、CORS、配置校验、引用校验与反馈导出测试。"""
+import asyncio
 import json
+import threading
 
 import pytest
 from pydantic import ValidationError
@@ -32,6 +34,25 @@ def test_metrics_registry_renders_counter_and_histogram():
     assert "demo_latency_seconds_sum 2.03" in text
 
 
+def test_metrics_registry_is_thread_safe():
+    reg = MetricsRegistry()
+
+    def worker():
+        for _ in range(50):
+            reg.inc("thread_counter_total", label="x")
+            reg.observe("thread_latency_seconds", 0.01)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    text = reg.render()
+    assert 'thread_counter_total{label="x"} 400' in text
+    assert "thread_latency_seconds_count 400" in text
+
+
 def test_metrics_endpoint_exposes_request_and_chat_counters(api, client):
     client.post("/chat", json={"message": "hi", "thread_id": "t1"}, headers=ALICE)
     r = client.get("/metrics")
@@ -40,6 +61,54 @@ def test_metrics_endpoint_exposes_request_and_chat_counters(api, client):
     assert "rag_http_requests_total" in r.text
     assert "rag_http_request_duration_seconds_bucket" in r.text
     assert 'rag_chat_requests_total{channel="json"}' in r.text
+    assert 'rag_http_requests_total{method="POST",path="/chat",status="200"}' in r.text
+
+
+def test_unknown_paths_aggregate_to_unmatched_label(client):
+    client.get("/no-such-route/111")
+    client.get("/no-such-route/222")
+    r = client.get("/metrics")
+    assert 'path="<unmatched>"' in r.text
+    assert "/no-such-route/111" not in r.text
+    assert "/no-such-route/222" not in r.text
+
+
+def test_unhandled_exception_is_recorded_as_500(api):
+    module, _ = api
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "DELETE",
+        "scheme": "http",
+        "path": "/__boom_unique__",
+        "raw_path": b"/__boom_unique__",
+        "query_string": b"",
+        "headers": [],
+        "server": ("testserver", 80),
+        "client": ("testclient", 50000),
+        "root_path": "",
+    }
+
+    async def failing_call_next(_request):
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(module.request_context(Request(scope), failing_call_next))
+
+    text = module.METRICS.render()
+    assert 'rag_http_requests_total{method="DELETE",path="<unmatched>",status="500"}' in text
+
+
+def test_metrics_token_protects_endpoint(api, client, monkeypatch):
+    module, _ = api
+    monkeypatch.setattr(module, "METRICS_TOKEN", "metrics-secret")
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    ok = client.get("/metrics", headers={"Authorization": "Bearer metrics-secret"})
+    assert ok.status_code == 200
+    assert "metrics-secret" not in ok.text
 
 
 # ---------- 结构化日志 ----------

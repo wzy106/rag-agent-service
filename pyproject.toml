@@ -31,12 +31,18 @@ ignore_missing_imports = true
 explicit_package_bases = true
 namespace_packages = true
 files = [
+    "rag_api/api_agent.py",
+    "rag_api/settings.py",
+    "rag_core/chunking.py",
     "rag_core/citations.py",
+    "rag_core/eval_metrics.py",
     "rag_core/feedback_export.py",
+    "rag_core/ingestion.py",
     "rag_core/logging_utils.py",
     "rag_core/metrics.py",
     "rag_core/query_rewrite.py",
+    "rag_core/search.py",
     "rag_core/sufficiency.py",
     "rag_core/tracing.py",
-    "rag_api/settings.py",
+    "mcp_test/mcp_rag_server.py",
 ]

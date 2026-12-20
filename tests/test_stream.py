@@ -301,6 +301,13 @@ def test_demo_page_served(client):
     assert "/feedback" in r.text
 
 
+def test_demo_page_feedback_panel_hidden_rule(client):
+    # .feedback{display:flex} 会覆盖浏览器默认的 [hidden]{display:none}，必须有显式规则
+    r = client.get("/demo")
+    assert ".feedback[hidden]" in r.text
+    assert "display: none;" in r.text
+
+
 def test_sse_headers_disable_proxy_buffering(api, client):
     module, _ = api
     module.agent = _ScriptedAgent(chunks=[_Chunk("hi")])
@@ -387,3 +394,131 @@ def test_mcp_manager_rebuilds_session_and_retries(monkeypatch):
     assert result == "ok:MMR"
     assert opened_count == 2            # 失败后重建了一次 session
     assert client.opened == 2
+
+
+def test_mcp_manager_single_flight_reconnect_under_concurrency(monkeypatch):
+    client = _FakeClient()
+    opened = {"n": 0}
+
+    async def fake_load(session):
+        opened["n"] += 1
+        return [_FakeMcpTool("search_knowledge", fail=opened["n"] == 1)]
+
+    monkeypatch.setattr(m, "load_mcp_tools", fake_load)
+    manager = m.McpSessionManager(client)
+
+    async def scenario():
+        await manager.start()
+        proxies = manager.as_langchain_tools()
+        return await asyncio.gather(
+            proxies[0].ainvoke({"query": "a"}),
+            proxies[0].ainvoke({"query": "b"}),
+        )
+
+    results = asyncio.run(scenario())
+    assert results == ["ok:a", "ok:b"]
+    assert opened["n"] == 2             # 两个并发失败只触发一次重建
+    assert client.opened == 2
+
+
+def test_mcp_manager_closes_session_when_tool_load_fails(monkeypatch):
+    exited = {"n": 0}
+
+    class _Client:
+        def session(self, name):
+            class _CM:
+                async def __aenter__(self_inner):
+                    return object()
+
+                async def __aexit__(self_inner, *exc):
+                    exited["n"] += 1
+                    return False
+
+            return _CM()
+
+    async def failing_load(session):
+        raise RuntimeError("load tools failed")
+
+    monkeypatch.setattr(m, "load_mcp_tools", failing_load)
+    manager = m.McpSessionManager(_Client())  # type: ignore[arg-type]
+
+    async def scenario():
+        try:
+            await manager.start()
+            raise AssertionError("expected failure")
+        except RuntimeError:
+            pass
+        return manager.ready
+
+    assert asyncio.run(scenario()) is False
+    assert exited["n"] == 1             # 加载失败也要回收已打开的 session/子进程
+
+
+def test_mcp_manager_ping_checks_session(monkeypatch):
+    class _PingSession:
+        def __init__(self, ok):
+            self.ok = ok
+
+        async def send_ping(self):
+            if not self.ok:
+                raise RuntimeError("mcp dead")
+            return object()
+
+    async def fake_load(session):
+        return [_FakeMcpTool("search_knowledge")]
+
+    monkeypatch.setattr(m, "load_mcp_tools", fake_load)
+
+    class _Client:
+        def __init__(self, session):
+            self._session = session
+
+        def session(self, name):
+            session = self._session
+
+            class _CM:
+                async def __aenter__(self_inner):
+                    return session
+
+                async def __aexit__(self_inner, *exc):
+                    return False
+
+            return _CM()
+
+    async def scenario():
+        healthy = m.McpSessionManager(_Client(_PingSession(True)))  # type: ignore[arg-type]
+        dead = m.McpSessionManager(_Client(_PingSession(False)))  # type: ignore[arg-type]
+        await healthy.start()
+        await dead.start()
+        return await healthy.ping(), await dead.ping()
+
+    assert asyncio.run(scenario()) == (True, False)
+
+
+# ---------- MySQL 展示层：启动失败不阻断，首次访问重试建表 ----------
+
+def test_mysql_table_init_retries_after_startup_failure(api, monkeypatch):
+    module, _ = api
+    calls = {"n": 0}
+
+    async def flaky_ensure():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("mysql down")
+
+    monkeypatch.setattr(module, "ensure_table", flaky_ensure)
+    monkeypatch.setattr(module, "_mysql_tables_ready", False)
+
+    async def scenario():
+        try:
+            await module._ensure_mysql_tables()
+            raise AssertionError("expected failure")
+        except RuntimeError:
+            pass
+        assert module._mysql_tables_ready is False
+        await module._ensure_mysql_tables()
+        assert module._mysql_tables_ready is True
+        await module._ensure_mysql_tables()   # 成功后的后续访问不再重复建表
+
+    asyncio.run(scenario())
+    assert calls["n"] == 2

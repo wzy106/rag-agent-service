@@ -30,6 +30,17 @@ def test_parse_sufficiency_output_variants():
     assert parse_sufficiency_output("", default=True) is True
 
 
+def test_parse_sufficiency_output_tolerates_braces_and_spacing():
+    # reason 字符串里出现 } 不能截断 JSON；键与值之间有空格也要能解析
+    assert parse_sufficiency_output(
+        '{"reason": "缺 } 数据 { 片段", "sufficient" : false}', default=True
+    ) is False
+    # JSON 前后有额外说明文字
+    assert parse_sufficiency_output(
+        '结论：{"sufficient": true, "reason": "ok"}（完）', default=False
+    ) is True
+
+
 def test_check_sufficiency_invokes_llm_with_timeout():
     seen = []
 

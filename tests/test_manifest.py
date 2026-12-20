@@ -1,14 +1,28 @@
 """索引 manifest（docs 指纹 + embedding 模型）的单元测试。"""
 from pathlib import Path
 
+from langchain_core.embeddings import Embeddings
+
 from rag_core.ingestion import (
     MANIFEST_FILE,
     build_manifest,
     docs_fingerprint,
+    ensure_index,
     index_is_fresh,
+    load_documents,
     read_manifest,
     write_manifest,
 )
+
+
+class _FakeEmbeddings(Embeddings):
+    model_name = "fake-model"
+
+    def embed_documents(self, texts):
+        return [[float(len(t) % 7 + 1), 1.0, 0.5] for t in texts]
+
+    def embed_query(self, text):
+        return [float(len(text) % 7 + 1), 1.0, 0.5]
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -68,3 +82,28 @@ def test_committed_manifest_matches_current_docs():
     assert manifest is not None
     assert manifest["embedding_model"] == "BAAI/bge-small-zh-v1.5"
     assert index_is_fresh(ROOT / "faiss_index", ROOT / "docs", "BAAI/bge-small-zh-v1.5")
+
+
+def test_load_documents_sorted_by_posix_relative_path(tmp_path):
+    docs = tmp_path / "docs"
+    _make_docs(docs, {"a.md": "a", "B.md": "b", "sub/A.md": "c"})
+    sources = [d.metadata["source"] for d in load_documents(docs)]
+    assert sources == ["B.md", "a.md", "sub/A.md"]
+
+
+def test_ensure_index_rebuilds_corrupt_index_with_fresh_manifest(tmp_path):
+    docs = tmp_path / "docs"
+    _make_docs(docs, {"a.md": "hello world"})
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    write_manifest(index_dir, build_manifest(docs, "fake-model", chunk_count=1))
+    (index_dir / "index.faiss").write_bytes(b"corrupt faiss")
+    (index_dir / "index.pkl").write_bytes(b"corrupt pickle")
+
+    store = ensure_index(index_dir, docs, _FakeEmbeddings())
+
+    assert len(store.index_to_docstore_id) >= 1
+    manifest = read_manifest(index_dir)
+    assert manifest is not None
+    assert manifest["chunk_count"] == len(store.index_to_docstore_id)
+    assert manifest["embedding_model"] == "fake-model"

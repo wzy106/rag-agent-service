@@ -37,19 +37,22 @@ def build_sufficiency_messages(question: str, context: str) -> list[dict]:
     ]
 
 
-def _extract_json_object(text: str) -> str | None:
-    start = text.find("{")
-    if start < 0:
-        return None
-    depth = 0
-    for i in range(start, len(text)):
-        if text[i] == "{":
-            depth += 1
-        elif text[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : i + 1]
-    return None
+def _extract_sufficiency_value(text: str) -> object | None:
+    """用 JSONDecoder 逐个尝试解析对象，容忍前导文字与字符串内含花括号。"""
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start < 0:
+            return None
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            idx = start + 1
+            continue
+        if isinstance(obj, dict) and "sufficient" in obj:
+            return obj["sufficient"]
+        idx = end
 
 
 def parse_sufficiency_output(content, default: bool = True) -> bool:
@@ -64,23 +67,18 @@ def parse_sufficiency_output(content, default: bool = True) -> bool:
             if text.startswith("json"):
                 text = text[4:]
             text = text.strip()
-    obj_text = _extract_json_object(text)
-    if obj_text is not None:
-        try:
-            obj = json.loads(obj_text)
-        except json.JSONDecodeError:
-            obj = None
-        if isinstance(obj, dict):
-            value = obj.get("sufficient")
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, str):
-                lowered = value.strip().lower()
-                if lowered in ("true", "yes", "是", "1"):
-                    return True
-                if lowered in ("false", "no", "否", "0"):
-                    return False
-            return default
+    value = _extract_sufficiency_value(text)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "yes", "是", "1"):
+            return True
+        if lowered in ("false", "no", "否", "0"):
+            return False
+        return default
+    if value is not None:
+        return default
     lowered = text.lower()
     if '"sufficient": false' in lowered or '"sufficient":false' in lowered:
         return False

@@ -1,4 +1,6 @@
 """健康/就绪探针与请求 ID 的单元测试。"""
+import pytest
+
 from rag_api import api_agent as m
 
 
@@ -37,6 +39,31 @@ def test_readyz_ready_when_agent_and_mcp_ready(api, client, monkeypatch):
     body = r.json()
     assert body["status"] == "ready"
     assert body["checks"] == {"agent": True, "mysql": True, "redis": False}
+
+
+@pytest.mark.parametrize("ping_ok", [True, False])
+def test_readyz_uses_mcp_ping(api, client, monkeypatch, ping_ok):
+    class _PingManager:
+        ready = True
+
+        async def ping(self):
+            return ping_ok
+
+    monkeypatch.setattr(m, "mcp_manager", _PingManager())
+
+    async def fake_mysql_ok():
+        return True
+
+    monkeypatch.setattr(m, "_check_mysql", fake_mysql_ok)
+
+    async def fake_redis_ok():
+        return True
+
+    monkeypatch.setattr(m, "_check_redis", fake_redis_ok)
+
+    r = client.get("/readyz")
+    assert r.status_code == (200 if ping_ok else 503)
+    assert r.json()["checks"]["agent"] is ping_ok
 
 
 def test_request_id_header_passthrough_and_generated(client):

@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     redis_host: str = "localhost"
     redis_port: int = 6379
 
+    # 设置后 /metrics 需要 Authorization: Bearer <METRICS_TOKEN>（默认空=开放，便于本地/内网抓取）
+    metrics_token: str | None = None
+
     data_dir: str = ""
     cors_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
 
