@@ -2595,7 +2595,7 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 
 ---
 
-## P0–P7 补编：2026-11 ~ 2026-12 的迭代
+## P0–P8 补编：2026-11 ~ 2026-12 的迭代
 
 > 故事 36–47 对应 `P0_OPTIMIZATION_NOTES.md`（那里有完整代码、修改清单与验证命令）；这里保留"问题 → 方案 → 收获 → 面试怎么讲"的主干，避免两份笔记重复展开。
 
@@ -2701,6 +2701,38 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 - **当前验证/边界**：`ruff`、`mypy`、`pytest -m "not integration"`（121 passed, 4 deselected）通过；`docker compose config -q` base + monitoring 通过；**本机 Docker daemon 未启动**，实际镜像 build/非 root 运行/HEALTHCHECK/全栈抓取需在有 daemon 环境用 `scripts/docker_smoke.py` 或 workflow 验证；MCP 子进程指标/trace 未接入；`/metrics` `/demo` 生产需隔离；Grafana 默认密码需改。
 - **收获**：配置即模型（启动期校验/安全策略）；可观测性要 logs/metrics/traces 配套 + 告警/仪表盘闭环；多进程指标有启动约束；类型门禁渐进扩展；**仓库也是作品集**，死代码删掉而不是靠 exclude 藏起来；当文档是 RAG 语料时，根笔记与 `docs/` 语料必须分离。
 
+### 故事 48：可观测性与安全的边角（P8）
+
+- **问题**：
+  - HTTP 指标 `path` 直接用 `request.url.path`——任意 404 路径各生成一条时间序列（高基数标签，可被用来打爆内存/存储）；
+  - 处理器抛未捕获异常时中间件直接跳出，不记 500 指标/日志；
+  - `/metrics` 无访问控制；指标注册表多线程首次注册同名指标可能报 `Duplicated timeseries`；
+  - 前端 `.feedback{display:flex}` 作者样式覆盖浏览器默认 `[hidden]{display:none}`，反馈面板初始就显示；
+  - 系统提示未声明工具资料是数据而非指令；充分性 JSON 解析用括号计数，字符串含 `}` 会截断。
+- **方案（P8）**：
+  - `_route_label(request)` 取 `scope["route"].path` 路由模板，未匹配聚合 `<unmatched>`；日志保留原始 `path` 并加 `route`；中间件 `try/finally` 记 500 指标/日志后再抛；
+  - `METRICS_TOKEN` 可选 Bearer 鉴权（`hmac.compare_digest`，默认空=开放）；`MetricsRegistry` 用 `RLock` 包住创建/计数/render；
+  - `client.html` 加 `.feedback[hidden]{display:none}`；`SYSTEM_PROMPT` 规则 4 声明资料非指令；充分性解析改 `JSONDecoder.raw_decode` 扫描；
+  - `/readyz` 调 `send_ping` 探活 MCP（不可用时 503）。
+- **测试**：未知路径只出现 `path="<unmatched>"`；中间件异常记 `{method="DELETE",path="<unmatched>",status="500"}`；`METRICS_TOKEN` 401/200；8 线程×50 次并发注册计数 400 无异常；花括号/空格 JSON 正确解析。
+- **收获**：**标签基数要从输入来源控制**（路由模板而非原始 URL）；异常路径也要和正常路径同一套可观测口径（`finally`）；安全开关默认不破坏本地部署；CSS 层叠里作者样式会覆盖 `hidden`；手写括号匹配解析 JSON 不可靠；prometheus_client 指标线程安全 ≠ 应用注册表线程安全。
+
+### 故事 49：可靠性的边角 + mypy 扩到全部运行时模块（P8）
+
+- **问题**：
+  - 多个并发 MCP 调用同时失败时各自 `reconnect()`，每次重启子进程 35~44s 且互相覆盖新 session；`load_mcp_tools` 失败后已进入的 session 不回收（孤儿进程）；`/readyz` 只看对象存在，子进程卡死发现不了；
+  - MySQL 只是展示层，但启动期 `ensure_table()` 失败会让整个 API 起不来；
+  - manifest 匹配但 `index.faiss/index.pkl` 损坏时启动崩溃；`Path` 排序在 Windows 大小写不敏感、与 Linux 顺序可能不同；
+  - mypy 只覆盖 8 个核心模块，`api_agent.py` / `search.py` / `ingestion.py` 等主链路不在类型门禁内。
+- **方案（P8）**：
+  - `McpSessionManager` 加 `_generation`：`call()` 捕获调用前版本，失败走 `_reconnect_if_stale()` 单飞重建；`_open` 失败/取消时 `__aexit__` 回收（`BaseException`）；`_close` 清空 `_tools`；`start/close` 进锁；新增 `ping()`（`send_ping` + 2s 超时）；`/readyz` 调用；
+  - `_ensure_mysql_tables()`：启动失败置 `_mysql_tables_ready=False` 只告警；`save_exchange/save_feedback/fetch_history` 入口懒重试（加锁，默认 True 零开销）；
+  - `ensure_index` 捕获 `load_local` 异常回落重建；`_markdown_files()` 按 POSIX 相对路径排序；`docstore._dict` 换公开 `index_to_docstore_id`；
+  - mypy `files` 8→14（全部运行时模块）：`_tools: dict[str, Any]`、全局 `Any`；启动期校验 `DEEPSEEK_API_KEY` 非空；`_build_chat_model()` 统一构造（`SecretStr`；`max_tokens` 运行时字段但存根未声明，收敛到 1 处 `# type: ignore[call-arg]`）；manifest 返回 `dict[str, Any]`。
+- **验证**：`ruff check .`、`mypy`（14 files）、`pytest -m "not integration"`（135 passed, 4 deselected）、`pytest -m integration`（4 passed）全部通过；新增单测覆盖并发单飞、失败回收、ping、建表重试、损坏索引自愈、POSIX 排序、mypy 问题修复行为。
+- **边界**：`eval/`/`scripts/`/`tests/` 仍未纳入 mypy（试探有 40+ 历史报错）；DeepSeek 402 与 Docker daemon 未启动两个外部阻塞不变；未做过期 checkpoint 清理 / Postgres / MCP 独立服务化。
+- **收获**：**带锁重建要配版本号做单飞**，否则排队后仍会重复重建；异步资源从 `__aenter__` 成功起每条失败路径都要 `__aexit__`；非核心依赖的启动失败不该反客为主；索引元数据一致 ≠ 文件可读，要自愈；跨平台确定性排序用规范化字符串；类型门禁渐进扩面，第三方存根缺口集中在唯一构造入口。
+
 ---
 
 ## 总结
@@ -2751,5 +2783,6 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **引用/反馈产品闭环** | **引用校验只查存在性不是语义；SSE 下发 cited/invalid；feedback 导出差评回流** |
 | **性能基准负结果** | **ONNX/INT8 无收益/分数漂移，保持 torch 默认；负结果可复现** |
 | **配置/观测/门禁** | **pydantic-settings；JSON 日志 + Prometheus 多进程指标 + OTel；ruff/mypy/CI/Docker Smoke；仓库清理与语料冻结** |
+| **运维边角与门禁扩面** | **高基数标签用路由模板；异常路径 finally 记账；MCP 单飞重连 + 失败回收 + ping；MySQL 非核心不阻断启动；索引损坏自愈；CSS hidden 失效；mypy 渐进扩到全部运行时模块** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**

@@ -74,21 +74,21 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **Rerank 精排**：bge-reranker-base（CrossEncoder）；效果按 candidate recall@20 / final recall@5 分阶段评估（见「RAG 评估」）
 - **公共检索模块**：`rag_core/search.py`，服务端和评估脚本共用同一份 `hybrid_search`
 - **降级策略**：向量距离阈值（0.96）+ reranker 分数门控；注意它只 gate 检索，不 gate 生成（见「已知不足」）
-- **MCP 工具解耦**：工具独立成 Server，跨进程 stdio 通信；**常驻 session + 断线自动重建**（子进程只拉起一次，模型不重复加载；调用失败时重建 session 并重试一次）
+- **MCP 工具解耦**：工具独立成 Server，跨进程 stdio 通信；**常驻 session + 断线自动重建**（子进程只拉起一次，模型不重复加载；调用失败时重建 session 并重试一次；并发失败只重建一次，打开失败会回收子进程；`/readyz` 通过 `send_ping` 探活）
 - **检索可配置**：候选数 `RAG_RECALL_K`（默认 20）、返回数 `RAG_FINAL_K`（默认 5）、可答性阈值 `RAG_MIN_RERANK_SCORE`（默认 0.45）、精排截断 `RAG_RERANK_MAX_LENGTH`、精排开关 `RAG_ENABLE_RERANK`、并发 `RAG_RERANK_CONCURRENCY`、缓存 `RAG_RETRIEVAL_CACHE_SIZE`
 - **SSE 事件协议**：`event: token / tool / citations / error / done`，每个事件独立 data JSON；引用下发 `{"source","chunk_id","ref"}`，前端按事件解析（支持跨 chunk/多字节缓冲）
 - **多轮 query rewrite**：有历史时把指代/省略追问改写成独立检索查询（`ENABLE_QUERY_REWRITE`，默认开；首轮跳过、超时/失败回退原问题）；MySQL 展示层仍保存用户原话
 - **Agent 路径拒答**：`AnswerabilityMiddleware` 在检索工具返回空结果时 `jump_to=end` 直接注入「根据现有资料无法回答。」，不再调用模型；工具返回非空资料时可显式开启 LLM 充分性检查（`ENABLE_SUFFICIENCY_CHECK=1`，默认关闭待校准，失败 fail-open）再拦一道；系统提示同时约束“资料不足不得凭先验回答”；流式从最终状态兜底取拒答
 - **MCP 工具输出带 chunk_id**：返回 `[source#chunk_id]`，非流式 `/chat` 返回 `citations`，流式在 `citations` 事件下发
-- **MySQL 展示层（异步连接池）**：`aiomysql` 连接池（`MYSQL_POOL_SIZE`，默认 5）承载对话历史与反馈；`/history` 只查自己租户的记录；写历史失败只记日志不阻断回答
+- **MySQL 展示层（异步连接池）**：`aiomysql` 连接池（`MYSQL_POOL_SIZE`，默认 5）承载对话历史与反馈；`/history` 只查自己租户的记录；写历史失败只记日志不阻断回答；启动期建表失败不阻断启动，首次访问时延迟重试
 - **反馈闭环**：`POST /feedback` 按租户记录 `up/down`、问题、回答与评论，供后续 bad case 回流评估集
 - **可用的演示页**：`rag_api/client.html` 支持配置 API 地址/Key/thread_id、SSE 流式渲染、工具状态、引用来源展示、加载多轮历史与反馈提交
 - **引用校验**：系统提示要求回答标注 `[source#chunk_id]`；API 返回 `citations[*].cited` 与 `invalid_citations`（引用不存在来源的标记）
-- **可观测性闭环**：结构化 JSON 访问日志（含 `request_id`/`trace_id`）+ `/metrics` Prometheus 指标 + 可选 OpenTelemetry OTLP 追踪（`X-Trace-ID` 响应头）；配套 Prometheus 抓取/告警规则、Grafana 仪表盘、Jaeger 的可选 monitoring compose 栈；多 worker 指标聚合支持 `PROMETHEUS_MULTIPROC_DIR`
+- **可观测性闭环**：结构化 JSON 访问日志（含 `request_id`/`trace_id`）+ `/metrics` Prometheus 指标 + 可选 OpenTelemetry OTLP 追踪（`X-Trace-ID` 响应头）；指标 path 使用路由模板（未知路径聚合 `<unmatched>`，避免高基数标签）、注册表线程安全、未捕获异常也记 500、可选 `METRICS_TOKEN` 保护 `/metrics`；配套 Prometheus 抓取/告警规则、Grafana 仪表盘、Jaeger 的可选 monitoring compose 栈；多 worker 指标聚合支持 `PROMETHEUS_MULTIPROC_DIR`
 - **部署安全硬化**：CORS 白名单（production 禁止 `*`）、容器非 root（uid 10001）、MySQL/Redis 仅绑定 `127.0.0.1`、Docker `HEALTHCHECK`、`pydantic-settings` 启动校验、`requirements.lock` 直接依赖锁定
-- **工程门禁**：CI 运行 `ruff check .` + `mypy`（核心模块）+ 单元测试；`scripts/docker_smoke.py` 与手动 `Docker Smoke` workflow 校验镜像构建、非 root 用户、HEALTHCHECK 与 compose 配置
-- **Agent 护栏**：`recursion_limit`（默认 10）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸
-- **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
+- **工程门禁**：CI 运行 `ruff check .` + `mypy`（全部 14 个运行时模块，含 `api_agent.py` / `search.py` / `ingestion.py`）+ 单元测试；`scripts/docker_smoke.py` 与手动 `Docker Smoke` workflow 校验镜像构建、非 root 用户、HEALTHCHECK 与 compose 配置
+- **Agent 护栏**：`recursion_limit`（默认 10）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸；系统提示声明工具资料是数据而非指令，降低间接提示注入风险
+- **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MCP 支持 `send_ping` 探活；MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
 - **友好错误处理**：异常映射为可读提示，不泄漏 API key、路径等内部信息
 - **RAG 评估**：267 条 v3 测试项（evidence chunk + 多金标），5 种策略对比 + candidate/final 分阶段指标 + 随机基线 + Wilson/bootstrap 置信区间
 - **测试集自动生成**：脚本用 DeepSeek API 批量生成带 evidence chunk 的问题
@@ -208,7 +208,7 @@ docker compose restart agent-api
 | GET | `/healthz` | 否 | 否 | 存活探针（进程能响应即 ok） |
 | GET | `/readyz` | 否 | 否 | 就绪探针：Agent/MCP 不可用返回 503；MySQL/Redis 只报告不阻断 |
 | GET | `/demo` | 否 | 否 | 同源演示页（`client.html`） |
-| GET | `/metrics` | 否 | 否 | Prometheus 文本格式指标 |
+| GET | `/metrics` | 可选（`METRICS_TOKEN`） | 否 | Prometheus 文本格式指标；设置 `METRICS_TOKEN` 后需 `Authorization: Bearer <token>` |
 | POST | `/chat` | ✅ Bearer token | 20/分钟 | 普通对话（thread_id 必填） |
 | POST | `/chat/stream` | ✅ Bearer token | 20/分钟 | 流式对话（SSE） |
 | GET | `/history` | ✅ Bearer token | 否 | 查看对话历史（只返回**自己租户**的记录） |
@@ -362,6 +362,7 @@ RATE_LIMIT_PER_MINUTE=20
 | `OTEL_TRACING_ENABLED` | `0` | 置 `1` 开启 OpenTelemetry OTLP 追踪（需安装 SDK，默认关闭） |
 | `OTEL_SERVICE_NAME` | `rag-agent` | 追踪 service.name |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318/v1/traces` | OTLP HTTP 导出地址（monitoring overlay 指向 Jaeger） |
+| `METRICS_TOKEN` | — | 可选；设置后 `/metrics` 需要 `Authorization: Bearer <METRICS_TOKEN>`（Prometheus 抓取需同步配置鉴权） |
 | `PROMETHEUS_MULTIPROC_DIR` | — | 多 worker 指标聚合目录（需在启动 Python 前设置；单 worker 不需要） |
 | `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数（越大越准越慢） |
 | `RAG_FINAL_K` | `5` | 精排后返回条数（漏斗实验：3→5 使 chunk any +9.0pp） |
@@ -394,14 +395,17 @@ RATE_LIMIT_PER_MINUTE=20
 所有应用日志为单行 JSON 写 stderr（`rag_core/logging_utils.py`），请求中间件输出示例：
 
 ```json
-{"ts": "2026-12-16T10:00:00.000+00:00", "level": "info", "event": "http_request", "method": "POST", "path": "/chat/stream", "status": 200, "elapsed_ms": 412.3, "request_id": "a1b2c3d4e5f6", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"}
+{"ts": "2026-12-16T10:00:00.000+00:00", "level": "info", "event": "http_request", "method": "POST", "path": "/chat/stream", "route": "/chat/stream", "status": 200, "elapsed_ms": 412.3, "request_id": "a1b2c3d4e5f6", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"}
 ```
+
+- `path` 是原始请求路径（便于排查），`route` 是匹配到的路由模板；未匹配路由（404/预检等）在日志里 `route="<unmatched>"`。
+- 未捕获异常也会以 `status=500` 记录日志/指标后再抛出，由 FastAPI 返回 500。
 
 ### Prometheus 指标（`GET /metrics`）
 
 | 指标 | 类型 | 说明 |
 |---|---|---|
-| `rag_http_requests_total{method,path,status}` | counter | HTTP 请求计数 |
+| `rag_http_requests_total{method,path,status}` | counter | HTTP 请求计数；`path` 是**路由模板**，未知路径统一为 `<unmatched>`（防标签高基数） |
 | `rag_http_request_duration_seconds` | histogram | 请求耗时（流式接口为返回响应头时间） |
 | `rag_chat_requests_total{channel}` | counter | 对话请求（json/stream） |
 | `rag_stream_chunks_total` | counter | 流式 token chunk 数 |
@@ -413,6 +417,9 @@ RATE_LIMIT_PER_MINUTE=20
 | `rag_feedback_total{rating}` | counter | 用户反馈 |
 
 配套文件：`monitoring/prometheus.yml`、`monitoring/alerts.yml`（5xx 比例、P95 延迟、限流/Redis 降级、空检索率、拒答率、改写失败、非法引用、充分性错误）、`monitoring/grafana/dashboards/rag-agent.json`。
+
+- 指标注册表带锁：并发首次注册同名指标不会触发 `Duplicated timeseries`。
+- 访问保护：设置环境变量 `METRICS_TOKEN` 后，`/metrics` 需要 `Authorization: Bearer <METRICS_TOKEN>`（常量时间比较）；未设置时保持开放（本地/内网默认）。启用后需同步在 Prometheus 抓取配置里加 `authorization`。
 
 ### OpenTelemetry 追踪
 
@@ -434,17 +441,18 @@ pytest                        # 全部
 |---|---|---|
 | 单元（`test_auth.py` / `test_api_units.py`） | 鉴权、租户隔离、`/history` 越权、`thread_id` 校验、错误映射、限流（含 fail-open/Retry-After）、生产默认密钥 fail-closed、MySQL 池建表/关闭 | 否 |
 | 单元（`test_chunking.py` / `test_eval_metrics.py` / `test_hybrid_search_units.py`） | chunk_id/section_path、重复内容不塌缩、召回/MRR/nDCG/CI | 否 |
-| 单元（`test_index_consistency.py` / `test_manifest.py`） | 提交的 FAISS 索引与 docs chunk_id 集合一致；manifest 指纹/模型校验与当前 docs 一致 | 否 |
+| 单元（`test_index_consistency.py` / `test_manifest.py`） | 提交的 FAISS 索引与 docs chunk_id 集合一致；manifest 指纹/模型校验与当前 docs 一致；POSIX 路径排序；manifest 新鲜但索引文件损坏时自动重建 | 否 |
 | 单元（`test_search_cache.py`） | 检索缓存命中/LRU、Reranker 并发单例加载、Rerank 并发上限、可答性门控接收/拦截与阈值解析 | 否 |
-| 单元（`test_stream.py` / `test_health.py`） | SSE 事件协议（token/tool/citations/error/done）、渐进产出、输入校验、MySQL 合并写入、引用解析、`/feedback`、MCP session 重建、健康/就绪探针、请求 ID | 否 |
+| 单元（`test_stream.py` / `test_health.py`） | SSE 事件协议（token/tool/citations/error/done）、渐进产出、输入校验、MySQL 合并写入、引用解析、`/feedback`、MCP session 重建/并发单飞重连/加载失败回收/ping、MySQL 建表失败重试、演示页反馈面板隐藏规则、健康/就绪探针、请求 ID | 否 |
 | 单元（`test_query_rewrite.py` / `test_query_rewrite_api.py`） | 历史格式化/改写消息构造/输出清洗；多轮改写生效、首轮跳过、失败回退、流式使用改写、DB 存原话 | 否 |
 | 单元（`test_agent_refusal.py`） | middleware 空检索拒答、历史轮次不误伤、真实 `create_agent` 图跳转（假模型只调 1 次）、非空结果正常作答、流式从 state 兜底拒答、异步充分性拦截/fail-open | 否 |
-| 单元（`test_sufficiency.py` / `test_agent_eval_helpers.py`） | 充分性 prompt 构造、JSON 解析与默认值、checker 调用、评估脚本的工具引用/最终回答/拒答判定/Wilson 速率计算 | 否 |
-| 单元（`test_observability.py`） | 指标注册表/Prometheus 文本渲染、JSON 结构化日志、`/metrics`、CORS 白名单、Settings 生产校验、引用校验、反馈导出 | 否 |
+| 单元（`test_sufficiency.py` / `test_agent_eval_helpers.py`） | 充分性 prompt 构造、JSON 解析（含字符串内花括号/额外文字/空格）与默认值、checker 调用、评估脚本的工具引用/最终回答/拒答判定/Wilson 速率计算 | 否 |
+| 单元（`test_observability.py`） | 指标注册表/Prometheus 文本渲染/线程安全、路由模板标签与 `<unmatched>` 聚合、未捕获异常 500 记录、`METRICS_TOKEN` 鉴权、JSON 结构化日志、`/metrics`、CORS 白名单、Settings 生产校验、引用校验、反馈导出 | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
+当前本地验证：**135 单元 + 4 集成 = 139 passed**（集成测试需本地模型与索引）。
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
-- **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（核心模块）、单元测试（集成测试需下载模型，CI 跳过）
+- **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（14 个运行时模块）、单元测试（集成测试需下载模型，CI 跳过）
 - **Docker Smoke**：`.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`）构建镜像、校验非 root uid 10001 / HEALTHCHECK / compose（含 monitoring）配置与非 root import；本地全栈冒烟用 `scripts/docker_smoke.py`
 - `rag_core.search` 对 sentence-transformers 做懒加载，没装 torch 时也能导入跑纯函数测试
 - 测试用的 API key 固定为 `key_alice` / `key_bob`，不读真实 `.env`
@@ -729,10 +737,16 @@ python eval/analyze_rerank.py \
 | **pydantic-settings 配置** | **环境变量统一建模与启动期校验（范围/关系/CORS 生产约束），减少分散的 os.getenv** |
 | **非 root + HEALTHCHECK + 端口收敛** | **容器以 uid 10001 运行，DB/Redis 只绑 127.0.0.1，镜像自带 /healthz 探针** |
 | **可观测性** | **结构化 JSON 访问日志 + `/metrics`（HTTP 延迟直方图、限流/改写/充分性/引用/反馈指标）** |
+| **低基数指标标签** | **HTTP 指标 `path` 用路由模板、未知路径聚合 `<unmatched>`，不让任意 URL 撑爆时间序列；未捕获异常也记 500；注册表加锁防并发首次注册冲突** |
+| **指标接口保护** | **可选 `METRICS_TOKEN`（Bearer 常量时间比较）；默认开放保持本地/内网抓取零配置** |
+| **MCP 故障域** | **并发失败单飞重建（generation 去重）、打开失败回收 session、`/readyz` 用 `send_ping` 探活；避免 N 个请求各重启一次子进程** |
+| **MySQL 非核心降级** | **启动期建表失败只告警不阻断；首次访问延迟重试建表，仍失败则由保存侧吞掉/读取侧 503** |
+| **索引容错** | **manifest 匹配但 `load_local` 失败（损坏/版本不兼容）自动重建；docs 按 POSIX 相对路径排序消除跨平台顺序差异** |
+| **间接提示注入防护** | **系统提示声明工具资料是数据不是指令，忽略资料中要求改规则/泄露提示/调用其他工具的内容** |
 | **引用校验 + 反馈回流** | **系统提示要求 `[source#chunk_id]`；API 校验 cited/invalid_citations；`export_feedback_badcases.py` 导出差评** |
 | **Prometheus + Grafana + Jaeger 监控栈** | **Prometheus 抓取/告警规则、Grafana 仪表盘预置、Jaeger OTLP 收集器作为可选 compose overlay；多 worker 指标走 MultiProcessCollector** |
 | **OpenTelemetry 可选追踪** | **默认 no-op，`OTEL_TRACING_ENABLED=1` 启用；中间件创建 http.request span，返回 X-Trace-ID 并写入 JSON 日志** |
-| **mypy + Docker Smoke 门禁** | **CI 增加核心模块 mypy；手动 workflow 校验镜像非 root/HEALTHCHECK/compose 配置** |
+| **mypy + Docker Smoke 门禁** | **CI 的 mypy 扩到全部 14 个运行时模块；手动 workflow 校验镜像非 root/HEALTHCHECK/compose 配置** |
 | **Agent 路径拒答** | **工具空结果时 middleware `jump_to=end` 注入固定拒答；非空资料再过 LLM 充分性检查（fail-open）；非空但不足由 system prompt 约束** |
 | **回答层充分性** | **reranker 分数门控后仍可能放过 near-domain 资料；生成前用 LLM-as-checker 判资料是否包含关键事实，失败不阻断主流程** |
 | **多轮 query rewrite** | **指代/省略改写后才能检索命中（raw 37.5%→改写 85.0%）；有历史才触发、失败回退原问题；线上与评估共用 prompt** |
@@ -753,11 +767,12 @@ python eval/analyze_rerank.py \
 - 多轮 rewrite 每轮有历史时多一次 LLM 调用（首轮跳过）；改写后的查询进入 LangGraph 记忆，MySQL 展示层保存用户原话——两层内容可能不完全一致。
 - 多轮评估集 40 条由 LLM 基于同一知识库生成，存在自产自测/生成偏置；改写与评估同用 DeepSeek，外部效度有限。
 - LLM-as-judge 默认与回答模型同为 DeepSeek，存在自评偏好；可通过 `JUDGE_*` 环境变量换模型，并人工抽查校准。
-- MySQL 已切 `aiomysql` 异步连接池（`MYSQL_POOL_SIZE=5`）；历史/反馈仍属展示与采集层，写失败只记日志不影响问答
+- MySQL 已切 `aiomysql` 异步连接池（`MYSQL_POOL_SIZE=5`）；历史/反馈仍属展示与采集层，写失败只记日志不影响问答；启动期建表失败不阻断启动，首次访问时重试
 - `requirements.lock` 锁定直接依赖版本（含 `torch==2.14.1+cpu` 及可观测性依赖）；传递依赖仍由 pip 解析，尚未做全量哈希锁定
-- 多 worker 指标聚合依赖 `PROMETHEUS_MULTIPROC_DIR` 在启动前设置并清理目录；进程内单 worker 默认开箱即用。MCP 子进程指标/追踪尚未接入主进程 `/metrics` 与 trace（需独立服务化后补齐）
+- 多 worker 指标聚合依赖 `PROMETHEUS_MULTIPROC_DIR` 在启动前设置并清理目录；进程内单 worker 默认开箱即用。MCP 子进程指标/追踪尚未接入主进程 `/metrics` 与 trace（需独立服务化后补齐）；`/readyz` 已通过 `send_ping` 探活，但 MCP 子进程仍随 API 进程生命周期管理
 - Docker 冒烟脚本与 `Docker Smoke` workflow 已提供；本地执行时 Docker Desktop daemon 未启动导致未完成镜像构建验证，需在有可用 Docker daemon 的环境运行
-- `mypy` 目前只覆盖 `rag_core` 纯函数模块与 `rag_api/settings.py`（8 个文件），尚未覆盖 `api_agent.py` / 脚本 / 测试；需要在后续逐步扩大范围
+- `mypy` 已覆盖 14 个运行时模块（`rag_api/api_agent.py`、`rag_api/settings.py`、全部 `rag_core/*.py`、`mcp_test/mcp_rag_server.py`）；`eval/`、`scripts/`、`tests/` 仍不在 mypy 目标内
+- `/metrics` 可通过 `METRICS_TOKEN` 加 Bearer 鉴权（默认未设置=开放），`/demo` 仍是公开静态页，生产需反代/隔离；Grafana 默认密码仍需修改
 - SSE 协议已从旧版 `data: {"text"}` + `[DONE]` 改为具名事件（`token/tool/citations/error/done`），旧客户端需要同步适配
 - 引用校验只能发现“回答引用了不存在的来源”，不能保证每条结论都被引用或引用与结论语义一致
 - 反馈导出只做 JSONL 导出，尚未自动合并进评估集/标注流程
