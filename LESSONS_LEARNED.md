@@ -15,9 +15,9 @@
 1. **索引/测试集**：98 篇 → **617 chunk**；v3 **267 条**（89 篇，evidence chunk + 近重复多金标，3-gram Jaccard ≥ 0.8）。
 2. **检索（final_k=5、两级门控 0.96/0.45）**：source strict **74.5%** / source relaxed 74.9% / chunk any **65.5%** / chunk all 61.0% / candidate@20 **77.9%**；随机基线 source strict 5.3% / chunk any 0.9%。**source 比 chunk 高 9.0pp**，只报 source 会高估。
 3. **两级门控**：第一级距离 0.96：easy FPR 4.0%、hard FPR **95.0%**（拦不住近域负样本）；第二级 reranker 分数 0.45：正样本接受 90.3%，easy FPR 0.0%、hard FPR **10.0%**、combined 4.4%。阈值是检索层接受率，不是"幻觉率"。
-4. **端到端（80 正 + 20 负）**：60 作答 / 20 拒答（12 空检索）；faithfulness 100%（60/60，CI 94~100%）、relevance 100%、负样本拒答 100%（20/20，19/20 空检索）；2×2 里 43 hit+faithful / 17 未命 gold 但忠实 / 0 unfaithful。**瓶颈在检索/标注，faithfulness ≠ correctness；judge 同模型，100% 是上界**。
-5. **多轮改写（40 条）**：raw 37.5% → 改写 85.0%（chunk any，配对 +47.5%，p<0.001）。
-6. **Agent 全链路评估（P9，60 条）**：正样本 tool_called/answered 100%、retrieval_hit 65%、faithful 95%、relevant 100%（独立 judge gpt-6-luna）；easy/hard 拒答正确 100%；多轮 retrieval_hit 80%、faithful/relevant 100%；`ENABLE_SUFFICIENCY_CHECK=0`（消融无增益、延迟 +1s，一次 GraphRecursionError）。消融与可信度细节见故事 51。
+4. **端到端（80 正 + 20 负，v2 新口径）**：63 作答 / 17 拒答（12 空检索）；faithfulness **98.4%**（62/63，CI 91.5~99.7%）、relevance **96.8%**（61/63）、负样本拒答 100%（20/20，19/20 空检索）；2×2：42 hit+faithful / 1 hit+unfaithful / 20 miss+faithful。旧 v1（`deepseek-chat` 回答+judge）60/20、100% 是历史上界，不再混用。
+5. **多轮改写（40 条，v2 新口径）**：raw 37.5% → 改写 85.0%（chunk any，配对 +47.5%，p<0.001）；与 v1 一致。
+6. **Agent 全链路评估（v2，60 条，新模型+澄清 prompt+工具护栏）**：正样本 tool/answered 100%、retrieval_hit 70%、faithful 90%、relevant 95%；easy/hard 拒答正确 100%（hard empty 65%）；多轮 rewrite/tool/answered/relevant 100%、hit 80%、faithful 90%；errors 0；护栏触发 1 次（pos-18 循环 → 收束文本）；占位引用 0。v1 消融（sufficiency 无增益/一次递归错误、no-rewrite 多轮 hit 70%）为历史口径；v2 独立 judge 一致率 context/relevant/refusal_appropriate/refused 100%、faithful 93.3%；引用语义 87/88=98.9%。详见故事 51–52。
 7. **Reranker 基准**：torch 14 线程/512 = 1.447s/query；ONNX FP32 0.80x、INT8 0.98x 且分数漂移 → 保持 torch 默认；现有 0.45 门槛标定继续有效。
 
 **P0–P7 与清理新增了什么**（细节见 `P0_OPTIMIZATION_NOTES.md`，精炼故事见本文"P0–P7 补编"故事 36–47）
@@ -26,12 +26,13 @@
 - **P1 性能/架构**：精确 query LRU 缓存（key 含配置）；Rerank 并发信号量；懒加载双检锁；`RAG_FINAL_K` 可配；`index_manifest.json` 新鲜度校验；`/healthz` `/readyz`；`X-Request-ID`。
 - **P2 门控**：`final_k` 3→5；reranker 分数门控 `RAG_MIN_RERANK_SCORE=0.45`；完整重跑检索/端到端评估。
 - **P3 拒答 + 改写**：`AnswerabilityMiddleware` 空检索 `jump_to=end` 固定拒答；`resolve_query` 多轮改写；40 条多轮评估集。
-- **P4 充分性 + Agent 评估**：`rag_core/sufficiency.py`（默认关）；`eval/eval_agent.py`（P9 已完成 60 条 + 消融）；MCP 输出 `[source#chunk_id]`。
+- **P4 充分性 + Agent 评估**：`rag_core/sufficiency.py`（默认关）；`eval/eval_agent.py`（P9/P9.1 已完成 60 条 + 消融 + 新口径复跑）；MCP 输出 `[source#chunk_id]`。
+- **P9/P9.1**：OpenCode Go 适配（独立 `OPENCODE_API_KEY`、UA/session 头、reasoning none）；`ToolRoundGuardMiddleware`（wrap_model_call，默认 2 轮）+ `RECURSION_LIMIT=12` + `GraphRecursionError` API 降级；全量与新口径评估。
 - **P5 产品化**：SSE 具名事件 `token/tool/citations/error/done`；引用 cited/invalid 校验；`/feedback` + feedback 表；`/demo` + `client.html`；aiomysql 连接池；Reranker 基准负结果。
 - **P6 硬化 + 可观测性**：pydantic-settings；CORS 白名单；非 root uid 10001 + HEALTHCHECK + DB/Redis 绑 127.0.0.1；requirements.lock（CPU torch）；JSON 日志 + `/metrics`；反馈 bad case 导出。
 - **P7 观测闭环 + 门禁**：`prometheus_client` + 多进程聚合；Prometheus 告警/Grafana 仪表盘/Jaeger overlay；可选 OTel（默认关，`X-Trace-ID`）；CI mypy；Docker Smoke 脚本 + 手动 workflow。
 - **仓库清理**：删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 只留生产 `mcp_rag_server.py`；`docs/` 语料冻结不动。
-- **当前门禁**：154 单元 + 4 集成 = 158；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 待真实 Docker daemon 验证。
+- **当前门禁**：163 单元 + 4 集成 = 167；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 待真实 Docker daemon 验证。
 
 **历史故事 → 当前状态对照**（防止被旧数字误导）
 
@@ -2756,6 +2757,18 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 - **结果**：基线 60 条 errors=0；正样本 tool_called/answered 100%、retrieval_hit 65%、faithful 95%、relevant 100%；easy 负样本 100% 拒答正确；hard 负样本 empty_retrieval 55% 但拒答正确 100%；多轮 retrieval_hit 80%、faithful/relevant 100%；消融：`--sufficiency` 无新增拒答收益、延迟 12.7→13.7s、出现 1 条模型循环 GraphRecursionError（保持默认关闭）；`--no-rewrite` 多轮 retrieval_hit 80%→70%、answered 90%→80%（保留 rewrite）；`none vs low` reasoning 5 条配对 hit 2/5→5/5 但延迟 18.9→32.0s、faithful 5/5→4/5，小样本保持默认 none。独立 judge vs 自评一致率 context/faithful/relevant 98.3%、refused 100%、refusal_appropriate 81.7%（`refusal_appropriate` 对正常作答无定义）；引用语义支撑 80/82=97.6%；手工留出集 Rerank+门控 12/12=100%（CI 75.7~100%）。
 - **收获**：独立 judge 确实更严格（抓到 pos-17 的过度推论），但 `refusal_appropriate` 这类字段必须在 prompt 里给出完整真值表，否则两模型对正常作答的默认判断不同；引用校验的“存在性”与“语义支撑”是两层问题，22 个占位引用能全部按 chunk_id 还原说明格式问题可以在解析层兜底，但提示词也应直接要求真实来源路径；手工留出集/人工抽检样本很小，只能作为可信度补丁，不能宣称外部效度解决。
 
+### 故事 52：工具轮次护栏——after_model 多出一个图节点，recursion_limit 预算被中间件吃掉
+
+- **问题**：P9 `--sufficiency` 的 `pos-18` 因模型重复调用 `search_knowledge` 触发 `GraphRecursionError`（API 层会 500）。想在 middleware 限制单轮工具轮次。
+- **第一版失败（负结果很有价值）**：用 `after_model` 返回 `{"jump_to":"end",...}` 补 ToolMessage + 提示。单测图通过，但真实的 v2 60 条评估出现 5 条 `GraphRecursionError`，护栏日志为空。查 `agent.get_graph().nodes` 发现每个 middleware hook 是**独立图节点**：`AnswerabilityMiddleware.before_model`、`ToolRoundGuardMiddleware.after_model`、`SummarizationMiddleware.before_model` 都各占一步；正常 2 轮工具调用 + 最终回答 = 3 次模型 × 3 个节点 + 2 次 tools，超过 `recursion_limit=10`，还没到护栏就超限。
+- **最终方案**：
+  - 改为 `wrap_model_call` / `awrap_model_call`（在模型节点内部替换响应，**不新增图节点**）：统计 `request.messages` 最后一条 human 之后带 `tool_calls` 的 AI 轮数；如果本次 `ModelResponse` 最后一消息带 `tool_calls` 且已有轮数 `>= max_rounds`，直接返回 `ModelResponse(result=[AIMessage(LOOP_GUARD_TEXT)])`（无 tool_calls → 图自然结束，不需要人工补 ToolMessage）；最终回答（无 tool_calls）照常放行。
+  - 实测步数：评估栈（Answerability+guard）循环模型 `max_rounds=2` 在 `limit≥9` 收束；完整生产栈（Answerability+guard+Summarization）正常 **2 轮工具调用需 `limit≥12`**，循环模型 `max_rounds=2` 也在 `limit≥12` 收束，`max_rounds=3` 需 `≥16`（约 `4*rounds+4`）。
+  - 因此默认 `RECURSION_LIMIT` 10→12、`AGENT_MAX_TOOL_ROUNDS=2`，Settings 校验 `4*rounds+4 ≤ recursion_limit`；`.env.example` 同步；`/chat`、`/chat/stream` 捕获 `GraphRecursionError` 降级为 200/中文提示（流式 `done` 带 `fallback: true`）。
+  - 修改 `SYSTEM_PROMPT` 引用格式（真实来源路径、禁止 `source` 占位符）；`JUDGE_PROMPT` 明确“资料足够正常作答 refusal_appropriate=true”。
+- **v2 复核结果**：e2e v2 63 作答/17 拒答、faithful 98.4%/relevance 96.8%、负样本 100%；multiturn v2 37.5%→85.0%（同 v1）；Agent v2 errors **0**、护栏触发 1 次（pos-18 收束，无 500/递归错误）、占位引用 **0**、正样本 faithful 90%/relevant 95%、多轮 hit 80%/answered 100%；v2 独立 judge 一致率 context/relevant/refusal_appropriate/refused 100%、faithful 93.3%；引用语义支撑 87/88=98.9%。
+- **收获**：**middleware 钩子在 LangGraph 里会变成图节点，`recursion_limit` 不是“模型调用次数”而是节点步数**；改 middleware 前先 `get_graph().nodes` + 脚本模型量步数；能改写响应就不新增钩子节点（`wrap_model_call`）；护栏、预算和启动校验要一起改，否则默认配置会误伤正常 2 轮检索。
+
 ---
 
 ## 总结
@@ -2809,5 +2822,6 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **运维边角与门禁扩面** | **高基数标签用路由模板；异常路径 finally 记账；MCP 单飞重连 + 失败回收 + ping；MySQL 非核心不阻断启动；索引损坏自愈；CSS hidden 失效；mypy 渐进扩到全部运行时模块** |
 | **第三方网关适配** | **OpenCode Go 是 OpenAI 兼容但要求自定义 UA + x-opencode-session；httpx event hook + ContextVar 按租户线程注入；openai 3.19 用 httpx2 客户端** |
 | **环境变量优先级 / reasoning 模型** | **系统环境变量会覆盖 `.env`，新提供方用独立 `OPENCODE_API_KEY` 优先；reasoning 模型会给辅助 prompt 生成 reasoning_content 吃光 max_tokens，需按网关关闭 reasoning** |
+| **工具循环护栏与步数预算** | **middleware 钩子=图节点，会挤占 recursion_limit；用 wrap_model_call 不新增节点；护栏轮次、recursion_limit=12、Settings 4×轮次+4≤limit 校验与 API GraphRecursion 降级配套** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**

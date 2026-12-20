@@ -8,11 +8,11 @@
 > P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）、
 > P9 全量 Agent 评估与评估可信度（60 条基线+消融、独立 judge 对照、引用语义核验、手工留出集、人工抽检、反馈并入脚本）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 154 个、集成测试 4 个，共 158 个全部通过：
+> 全部完成后：单元测试 163 个、集成测试 4 个，共 167 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 154 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 154 deselected
+pytest -m "not integration" -q   # 163 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 163 deselected
 ruff check .                     # All checks passed!
 mypy                             # Success: no issues found in 15 source files
 ```
@@ -2143,3 +2143,56 @@ python -m pytest -m integration -q    # 4 passed, 147 deselected
 - 评估产物：`eval/output/agent_eval_v1*`、`agent_eval_v1_self_judge*`、`agent_eval_v1_citations*`、`agent_eval_v1_manual_spotcheck.json`、`retrieval_holdout_v1*`
 - 测试：`tests/test_eval_rejudge.py`（5）、`tests/test_feedback_merge.py`（1）、`tests/test_observability.py` 新增占位引用测试（1）→ 单元测试 147→154，mypy 仍 15 模块。
 - 验证：`ruff check .`、`mypy`、`pytest -m "not integration"`（154 passed）、`pytest -m integration`（4 passed）全部通过。
+
+---
+
+## 十七、P9.1：Agent 工具轮次护栏 + 新口径评估复跑（2026-12-20）
+
+**背景（来自 P9 发现）**：
+1. P9 的 `--sufficiency` 消融中 `pos-18` 因模型多轮重复调用 `search_knowledge` 触发 `GraphRecursionError`，整条记 error/拒答并在 API 层会返回 500——这是生产可见的稳定性故障，不是评估小问题；
+2. P9 60 条基线运行于刚澄清 `SYSTEM_PROMPT` / `JUDGE_PROMPT` 之前；旧 `eval_e2e`（80+20）与 `eval_multiturn`（40 条）仍用 DeepSeek 旧模型口径；需要统一到 OpenCode Go + 澄清后的 prompt + 独立 judge。
+
+### 17.1 工具轮次护栏与 GraphRecursion 降级
+
+- 新增 `rag_api.settings.agent_max_tool_rounds`（`AGENT_MAX_TOOL_ROUNDS`，默认 **2**，ge=1）；`Settings` 校验 `4*AGENT_MAX_TOOL_ROUNDS+4 <= RECURSION_LIMIT`；默认 `RECURSION_LIMIT` 从 10 提到 **12**（原因见下）。
+- 新增 `ToolRoundGuardMiddleware(AgentMiddleware)`（`rag_api/api_agent.py`）：
+  - 用 `wrap_model_call` / `awrap_model_call` 包在模型节点内部——**不新增图节点**（此前用 `after_model` 的版本在 LangGraph 里会多出一个 `ToolRoundGuardMiddleware.after_model` 节点，挤占 recursion_limit 步数）；
+  - 统计 `request.messages` 中最后一条 human 之后「带 `tool_calls` 的 AI 消息」轮数（历史轮次不累计）；
+  - 如果模型本次 `ModelResponse` 的最后一个消息带 `tool_calls`，且此前已有轮数 `>= max_rounds`（即正在发起第 `max_rounds+1` 轮工具调用），把响应替换成 `ModelResponse(result=[AIMessage(LOOP_GUARD_TEXT)], structured_response=...)`：无 `tool_calls`，图自然结束、本轮工具不执行；不需要人工补 ToolMessage；
+  - 最终回答（无 `tool_calls`）即使在轮次用满时也正常放行；
+  - 指标 `rag_tool_round_limit_total`；`LOOP_GUARD_TEXT = "检索步骤过多，已停止继续调用工具。请缩小问题范围或换一种问法后重试。"`；
+  - 接入 `api_agent.lifespan`（`AnswerabilityMiddleware` 后、`SummarizationMiddleware` 前）与 `eval/eval_agent.py` 同一 middleware 列表（评估测的就是线上护栏）。
+- **步数预算实测（关键坑）**：`AnswerabilityMiddleware.before_model` 与 `SummarizationMiddleware.before_model` 各自是独立图节点，每次模型调用都要经过；`wrap_model_call` 不增加节点。用“必调工具”的脚本模型测：
+  - 评估栈（Answerability + wrap guard，无 Summarization）：循环模型 `max_rounds=2` 在 `limit≥9` 收束；`max_rounds=3` 需 `limit≥12`；正常 2 轮工具调用 + 最终回答在 `limit=10` 可完成。
+  - 生产完整栈（Answerability + wrap guard + Summarization）：正常 2 轮 + 最终回答需 `limit≥12`（limit=10 会 GraphRecursionError）；循环模型 `max_rounds=2` 在 `limit≥12` 收束；`max_rounds=3` 需 `limit≥16`（`4*rounds+4`）。
+  - 因此默认 `RECURSION_LIMIT=12`、`AGENT_MAX_TOOL_ROUNDS=2`，并在 Settings 校验 `4*rounds+4 ≤ recursion_limit`，避免只调大轮次导致启动即超限。
+  - 说明：P9 之前记录里的 `recursion_limit=10` 是历史值；默认改为 12 后，正常 2 轮工具调用在完整中间件栈下不再有误触发风险。
+- API 兜底降级（护栏之外的意外递归）：
+  - `friendly_error` 将 `GraphRecursionError` 映射为 `LOOP_GUARD_TEXT`；
+  - `/chat` 捕获 `GraphRecursionError`：返回 HTTP 200 `reply=LOOP_GUARD_TEXT`、空 citations、写 MySQL 展示层、指标 `rag_agent_recursion_fallback_total`（不再 500）；
+  - `/chat/stream` 在 `astream` 循环处捕获：发出 `token` 事件（降级文本）+ `done` 事件（带 `"fallback": true`），不发送 `error`，同样写 MySQL；指标 `rag_agent_recursion_fallback_total`。
+- 新增 `tests/test_tool_guard.py`（9 个测试）：wrap 响应替换、历史轮隔离、最终回答放行、真实 `create_agent` 脚本循环模型同步/异步停止、完整中间件栈 2 轮正常回答在 limit=12 通过、Settings 默认/校验、`friendly_error`、`/chat` 与 `/chat/stream` 降级响应。
+- **局限**：护栏是轮次硬上限，不判断已有检索结果是否足够；触发时返回固定收束文本而不是基于已有上下文再生成（避免多一次不确定的模型调用）；若业务需要“超轮次仍作答”，后续可替换成带 `tool_choice=none` 的有限定答。
+
+### 17.2 新模型 + 澄清后的 prompt 评估复跑（v2）
+
+- **端到端 v2（`eval/eval_e2e.py` → `eval/output/e2e_v2_summary.json`）**：回答 `deepseek-v4.1-flash`（reasoning none）、独立 judge `gpt-6-luna`（澄清 `JUDGE_PROMPT`）；answerable 80：**63 作答 / 17 拒答**（12 条空检索；旧 v1 为 60/20）；faithfulness **98.4%（62/63，CI 91.5~99.7%）**、relevance **96.8%（61/63，CI 89.1~99.1%）**、unsupported claim 1/63（1.6%）；负样本拒答 100%（20/20，19/20 空检索）。2×2：hit/faithful 42、hit/unfaithful 1、miss/faithful 20。旧 `e2e.jsonl`/`e2e_summary.json`（v1，deepseek-chat 回答+judge，60 作答/20 拒答、faithful/relevance 100%）保留历史对比。延迟检索 P50 7.6s（本轮机器负载；此前约 2.0s）、生成 P50 1.4s、judge P50 1.3s。
+- **多轮改写 v2（`eval/eval_multiturn.py` → `eval/output/multiturn_v2_summary.json`）**：改写模型 `deepseek-v4.1-flash`（reasoning none）；raw 37.5% → rewritten 85.0%，配对 +47.5%（p<0.001）；40/40 改写、错误 0、空检索 15→2，与旧 v1 一致。
+- **Agent 全链路 v2（60 条，澄清 prompt + 护栏 + `RECURSION_LIMIT=12`；`agent_eval_v2_summary.json`）**：
+  - 正样本 n=20：tool_called **100%**、answered **100%**、retrieval_hit **70.0%**（CI 48.1~85.5%）、faithful **90.0%**（18/20）、relevant **95.0%**（19/20）、errors **0**；
+  - easy n=10：empty_retrieval/refused/refusal_correct 均 100%；hard n=20：empty_retrieval **65%**（13/20）、refused/refusal_correct 100%；
+  - 多轮 n=10：rewrite_changed 100%、tool_called 100%、retrieval_hit 80%、answered 100%、relevant 100%、faithful 90%（9/10）、errors 0；延迟均值 10.7s / 最大 37.4s；
+  - **护栏触发 1 次**：pos-18（模型重复检索）在准备第 3 轮工具调用时被替换为 `LOOP_GUARD_TEXT`，无 `GraphRecursionError`（同一题在 P9 v1 `--sufficiency` 中曾 error）；judge 判 faithful=True/relevant=False，`refused=0`（非固定拒答文本）故 answered 计 20/20；
+  - **占位引用 0 条**（v1 7 条/22 个引用）：澄清 `SYSTEM_PROMPT` 后所有回答使用真实 `[source#chunk_id]`；
+  - v2 独立 judge 重评对照：`context_sufficient`/`relevant`/`refusal_appropriate`/`refused` 一致率均 **100%**，`faithful` **93.3%（56/60）**；独立 judge faithful 90% vs 自评 95%；4 条分歧：pos-7、pos-17、mt-019（独立更严）与 pos-18（护栏提示自判 false、独立判 true）；
+  - v2 引用语义核验：29 条作答行 88 个引用，**87/88=98.9%** 被原文支撑，1 条不支持（pos-7 的 1/MRR 解释超出原文）。
+  - 中途踩坑记录：第一版护栏用 `after_model` 钩子新增一个图节点，+2 轮正常回答在 `recursion_limit=10` 下就会失败（出现 5 条 GraphRecursionError）；改用 `wrap_model_call` 后不新增节点；但 `AnswerabilityMiddleware`/`SummarizationMiddleware` 的 before_model 节点仍计步，完整栈正常 2 轮需 `limit≥12`，故默认 `RECURSION_LIMIT` 10→12、`AGENT_MAX_TOOL_ROUNDS=2` 并加 `4*rounds+4 ≤ limit` 校验；最终 v2 errors=0。
+- **附带修复**：发现并补 `rag_core.citations.normalize_answer_refs`（占位 `[source#chunk_id]` 按唯一 chunk_id 还原）；澄清 `SYSTEM_PROMPT` 禁止 source 占位、`JUDGE_PROMPT` 明确“资料足够且正常作答 `refusal_appropriate=true`”（P9 旧结果注明口径）。
+
+### 17.3 修改清单与验证
+
+- 代码：`rag_api/settings.py`（`agent_max_tool_rounds=2` + 关系校验）、`rag_api/api_agent.py`（`ToolRoundGuardMiddleware` + `GraphRecursionError` 降级 + `LOOP_GUARD_TEXT`）、`eval/eval_agent.py`（接入护栏）、`eval/eval_e2e.py`（澄清 judge prompt）、`rag_core/citations.py`（占位引用归一）、`rag_core/feedback_export.py`、`rag_api/api_agent.py` SYSTEM_PROMPT 澄清、`.env.example`（judge 示例 gpt-6-luna / Agent 护栏参数）
+- 脚本：`eval/rejudge_agent_eval.py`、`eval/verify_citations.py`、`scripts/merge_reviewed_feedback.py`、`eval/holdout_manual_v1.json`
+- 评估产物：`e2e_v2*`、`multiturn_v2*`、`agent_eval_v2*` 及对 v2 的 `self_judge`/`citations`/`manual_spotcheck`；旧 v1 / `e2e_summary.json` / `multiturn_v1*` 保留历史
+- 测试：`tests/test_tool_guard.py`（9）、`tests/test_eval_rejudge.py`（5）、`tests/test_feedback_merge.py`（1）、`tests/test_observability.py`（+1 占位引用）、`tests/test_llm.py`（12）；单元测试 154→163
+- 验证：`ruff check .`、`mypy`（15 模块）、`pytest -m "not integration"`（163 passed）、`pytest -m integration`（4 passed）；本轮未改 `docs/` 语料/索引。
