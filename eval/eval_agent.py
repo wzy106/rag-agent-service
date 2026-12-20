@@ -43,6 +43,7 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.memory import InMemorySaver
 
 from rag_api.api_agent import (
+    AGENT_MAX_TOOL_ROUNDS,
     AGENT_MODEL,
     ENABLE_QUERY_REWRITE,
     ENABLE_SUFFICIENCY_CHECK,
@@ -54,6 +55,7 @@ from rag_api.api_agent import (
     SUFFICIENCY_TIMEOUT,
     SYSTEM_PROMPT,
     AnswerabilityMiddleware,
+    ToolRoundGuardMiddleware,
     McpSessionManager,
     resolve_query,
 )
@@ -250,7 +252,10 @@ async def run_eval(args) -> int:
         agent = create_agent(
             model,
             tools=tools,
-            middleware=[AnswerabilityMiddleware(sufficiency_check=sufficiency_checker)],
+            middleware=[
+                AnswerabilityMiddleware(sufficiency_check=sufficiency_checker),
+                ToolRoundGuardMiddleware(AGENT_MAX_TOOL_ROUNDS),
+            ],
             checkpointer=InMemorySaver(),
             system_prompt=SYSTEM_PROMPT,
         )

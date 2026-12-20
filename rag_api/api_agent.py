@@ -19,13 +19,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 from langchain.agents import create_agent
-from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware, hook_config
+from langchain.agents.middleware import AgentMiddleware, ModelResponse, SummarizationMiddleware, hook_config
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.tools import load_mcp_tools
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.errors import GraphRecursionError
 
 from rag_core.query_rewrite import (
     build_rewrite_messages,
@@ -49,6 +50,7 @@ AGENT_MODEL = settings.agent_model
 DEEPSEEK_API_KEY = settings.llm_api_key
 DEEPSEEK_BASE_URL = settings.deepseek_base_url
 RECURSION_LIMIT = settings.recursion_limit
+AGENT_MAX_TOOL_ROUNDS = settings.agent_max_tool_rounds
 MAX_TOKENS = settings.max_tokens
 MAX_MESSAGE_CHARS = settings.max_message_chars
 
@@ -69,6 +71,7 @@ SUFFICIENCY_MODEL = settings.sufficiency_model_name
 SUFFICIENCY_TIMEOUT = settings.sufficiency_timeout
 REFUSAL_TEXT = "根据现有资料无法回答。"
 EMPTY_RETRIEVAL_MARKER = "知识库中没有找到相关信息"
+LOOP_GUARD_TEXT = "检索步骤过多，已停止继续调用工具。请缩小问题范围或换一种问法后重试。"
 SYSTEM_PROMPT = (
     "你是一个知识助手，回答问题时优先调用 search_knowledge 工具查询知识库。\n"
     "规则：\n"
@@ -226,6 +229,8 @@ def friendly_error(e: Exception) -> str:
     把异常映射成用户可读的错误提示。
     用异常类型和 HTTP 状态码判断，不做自然语言子串匹配（避免 rate 匹配到 generate 之类的误判）。
     """
+    if isinstance(e, GraphRecursionError):
+        return LOOP_GUARD_TEXT
     status = getattr(e, "status_code", None)
     if status == 401:
         return "模型服务认证失败，请联系管理员"
@@ -469,6 +474,64 @@ class AnswerabilityMiddleware(AgentMiddleware):
             }
         return None
 
+
+
+class ToolRoundGuardMiddleware(AgentMiddleware):
+    """单轮工具调用轮次护栏：超过上限就替换模型响应并停止继续调用工具。
+
+    通过 wrap_model_call 包在模型节点内部（不新增图节点，避免挤占
+    recursion_limit 步数预算）。只统计最后一条 human 之后「带 tool_calls 的
+    AI 消息」轮数：如果模型准备发起第 max_rounds+1 轮工具调用，就把本次响应
+    替换成 AIMessage(LOOP_GUARD_TEXT)（无 tool_calls → 图自然结束），不再执行
+    工具，也不会撞上 GraphRecursionError。历史轮次的工具调用不累计。
+    """
+
+    def __init__(self, max_rounds: int = 2):
+        super().__init__()
+        self.max_rounds = max(1, int(max_rounds))
+
+    @staticmethod
+    def _tool_rounds_after_last_human(messages) -> int:
+        last_human = -1
+        for i in range(len(messages) - 1, -1, -1):
+            if getattr(messages[i], "type", None) == "human":
+                last_human = i
+                break
+        if last_human < 0:
+            return 0
+        return sum(
+            1
+            for msg in messages[last_human + 1:]
+            if getattr(msg, "type", None) == "ai"
+            and (getattr(msg, "tool_calls", None) or [])
+        )
+
+    def _maybe_guard(self, request, response):
+        result = getattr(response, "result", None) or []
+        if not result:
+            return response
+        last = result[-1]
+        if not (getattr(last, "tool_calls", None) or []):
+            return response
+        prior_rounds = self._tool_rounds_after_last_human(
+            getattr(request, "messages", []) or []
+        )
+        if prior_rounds < self.max_rounds:
+            return response
+        METRICS.inc("rag_tool_round_limit_total")
+        print(
+            f"[护栏] 单轮工具调用超过 {self.max_rounds} 轮，停止继续检索并收束回答"
+        )
+        return ModelResponse(
+            result=[AIMessage(content=LOOP_GUARD_TEXT)],
+            structured_response=getattr(response, "structured_response", None),
+        )
+
+    def wrap_model_call(self, request, handler):
+        return self._maybe_guard(request, handler(request))
+
+    async def awrap_model_call(self, request, handler):
+        return self._maybe_guard(request, await handler(request))
 
 def _state_messages(state) -> list:
     values = getattr(state, "values", state)
@@ -812,6 +875,8 @@ async def lifespan(app: FastAPI):
                     # 检索返回空结果时直接结束并注入拒答，不让模型凭先验继续生成；
                     # 非空资料时可选做回答层充分性检查
                     AnswerabilityMiddleware(sufficiency_check=sufficiency_checker),
+                    # 限制单轮工具调用轮次，防止模型反复检索撞上 GraphRecursionError
+                    ToolRoundGuardMiddleware(AGENT_MAX_TOOL_ROUNDS),
                     # 消息数达到阈值时摘要压缩较早历史，只保留最近 KEEP 条
                     SummarizationMiddleware(
                         model=model,
@@ -1073,6 +1138,14 @@ async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
         tool_texts = _turn_tool_texts(result["messages"])
         citations, invalid_citations = validate_citations(tool_texts, answer)
         _record_answer_metrics(tool_texts, answer)
+    except GraphRecursionError as e:
+        # 兜底：护栏之外的递归上限异常降级为 200 + 友好提示，不暴露 500
+        print(f"[护栏] {type(e).__name__}: {str(e)}")
+        METRICS.inc("rag_agent_recursion_fallback_total")
+        answer = LOOP_GUARD_TEXT
+        tool_texts = await _state_turn_tools(agent, config)
+        citations, invalid_citations = [], []
+        _record_answer_metrics(tool_texts, answer)
     except Exception as e:
         print(f"[错误] {type(e).__name__}: {str(e)}")
         raise HTTPException(status_code=500, detail=friendly_error(e))
@@ -1159,10 +1232,18 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
 
             resolved_message = await resolve_query(agent, rewriter_model, config, payload.message)
             parts = []
-            async for text in iter_answer_text(agent, resolved_message, config):
-                parts.append(text)
-                METRICS.inc("rag_stream_chunks_total")
-                yield _sse("token", {"text": text})
+            fallback_used = False
+            try:
+                async for text in iter_answer_text(agent, resolved_message, config):
+                    parts.append(text)
+                    METRICS.inc("rag_stream_chunks_total")
+                    yield _sse("token", {"text": text})
+            except GraphRecursionError as e:
+                print(f"[护栏] {type(e).__name__}: {str(e)}")
+                METRICS.inc("rag_agent_recursion_fallback_total")
+                fallback_used = True
+                parts.append(LOOP_GUARD_TEXT)
+                yield _sse("token", {"text": LOOP_GUARD_TEXT})
 
             full_answer = "".join(parts)
             if not full_answer:
@@ -1202,10 +1283,10 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
                 print(f"[MySQL 写入失败] {type(e).__name__}: {str(e)}")
 
             elapsed_ms = (time.time() - start_time) * 1000
-            yield _sse(
-                "done",
-                {"thread_id": thread_id, "elapsed_ms": round(elapsed_ms, 1)},
-            )
+            done_payload = {"thread_id": thread_id, "elapsed_ms": round(elapsed_ms, 1)}
+            if fallback_used:
+                done_payload["fallback"] = True
+            yield _sse("done", done_payload)
 
         except asyncio.CancelledError:
             # 客户端断连，不要 yield，直接抛出

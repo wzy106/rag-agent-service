@@ -28,7 +28,11 @@ class Settings(BaseSettings):
     deepseek_base_url: str | None = None
 
     agent_model: str = "deepseek-chat"
-    recursion_limit: int = Field(default=10, ge=1)
+    # 完整栈（Answerability + Summarization 的 before_model 节点也计步）默认 12：可容纳 2 轮工具调用 + 最终回答。
+    recursion_limit: int = Field(default=12, ge=1)
+    # 单轮最多允许几轮「模型返回 tool_calls」；超过后 middleware 直接收束，避免撞 recursion_limit。
+    # 实测完整栈护栏触发需 4*rounds+4 <= recursion_limit（默认 2 + 12）。
+    agent_max_tool_rounds: int = Field(default=2, ge=1)
     max_tokens: int = Field(default=2000, ge=1)
     max_message_chars: int = Field(default=8000, ge=1)
     history_trigger_messages: int = Field(default=20, ge=2)
@@ -66,6 +70,11 @@ class Settings(BaseSettings):
     def _validate_relations(self) -> "Settings":
         if self.history_keep_messages >= self.history_trigger_messages:
             raise ValueError("HISTORY_KEEP_MESSAGES 必须小于 HISTORY_TRIGGER_MESSAGES")
+        if self.agent_max_tool_rounds * 4 + 4 > self.recursion_limit:
+            raise ValueError(
+                "AGENT_MAX_TOOL_ROUNDS 过大：需保证 4*AGENT_MAX_TOOL_ROUNDS+4 <= RECURSION_LIMIT"
+                f"（当前 {self.agent_max_tool_rounds} / {self.recursion_limit}）"
+            )
         return self
 
     @property
