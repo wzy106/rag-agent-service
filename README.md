@@ -86,11 +86,12 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **引用校验**：系统提示要求回答标注 `[source#chunk_id]`；API 返回 `citations[*].cited` 与 `invalid_citations`（引用不存在来源的标记）
 - **可观测性闭环**：结构化 JSON 访问日志（含 `request_id`/`trace_id`）+ `/metrics` Prometheus 指标 + 可选 OpenTelemetry OTLP 追踪（`X-Trace-ID` 响应头）；指标 path 使用路由模板（未知路径聚合 `<unmatched>`，避免高基数标签）、注册表线程安全、未捕获异常也记 500、可选 `METRICS_TOKEN` 保护 `/metrics`；配套 Prometheus 抓取/告警规则、Grafana 仪表盘、Jaeger 的可选 monitoring compose 栈；多 worker 指标聚合支持 `PROMETHEUS_MULTIPROC_DIR`
 - **部署安全硬化**：CORS 白名单（production 禁止 `*`）、容器非 root（uid 10001）、MySQL/Redis 仅绑定 `127.0.0.1`、Docker `HEALTHCHECK`、`pydantic-settings` 启动校验、`requirements.lock` 直接依赖锁定
-- **工程门禁**：CI 运行 `ruff check .` + `mypy`（全部 14 个运行时模块，含 `api_agent.py` / `search.py` / `ingestion.py`）+ 单元测试；`scripts/docker_smoke.py` 与手动 `Docker Smoke` workflow 校验镜像构建、非 root 用户、HEALTHCHECK 与 compose 配置
+- **工程门禁**：CI 运行 `ruff check .` + `mypy`（全部 15 个运行时模块，含 `api_agent.py` / `search.py` / `ingestion.py`）+ 单元测试；`scripts/docker_smoke.py` 与手动 `Docker Smoke` workflow 校验镜像构建、非 root 用户、HEALTHCHECK 与 compose 配置
 - **Agent 护栏**：`recursion_limit`（默认 10）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸；系统提示声明工具资料是数据而非指令，降低间接提示注入风险
 - **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MCP 支持 `send_ping` 探活；MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
 - **友好错误处理**：异常映射为可读提示，不泄漏 API key、路径等内部信息
 - **RAG 评估**：267 条 v3 测试项（evidence chunk + 多金标），5 种策略对比 + candidate/final 分阶段指标 + 随机基线 + Wilson/bootstrap 置信区间
+- **LLM 提供方适配**：OpenAI 兼容端点（示例 OpenCode Go `deepseek-v4.1-flash`）；自动注入自定义 `User-Agent` 与 `x-opencode-session`，支持每租户线程稳定会话标识
 - **测试集自动生成**：脚本用 DeepSeek API 批量生成带 evidence chunk 的问题
 - **阈值标定**：easy/hard 负样本距离分布 + PR 曲线，分别报告 FPR / FDR
 - **端到端评估**：LLM-as-judge 评 faithfulness / relevance / refusal，并输出「检索命中 × 回答忠实」2×2 交叉表
@@ -325,18 +326,26 @@ curl -X POST http://127.0.0.1:8000/feedback \
 复制 `.env.example` 为 `.env`，填写：
 
 ```env
-DEEPSEEK_API_KEY=sk-xxx
-DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
+OPENCODE_API_KEY=oc_sk_xxx
+DEEPSEEK_BASE_URL=https://opencode.ai/inference/go/openai/v1
+AGENT_MODEL=deepseek-v4.1-flash
+OPENCODE_REASONING_EFFORT=none
+QUERY_REWRITE_MODEL=deepseek-v4.1-flash
+SUFFICIENCY_MODEL=deepseek-v4.1-flash
 MYSQL_PASSWORD=your_mysql_password
 API_KEY=your-secret-key-here
 RATE_LIMIT_PER_MINUTE=20
 ```
 
+> **OpenCode Go 接入说明**：`DEEPSEEK_*` 是沿用下来的变量名，实际可指向任意 OpenAI 兼容 Chat Completions 端点；当前示例用 OpenCode Go（`https://opencode.ai/inference/go/openai/v1`，模型 `deepseek-v4.1-flash`，支持 tools/1M context）。OpenCode Go 网关要求自定义 `User-Agent` 与 `x-opencode-session`（缺失会返回 `400 MissingSessionID`），`rag_core/llm.py` 用 httpx request event hook 自动注入：`User-Agent: rag-agent-service/1.0`，`x-opencode-session` 按当前租户线程映射（非 ASCII/含空格线程标识取 SHA-256 前 32 位）；评估/生成脚本共用同一客户端构造器。API Key（`oc_sk_...`）填到项目根目录 `.env` 的 `OPENCODE_API_KEY=`；`DEEPSEEK_API_KEY` 仅作为旧变量回退。独立变量名可避免系统里残留的旧 `DEEPSEEK_API_KEY` 环境变量（优先级高于 `.env`）把新 key 顶掉。OpenCode Go 上 `deepseek-v4.1-flash` 默认开启 reasoning：主 Agent 由 `OPENCODE_REASONING_EFFORT` 控制（默认 `none`，防止多轮工具调用循环/耗尽 `max_tokens`，需要深度思考可设 `low/high/max`）；judge/改写/充分性/测试集生成等结构化辅助任务固定发 `reasoning_effort: none`（仅 OpenCode Go 端点），避免 `reasoning_content` 占满 `max_tokens` 导致 `content` 为空。如切回 DeepSeek 官方，只需改 `DEEPSEEK_BASE_URL`、模型名与 key 变量，`reasoning_effort` 自动不发。
+
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `DEEPSEEK_API_KEY` | — | DeepSeek API 密钥 |
-| `DEEPSEEK_BASE_URL` | — | DeepSeek API 地址 |
-| `ANSWER_MODEL` | `deepseek-chat` | 端到端评估的回答模型（可选） |
+| `OPENCODE_API_KEY` | — | **推荐填写**：LLM API 密钥（OpenCode Go 填 `oc_sk_...`）；优先于 `DEEPSEEK_API_KEY` 且不受旧系统环境变量覆盖 |
+| `DEEPSEEK_API_KEY` | — | 旧变量名兼容回退（仅当 `OPENCODE_API_KEY` 为空时使用） |
+| `DEEPSEEK_BASE_URL` | — | OpenAI 兼容 API 地址（OpenCode Go：`https://opencode.ai/inference/go/openai/v1`；DeepSeek 官方：`https://api.deepseek.com/v1`） |
+| `OPENCODE_REASONING_EFFORT` | `none` | 仅 OpenCode Go 生效：主 Agent 的 `reasoning_effort`（`none` 关闭 reasoning；可设 `low/high/max`） |
+| `ANSWER_MODEL` | `deepseek-chat` | 端到端评估的回答模型（可选；OpenCode Go 示例配置为 `deepseek-v4.1-flash`） |
 | `JUDGE_MODEL` | `deepseek-chat` | LLM-as-judge 模型（可选，换模型可降低自评偏好） |
 | `JUDGE_API_KEY` | 复用 `DEEPSEEK_API_KEY` | judge 的 API key（可选） |
 | `JUDGE_BASE_URL` | 复用 `DEEPSEEK_BASE_URL` | judge 的 base URL（可选） |
@@ -350,7 +359,7 @@ RATE_LIMIT_PER_MINUTE=20
 | `HISTORY_KEEP_MESSAGES` | `10` | 摘要后保留最近多少条消息（必须小于触发阈值） |
 | `MYSQL_POOL_SIZE` | `5` | MySQL 连接池最大连接数（aiomysql，池懒加载） |
 | `RATE_LIMIT_PER_MINUTE` | `20` | 每分钟限流配额（按租户计） |
-| `AGENT_MODEL` | `deepseek-chat` | Agent 使用的对话模型 |
+| `AGENT_MODEL` | `deepseek-chat` | Agent 使用的对话模型（OpenCode Go 示例：`deepseek-v4.1-flash`） |
 | `RECURSION_LIMIT` | `10` | Agent 最大递归步数（防死循环） |
 | `MAX_TOKENS` | `2000` | 单次生成最大 token 数 |
 | `ENABLE_QUERY_REWRITE` | `1` | 置 `0` 关闭多轮 query rewrite（无历史/首轮自动跳过） |
@@ -448,11 +457,12 @@ pytest                        # 全部
 | 单元（`test_agent_refusal.py`） | middleware 空检索拒答、历史轮次不误伤、真实 `create_agent` 图跳转（假模型只调 1 次）、非空结果正常作答、流式从 state 兜底拒答、异步充分性拦截/fail-open | 否 |
 | 单元（`test_sufficiency.py` / `test_agent_eval_helpers.py`） | 充分性 prompt 构造、JSON 解析（含字符串内花括号/额外文字/空格）与默认值、checker 调用、评估脚本的工具引用/最终回答/拒答判定/Wilson 速率计算 | 否 |
 | 单元（`test_observability.py`） | 指标注册表/Prometheus 文本渲染/线程安全、路由模板标签与 `<unmatched>` 聚合、未捕获异常 500 记录、`METRICS_TOKEN` 鉴权、JSON 结构化日志、`/metrics`、CORS 白名单、Settings 生产校验、引用校验、反馈导出 | 否 |
+| 单元（`test_llm.py`） | OpenCode Go 客户端适配：session id 规范化（非 ASCII/空格哈希）、自定义 `User-Agent` + `x-opencode-session` event hook、ChatOpenAI/AsyncOpenAI 构造、按租户线程设置并重置 session、`OPENCODE_API_KEY` 优先于旧 `DEEPSEEK_API_KEY`、`reasoning_effort` 仅对 OpenCode Go 生效 | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
-当前本地验证：**135 单元 + 4 集成 = 139 passed**（集成测试需本地模型与索引）。
+当前本地验证：**147 单元 + 4 集成 = 151 passed**（集成测试需本地模型与索引）。
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
-- **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（14 个运行时模块）、单元测试（集成测试需下载模型，CI 跳过）
+- **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（15 个运行时模块）、单元测试（集成测试需下载模型，CI 跳过）
 - **Docker Smoke**：`.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`）构建镜像、校验非 root uid 10001 / HEALTHCHECK / compose（含 monitoring）配置与非 root import；本地全栈冒烟用 `scripts/docker_smoke.py`
 - `rag_core.search` 对 sentence-transformers 做懒加载，没装 torch 时也能导入跑纯函数测试
 - 测试用的 API key 固定为 `key_alice` / `key_bob`，不读真实 `.env`
@@ -743,10 +753,12 @@ python eval/analyze_rerank.py \
 | **MySQL 非核心降级** | **启动期建表失败只告警不阻断；首次访问延迟重试建表，仍失败则由保存侧吞掉/读取侧 503** |
 | **索引容错** | **manifest 匹配但 `load_local` 失败（损坏/版本不兼容）自动重建；docs 按 POSIX 相对路径排序消除跨平台顺序差异** |
 | **间接提示注入防护** | **系统提示声明工具资料是数据不是指令，忽略资料中要求改规则/泄露提示/调用其他工具的内容** |
+| **LLM 网关头适配** | **OpenCode Go 等 OpenAI 兼容网关要求自定义 UA 与会话头：httpx event hook + ContextVar 在发请求时注入，ChatOpenAI 与 AsyncOpenAI 共用；会话 id 哈希保证 header-safe** |
+| **密钥变量优先级与 reasoning 控制** | **`OPENCODE_API_KEY` 独立变量避免旧系统环境变量覆盖 `.env`；`deepseek-v4.1-flash` 结构化辅助任务固定 `reasoning_effort=none`，主 Agent 由 `OPENCODE_REASONING_EFFORT` 配置（默认 none）** |
 | **引用校验 + 反馈回流** | **系统提示要求 `[source#chunk_id]`；API 校验 cited/invalid_citations；`export_feedback_badcases.py` 导出差评** |
 | **Prometheus + Grafana + Jaeger 监控栈** | **Prometheus 抓取/告警规则、Grafana 仪表盘预置、Jaeger OTLP 收集器作为可选 compose overlay；多 worker 指标走 MultiProcessCollector** |
 | **OpenTelemetry 可选追踪** | **默认 no-op，`OTEL_TRACING_ENABLED=1` 启用；中间件创建 http.request span，返回 X-Trace-ID 并写入 JSON 日志** |
-| **mypy + Docker Smoke 门禁** | **CI 的 mypy 扩到全部 14 个运行时模块；手动 workflow 校验镜像非 root/HEALTHCHECK/compose 配置** |
+| **mypy + Docker Smoke 门禁** | **CI 的 mypy 扩到全部 15 个运行时模块；手动 workflow 校验镜像非 root/HEALTHCHECK/compose 配置** |
 | **Agent 路径拒答** | **工具空结果时 middleware `jump_to=end` 注入固定拒答；非空资料再过 LLM 充分性检查（fail-open）；非空但不足由 system prompt 约束** |
 | **回答层充分性** | **reranker 分数门控后仍可能放过 near-domain 资料；生成前用 LLM-as-checker 判资料是否包含关键事实，失败不阻断主流程** |
 | **多轮 query rewrite** | **指代/省略改写后才能检索命中（raw 37.5%→改写 85.0%）；有历史才触发、失败回退原问题；线上与评估共用 prompt** |
@@ -771,12 +783,13 @@ python eval/analyze_rerank.py \
 - `requirements.lock` 锁定直接依赖版本（含 `torch==2.14.1+cpu` 及可观测性依赖）；传递依赖仍由 pip 解析，尚未做全量哈希锁定
 - 多 worker 指标聚合依赖 `PROMETHEUS_MULTIPROC_DIR` 在启动前设置并清理目录；进程内单 worker 默认开箱即用。MCP 子进程指标/追踪尚未接入主进程 `/metrics` 与 trace（需独立服务化后补齐）；`/readyz` 已通过 `send_ping` 探活，但 MCP 子进程仍随 API 进程生命周期管理
 - Docker 冒烟脚本与 `Docker Smoke` workflow 已提供；本地执行时 Docker Desktop daemon 未启动导致未完成镜像构建验证，需在有可用 Docker daemon 的环境运行
-- `mypy` 已覆盖 14 个运行时模块（`rag_api/api_agent.py`、`rag_api/settings.py`、全部 `rag_core/*.py`、`mcp_test/mcp_rag_server.py`）；`eval/`、`scripts/`、`tests/` 仍不在 mypy 目标内
+- `mypy` 已覆盖 15 个运行时模块（`rag_api/api_agent.py`、`rag_api/settings.py`、全部 `rag_core/*.py`、`mcp_test/mcp_rag_server.py`）；`eval/`、`scripts/`、`tests/` 仍不在 mypy 目标内
 - `/metrics` 可通过 `METRICS_TOKEN` 加 Bearer 鉴权（默认未设置=开放），`/demo` 仍是公开静态页，生产需反代/隔离；Grafana 默认密码仍需修改
 - SSE 协议已从旧版 `data: {"text"}` + `[DONE]` 改为具名事件（`token/tool/citations/error/done`），旧客户端需要同步适配
 - 引用校验只能发现“回答引用了不存在的来源”，不能保证每条结论都被引用或引用与结论语义一致
 - 反馈导出只做 JSONL 导出，尚未自动合并进评估集/标注流程
 - **Rerank 基准**（`eval/benchmark_rerank.py`，6 条样本×20 候选）：torch 14 线程/512 约 1.45s/query；降 `max_length` 无收益（文本未触及截断），降线程更慢；ONNX FP32 0.80x、INT8 0.98x 且 INT8 分数漂移（top5 重合 4.33/5）→ 未采用，保持 torch 默认与现有阈值
+- 第三方 LLM 网关（如 OpenCode Go）的模型可用性、配额与是否要求客户端头取决于其订阅策略；`User-Agent`/`x-opencode-session` 与 `reasoning_effort` 适配已用真实 key 做最小冒烟（非流式/流式/工具调用/judge/改写/充分性），但 API Key 不入仓库（`.env` 已忽略）；切换提供方或模型后需重新验证。注意 `reasoning_effort=none` 是 OpenCode Go + deepseek-v4.1-flash 实测结论，其他模型可能不同
 - **Rerank 单次精排 CPU 上约 2~7 秒**（20 候选，不同机器/负载实测）；精确 query 缓存命中时跳过粗排与精排；首次/未命中仍承担该耗时
 - 检索缓存是**进程内精确匹配**，不跨进程共享；多副本部署时各自预热
 - 索引 manifest 校验只比对 docs 指纹和模型名，不检测词表/切分配置变化（改切分参数需手动重建）

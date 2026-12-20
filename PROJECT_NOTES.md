@@ -33,7 +33,7 @@
 | 多轮改写（40 条） | 直接检索 raw 命中 37.5%（15/40）→ 改写后 **85.0%**（34/40）；配对差 +47.5%（95% CI +32.5~+62.5，p<0.001） | `eval/output/multiturn_v1_summary.json` |
 | Agent 全链路评估（`eval_agent.py`） | 已接线并完成 1 条冒烟；**60 条全量未跑**（DeepSeek 402 余额耗尽）；充分性检查默认关闭 | 余额恢复后补跑 |
 | Reranker 延迟基准 | torch 14 线程/512：**1.447s/query**（6×20）；ONNX FP32 0.80x、INT8 0.98x 且分数漂移 → 保持 torch 默认 | `eval/output/rerank_benchmark_v1.json` |
-| 测试 / 门禁 | **135 单元 + 4 集成 = 139**；`ruff` + `mypy`（14 个运行时模块）+ CI | 单元测试分钟级，集成需本地模型 |
+| 测试 / 门禁 | **147 单元 + 4 集成 = 151**；`ruff` + `mypy`（15 个运行时模块）+ CI | 单元测试分钟级，集成需本地模型 |
 
 > **历史数字说明**：旧笔记里的 57.0% / 60.6% / 59.9% / 249 条 / 583 chunk / "高估 8~14 点" / "幻觉率 1%" 都是历史迭代口径（k=3、无门控、v2 测试集），保留在 `LESSONS_LEARNED.md` 的故事里作为演进记录；**对外报数以本表和 `eval/output/*.json` 为准**。
 
@@ -44,7 +44,7 @@
 3. **多 worker / 持久化扩展未做**：SQLite checkpointer 只支持单进程；无过期 thread/checkpoint 清理；Postgres checkpointer 未接入。
 4. **MCP 未拆独立服务**：仍是 API 进程拉起的 stdio 子进程；其指标/追踪未汇总到主进程 `/metrics` 与 trace。
 5. **评估外部效度**：语料/测试集/多轮集来自项目自身笔记 + LLM 生成；缺人工留出集、独立 judge 对照；多轮集仅 40 条；`eval_agent` 未进 CI。
-6. **工程门禁缺口**：mypy 已覆盖 14 个运行时模块（`api_agent.py` / `settings.py` / 全部 `rag_core/*.py` / `mcp_rag_server.py`），但 `eval/`、`scripts/`、`tests/` 尚未纳入；`requirements.lock` 只锁直接依赖，传递依赖未全量哈希锁定。
+6. **工程门禁缺口**：mypy 已覆盖 15 个运行时模块（`api_agent.py` / `settings.py` / 全部 `rag_core/*.py` / `mcp_rag_server.py`），但 `eval/`、`scripts/`、`tests/` 尚未纳入；`requirements.lock` 只锁直接依赖，传递依赖未全量哈希锁定。
 7. **产品/安全收尾**：引用校验只检查来源存在/未被引用，未做语义支撑核验；`/metrics` 可选 `METRICS_TOKEN`（默认未设置=开放，生产需开启并同步 Prometheus 抓取鉴权）、`/demo` 仍公开需隔离；Grafana 默认密码需改；反馈到评估集仍是手动导出；前端无浏览器 E2E。
 8. **检索上限**：带门控最终 chunk 命中约 65%（候选@20 约 78%）；CPU reranker 冷查询约 1.4~7s；父子文档/chunk 参数/`recall_k=30` 未实验；不要盲目上 ONNX/INT8（实测无收益或漂移）。
 
@@ -138,7 +138,7 @@ MCP Server（mcp_test/mcp_rag_server.py）
 | 服务 | FastAPI + Uvicorn |
 | 流式 | SSE 具名事件（`token / tool / citations / error / done`） |
 | 可观测性 | 单行 JSON 日志 + Prometheus 指标（`prometheus_client`，支持多进程）+ 可选 OpenTelemetry/OTLP + Grafana/Jaeger |
-| 工程门禁 | pytest（单元 + 集成）+ ruff + mypy（14 个运行时模块）+ GitHub Actions + Docker Smoke |
+| 工程门禁 | pytest（单元 + 集成）+ ruff + mypy（15 个运行时模块）+ GitHub Actions + Docker Smoke |
 | 部署 | Docker 多阶段构建 + Compose（非 root uid 10001、HEALTHCHECK、2.42 GB）+ monitoring overlay |
 
 ---
@@ -185,7 +185,7 @@ MCP Server（mcp_test/mcp_rag_server.py）
 - **认证 ≠ 授权**：`verify_key` 只做认证并返回 principal；各接口按 principal 做数据隔离；生产环境禁止默认 key（fail-closed），支持 `API_KEYS` 多租户。
 - **配置与部署硬化**：pydantic-settings 统一配置/启动校验；CORS 白名单（生产禁止 `*`）；非 root 容器 uid 10001；HEALTHCHECK；DB/Redis 只绑 127.0.0.1；`depends_on: service_healthy`；requirements.lock 直接依赖锁定（含 `torch==2.14.1+cpu`）。
 - **可观测性**：单行 JSON 日志；Prometheus `/metrics`（HTTP 计数/延迟直方图、限流、改写、充分性、引用、反馈、空检索/拒答等业务指标；path 用路由模板，未知路径聚合 `<unmatched>`；注册表线程安全；可选 `METRICS_TOKEN` 鉴权）；多 worker 用 `PROMETHEUS_MULTIPROC_DIR` + MultiProcessCollector；`monitoring/`（抓取/告警/Grafana 仪表盘）+ `docker-compose.monitoring.yml`（Prometheus/Grafana/Jaeger）；可选 OTel（默认关闭）。
-- **门禁**：pytest 135 单元 + 4 集成；ruff；mypy（14 个运行时模块）；GitHub Actions CI；`scripts/docker_smoke.py` + 手动 Docker Smoke workflow。
+- **门禁**：pytest 147 单元 + 4 集成；ruff；mypy（15 个运行时模块）；GitHub Actions CI；`scripts/docker_smoke.py` + 手动 Docker Smoke workflow。
 - **仓库清理**：已删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 仅保留 `mcp_rag_server.py`；`docs/` 语料不动。
 
 ---
@@ -429,6 +429,8 @@ python eval/eval_agent.py \
 - 输入边界：`Message` 字符串约束（1~`MAX_MESSAGE_CHARS=8000`，空白裁剪）→ 超长 422；`thread_id` 1~48 必填；`FeedbackRequest` 各字段有长度上限、`rating` 仅 `up/down`。
 - 隔离：记忆 key `principal:thread_id`；MySQL 历史/反馈按 `owner` 过滤。
 
+- **LLM 提供方适配**：`rag_core/llm.py` 统一构造 ChatOpenAI/AsyncOpenAI，httpx event hook 注入 `User-Agent: rag-agent-service/1.0` 与 `x-opencode-session`（按租户线程，非 ASCII/空格哈希）；OpenCode Go 端点 `https://opencode.ai/inference/go/openai/v1`，模型 `deepseek-v4.1-flash`（OpenAI 兼容 + tools/1M context）；API Key 填 `.env` 的 `OPENCODE_API_KEY`（优先于旧 `DEEPSEEK_API_KEY` 与旧系统环境变量）；`reasoning_effort` 仅 OpenCode Go 发送：辅助任务固定 none、主 Agent 由 `OPENCODE_REASONING_EFFORT` 控制（默认 none）。
+
 ### 7.4 配置（pydantic-settings）
 
 `rag_api/settings.py::Settings` 统一读取 `.env`/环境变量：
@@ -560,8 +562,8 @@ CMD ["uvicorn", "rag_api.api_agent:app", "--host", "0.0.0.0", "--port", "8000"]
 
 | 项 | 当前状态 |
 |---|---|
-| 测试 | pytest：135 单元 + 4 集成 = 139；单元用假 Agent/MySQL 池/Redis，分钟级；集成需 hf_cache 模型与 faiss_index |
-| Lint / 类型 | `ruff check .` 全过；`mypy` 覆盖 14 个运行时模块（`rag_api/api_agent.py`、`rag_api/settings.py`、全部 `rag_core/*.py`、`mcp_test/mcp_rag_server.py`）；脚本/`eval/`/测试未覆盖 |
+| 测试 | pytest：147 单元 + 4 集成 = 151；单元用假 Agent/MySQL 池/Redis，分钟级；集成需 hf_cache 模型与 faiss_index |
+| Lint / 类型 | `ruff check .` 全过；`mypy` 覆盖 15 个运行时模块（`rag_api/api_agent.py`、`rag_api/settings.py`、全部 `rag_core/*.py` 含新增 `llm.py`、`mcp_test/mcp_rag_server.py`）；脚本/`eval/`/测试未覆盖 |
 | CI | `.github/workflows/ci.yml`：push/PR 跑 ruff + mypy + 单元测试（集成跳过） |
 | Docker Smoke | `scripts/docker_smoke.py`（build → id=10001 → HEALTHCHECK → compose 全栈健康/探针/清理）+ 手动 workflow |
 | 依赖锁定 | `requirements.lock` 锁定直接依赖（含 `torch==2.14.1+cpu`、`prometheus-client==0.27.0`、OTel 1.46.1）；`requirements-dev.txt` 锁定 pytest/httpx/ruff/mypy；传递依赖未全量哈希锁定 |
@@ -729,7 +731,7 @@ MCP 每次工具调用 35~44s。读 `langchain_mcp_adapters` 源码发现 `clien
 
 #### 31. 测试与 CI 体系？可测试性问题？
 
-单元测试 135 个：FastAPI 假 Agent/假 MySQL 池/假 Redis，覆盖鉴权、租户隔离、校验、限流、SSE 协议、引用、middleware 拒答、query rewrite、settings/CORS、指标/日志（含线程安全、路由模板、500 记录、METRICS_TOKEN）、tracing（InMemorySpanExporter）、MCP 单飞重连/回收/ping、MySQL 建表重试、chunk_id/manifest/索引一致性/索引自愈/POSIX 排序；集成 4 个需要本地模型/索引并打 `integration` marker，CI 跳过。CI：ruff + mypy（14 个运行时模块）+ pytest 单元；Docker Smoke 手动 workflow；本地 `scripts/docker_smoke.py`。早期发现 `eval/`/`scripts/` import 即执行无法测试 → 拆 `main()`/纯函数，可测试性是设计出来的；降级测试用阈值 `-1.0` 确定性触发。
+单元测试 147 个：FastAPI 假 Agent/假 MySQL 池/假 Redis，覆盖鉴权、租户隔离、校验、限流、SSE 协议、引用、middleware 拒答、query rewrite、settings/CORS、指标/日志（含线程安全、路由模板、500 记录、METRICS_TOKEN）、tracing（InMemorySpanExporter）、OpenCode Go 网关头/session/ChatOpenAI+AsyncOpenAI 构造、MCP 单飞重连/回收/ping、MySQL 建表重试、chunk_id/manifest/索引一致性/索引自愈/POSIX 排序；集成 4 个需要本地模型/索引并打 `integration` marker，CI 跳过。CI：ruff + mypy（15 个运行时模块）+ pytest 单元；Docker Smoke 手动 workflow；本地 `scripts/docker_smoke.py`。早期发现 `eval/`/`scripts/` import 即执行无法测试 → 拆 `main()`/纯函数，可测试性是设计出来的；降级测试用阈值 `-1.0` 确定性触发。
 
 #### 32. 可观测性怎么做的？
 
@@ -737,7 +739,7 @@ MCP 每次工具调用 35~44s。读 `langchain_mcp_adapters` 源码发现 `clien
 
 #### 33. 如果让你重做，会改什么？
 
-按优先级：① 让 `eval_agent.py` 跑出全量并校准 sufficiency（当前受 402）；② 多 worker/Postgres checkpointer + 过期清理；③ MCP 拆独立 HTTP 服务并接入指标/追踪；④ 评估外部效度（独立 judge/人工留出集/多轮扩充）；⑤ 检索质量（父子文档/chunk 参数/recall_k 实验）；⑥ 工程门禁扩大（mypy 已覆盖 14 个运行时模块，待补脚本/eval/tests；传递依赖哈希锁、Docker Smoke 进 CI runner）；⑦ 产品安全收尾（引用语义核验、/metrics 已有可选 token 但 `/demo` 生产隔离、Grafana 密码、反馈自动回流、前端 E2E）；⑧ 用 uv/lock 管理依赖（当前已锁直接依赖）。
+按优先级：① 让 `eval_agent.py` 跑出全量并校准 sufficiency（当前受 402）；② 多 worker/Postgres checkpointer + 过期清理；③ MCP 拆独立 HTTP 服务并接入指标/追踪；④ 评估外部效度（独立 judge/人工留出集/多轮扩充）；⑤ 检索质量（父子文档/chunk 参数/recall_k 实验）；⑥ 工程门禁扩大（mypy 已覆盖 15 个运行时模块，待补脚本/eval/tests；传递依赖哈希锁、Docker Smoke 进 CI runner）；⑦ 产品安全收尾（引用语义核验、/metrics 已有可选 token 但 `/demo` 生产隔离、Grafana 密码、反馈自动回流、前端 E2E）；⑧ 用 uv/lock 管理依赖（当前已锁直接依赖）。
 
 ---
 
@@ -759,7 +761,7 @@ MCP 每次工具调用 35~44s。读 `langchain_mcp_adapters` 源码发现 `clien
 | 存储 | AsyncSqliteSaver `./data/checkpoints.db`；MySQL conversations/feedback（aiomysql pool=5）；Redis 限流 |
 | 接口 | GET `/` `/healthz` `/readyz` `/metrics` `/demo` `/history`；POST `/chat` `/chat/stream` `/feedback` |
 | SSE | 具名事件 `token/tool/citations/error/done`；`citations` items cited + invalid_refs |
-| 测试 / 门禁 | 135 单元 + 4 集成 = 139；ruff；mypy 14 个运行时模块；CI；Docker Smoke（待真实 Docker 验证） |
+| 测试 / 门禁 | 147 单元 + 4 集成 = 151；ruff；mypy 15 个运行时模块；CI；Docker Smoke（待真实 Docker 验证） |
 | 镜像 | 2.42 GB；非 root uid 10001；HEALTHCHECK；DB/Redis 绑 127.0.0.1 |
 | 观测 | JSON 日志；`/metrics` prometheus_client（低基数路由模板、线程安全、可选 `METRICS_TOKEN`、multiproc 支持）；Prometheus/Grafana/Jaeger overlay；OTel 默认关 |
 | 笔记同步提交 | `b103dd0`（后续修订见 `git log`；仓库清理 `58acf52` / 文档同步 `563ac0e`；本地 CLAUDE/INTERVIEW_DRILL 不入库） |
@@ -914,7 +916,8 @@ python scripts/docker_smoke.py --skip-build --skip-stack
 - **P6 硬化 + 可观测性**：pydantic-settings、CORS 白名单、非 root/HEALTHCHECK/端口收敛、requirements.lock、JSON 日志 + `/metrics`、反馈导出。
 - **P7 观测闭环 + 门禁**：prometheus_client 多进程、Prometheus/Grafana/Jaeger、OTel 可选追踪、mypy、Docker Smoke workflow。
 - **2026-12-18 仓库清理与文档同步**：`58acf52` 删除早期学习/临时脚本并清理配置；`563ac0e` 记录清理并同步 README；`b103dd0` 将 `PROJECT_NOTES.md` / `LESSONS_LEARNED.md` / `P0_OPTIMIZATION_NOTES.md` 对齐 P0–P7（`INTERVIEW_DRILL.md` 与 `CLAUDE.md` 仅本地更新，不入库；根目录笔记不进 `docs/` 语料，索引不动）。
-- **2026-12-20 P8 加固**：指标低基数路由模板 + 未捕获异常记 500 + 可选 `METRICS_TOKEN`；MCP 并发单飞重连/打开失败回收/`send_ping` 就绪探活；MySQL 展示层启动非致命 + 延迟重试建表；索引损坏自愈 + POSIX 路径排序；充分性 JSON 解析稳健化；前端反馈面板 `[hidden]` 失效修复；系统提示补充资料非指令；mypy 扩至 14 个运行时模块（135 单元 + 4 集成）。
+- **2026-12-20 OpenCode Go 适配（真实 key 已验证）**：新增 `rag_core/llm.py` 统一构造 ChatOpenAI/AsyncOpenAI，httpx event hook 注入自定义 UA + `x-opencode-session`，`/chat` `/chat/stream` 按 `principal:thread_id` 设置 ContextVar；`.env`/`.env.example` 切到 `https://opencode.ai/inference/go/openai/v1` + `deepseek-v4.1-flash`；发现旧 HKCU 环境变量 `DEEPSEEK_API_KEY` 优先级高于 `.env`，新增 `OPENCODE_API_KEY` 独立变量优先（`Settings.llm_api_key`、`resolve_llm_api_key()`）；发现 `deepseek-v4.1-flash` 默认 reasoning 会占满 judge 600 token 并让 Agent 触碰 recursion limit，OpenCode Go 下辅助任务固定 `reasoning_effort=none`、主 Agent 默认 `OPENCODE_REASONING_EFFORT=none`（可配 low/high/max）；真实 key 冒烟通过（ChatOpenAI 非流式/流式、tools function calling、AsyncOpenAI、judge/改写/充分性、`eval_agent` 1 条全链工具调用+judge 正常）；新增 12 个测试（单测 147，mypy 15 模块）。
+- **2026-12-20 P8 加固**：指标低基数路由模板 + 未捕获异常记 500 + 可选 `METRICS_TOKEN`；MCP 并发单飞重连/打开失败回收/`send_ping` 就绪探活；MySQL 展示层启动非致命 + 延迟重试建表；索引损坏自愈 + POSIX 路径排序；充分性 JSON 解析稳健化；前端反馈面板 `[hidden]` 失效修复；系统提示补充资料非指令；mypy 扩至 15 个运行时模块（147 单元 + 4 集成）。
 - **GitHub**：https://github.com/wzy106/rag-agent-service
 
 ### 15.3 剩余路线（与 `P0_OPTIMIZATION_NOTES.md` 第十四章一致）
@@ -922,7 +925,7 @@ python scripts/docker_smoke.py --skip-build --skip-stack
 1. API 余额恢复后补跑 `eval_agent.py`（60 条 + `--sufficiency`/`--no-rewrite` 消融），校准充分性 prompt 再决定是否开启。
 2. MCP 独立 HTTP 服务，补超时/重试/熔断，并接入主进程监控/trace。
 3. Postgres checkpointer 支持多 worker；过期 thread/checkpoint 清理。
-4. 工程门禁补全：全量传递依赖哈希 lock；mypy 已扩到全部 14 个运行时模块（P8），脚本/eval/测试待补；Docker Smoke 在真实 daemon/CI 跑通。
+4. 工程门禁补全：全量传递依赖哈希 lock；mypy 已扩到全部 15 个运行时模块（P8），脚本/eval/测试待补；Docker Smoke 在真实 daemon/CI 跑通。
 5. 检索质量：父子文档/chunk 参数/`recall_k=30`；残余 hard 负样本校准。
 6. 评估可信度：独立 judge、人工留出集、多轮集扩充。
 7. 产品闭环：反馈 JSONL 人工复核后自动并入评估集；引用语义核验；前端 Playwright 冒烟。

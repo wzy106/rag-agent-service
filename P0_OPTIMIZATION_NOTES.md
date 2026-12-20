@@ -7,13 +7,13 @@
 > P7 可观测性闭环（Prometheus/Grafana/Jaeger + OTel）+ 工程门禁（mypy + Docker Smoke）、
 > P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 135 个、集成测试 4 个，共 139 个全部通过：
+> 全部完成后：单元测试 147 个、集成测试 4 个，共 151 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 135 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 135 deselected
+pytest -m "not integration" -q   # 147 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 147 deselected
 ruff check .                     # All checks passed!
-mypy                             # Success: no issues found in 14 source files
+mypy                             # Success: no issues found in 15 source files
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -1961,7 +1961,7 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
 2. **MCP 独立 HTTP 服务**：与 API 拆分，补超时/重试/熔断，并把 MCP 侧检索/rerank 指标与 span 接入主监控。
 3. **Checkpointer 扩展与清理**：Postgres checkpointer 支持多 worker；过期 checkpoint/thread 清理。
-4. **工程门禁补全**：全量传递依赖哈希 lock；mypy 已扩到全部 14 个运行时模块（P8），脚本 / `eval/` / 测试仍待覆盖；Docker Smoke 全栈冒烟
+4. **工程门禁补全**：全量传递依赖哈希 lock；mypy 已扩到全部 15 个运行时模块（P8 / OpenCode Go 适配新增 `rag_core/llm.py`），脚本 / `eval/` / 测试仍待覆盖；Docker Smoke 全栈冒烟
    在有 Docker daemon 的 CI runner 上跑通并作为发布前 gate。
 5. **检索质量路线**：父子文档检索、chunk 参数；残余 hard 负样本的回答层充分性阈值/样本校准（当前 prompt 未完全标定）。
 6. **评估可信度**：独立 judge 模型对照、人工标注留出集、多轮评估集扩充（当前 40 条同模型生成）。
@@ -2063,8 +2063,8 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 ```bash
 ruff check .                          # All checks passed!
 mypy                                  # Success: no issues found in 14 source files
-python -m pytest -m "not integration" -q   # 135 passed, 4 deselected
-python -m pytest -m integration -q    # 4 passed, 135 deselected
+python -m pytest -m "not integration" -q   # 147 passed, 4 deselected
+python -m pytest -m integration -q    # 4 passed, 147 deselected
 ```
 
 **验证状态（诚实边界）**：
@@ -2072,3 +2072,17 @@ python -m pytest -m integration -q    # 4 passed, 135 deselected
 - 未验证项与 P7 相同：DeepSeek 402 导致 `eval_agent.py` 60 条全链路与充分性消融仍未跑；本机 Docker daemon 未启动，镜像/全栈冒烟未实跑。
 - 仍未做：Postgres checkpointer / 过期 checkpoint 清理；MCP 独立服务化（其指标/trace 仍未汇入主进程）；`eval/`/`scripts/`/`tests/` 的 mypy；前端浏览器 E2E；Grafana 默认密码与告警阈值调优。
 - `/demo` 仍公开；`/metrics` 的 `METRICS_TOKEN` 为可选加固，未设置时行为与之前一致（开放）。
+
+
+### 15.4 增量（2026-12-20）：接入 OpenCode Go 网关（OpenAI 兼容）
+
+- **背景**：DeepSeek 官方 key 402；改用 OpenCode Go 订阅 key（`oc_sk_...`），它提供 OpenAI Chat Completions 兼容端点 `https://opencode.ai/inference/go/openai/v1`（模型 `deepseek-v4.1-flash`，1M context、支持 tools/structured output）。
+- **哪里会坏**：直接改 base_url/model 不行——OpenCode Go 网关要求自定义 `User-Agent` 和每会话稳定 `x-opencode-session`，缺失直接 `400 MissingSessionID`；另外 `openai` 3.19.x 内部用 `httpx2`，传自定义 `httpx.AsyncClient` 类型不匹配。
+- **修法**：
+  - 新增 `rag_core/llm.py`：`build_chat_model()` / `build_async_openai_client()` 统一构造客户端；用 `openai.DefaultHttpxClient` / `DefaultAsyncHttpxClient`（SDK 自带 httpx2 客户端）挂 request event hook，在真正发送前写入 `User-Agent: rag-agent-service/1.0` 与 `x-opencode-session`。
+  - 会话头不进静态配置：服务端在 `/chat`、`/chat/stream` 按 `effective_thread = principal:thread_id` 写入 `ContextVar`，请求结束 `reset`；非 ASCII/含空格/超长 thread 用 SHA-256 前 32 位 `rag-...` 保证 HTTP 头安全；并发会话共享同一个 ChatOpenAI 实例仍各自带正确 session。
+  - `api_agent.py`、`eval_agent.py`、`eval_e2e.py`、`eval_multiturn.py`、`generate_testset.py`、`generate_multiturn_testset.py` 全部改走共享构造器；脚本默认模型从环境变量读取（`AGENT_MODEL` / `QUERY_REWRITE_MODEL` / `ANSWER_MODEL` / `JUDGE_MODEL`）。
+  - `.env.example` 示例切到 OpenCode Go；本地 `.env` 已更新 base_url/模型，API Key 使用独立 `OPENCODE_API_KEY`（避免 Windows HKCU 旧 `DEEPSEEK_API_KEY` 环境变量覆盖 `.env`），`DEEPSEEK_API_KEY` 仅作兼容回退。
+  - 真实验证发现 OpenCode Go 上的 `deepseek-v4.1-flash` 默认带 reasoning：judge 长上下文用 600 token 时 `reasoning_content` 占满 600、`content` 为空（finish_reason=length），Agent 也会因 reasoning 多轮工具调用撞上 `recursion_limit=10`。修法：`rag_core/llm.py` 仅对 `opencode.ai` 端点支持 `reasoning_effort`；judge/改写/充分性/测试集生成固定 `reasoning_effort=none`；主 Agent 用 `OPENCODE_REASONING_EFFORT`（默认 `none`，可设 `low/high/max`）；judge `max_tokens` 600→1024。
+- **验证**：公开探测确认 `/zen/go/v1/models` 列出 `deepseek-v4.1-flash`（tools/1M），不带 session 头请求返回 `400 MissingSessionID`、带自定义 UA + session 头返回 `401 authentication_error`；本地 mock server 验证 `ChatOpenAI.ainvoke` 与 `AsyncOpenAI.chat.completions.create` 实际发出 `user-agent: rag-agent-service/1.0` 与 `x-opencode-session: <tenant:thread>`。用户填入真实 `oc_sk_...` 后实测：ChatOpenAI 非流式/流式、tools function calling（返回 `search_knowledge`）、AsyncOpenAI create、judge/改写/充分性均成功；`eval/eval_agent.py` 1 条正样本全链冒烟（MCP+工具+judge）连续 2 次通过（tool_called 100%、faithful/relevant 100%）。新增 `tests/test_llm.py` 12 个测试，单测 135→147，mypy 14→15 个模块。
+- **边界/踩坑**：最初自动权限策略拦截读取本机 CC Switch/Claude 配置里的完整 key，未把密钥写入对话；由用户把 key 填入 `.env`（gitignored）后实测。曾因 Windows HKCU 级旧 `DEEPSEEK_API_KEY` 环境变量覆盖 `.env` 出现 401（`Invalid credential`），改用 `OPENCODE_API_KEY` 优先解决。若网关策略变更（UA/头要求/模型名/reasoning 行为），以 `https://opencode.ai/docs/console/go/` 为准。

@@ -2728,10 +2728,21 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
   - `McpSessionManager` 加 `_generation`：`call()` 捕获调用前版本，失败走 `_reconnect_if_stale()` 单飞重建；`_open` 失败/取消时 `__aexit__` 回收（`BaseException`）；`_close` 清空 `_tools`；`start/close` 进锁；新增 `ping()`（`send_ping` + 2s 超时）；`/readyz` 调用；
   - `_ensure_mysql_tables()`：启动失败置 `_mysql_tables_ready=False` 只告警；`save_exchange/save_feedback/fetch_history` 入口懒重试（加锁，默认 True 零开销）；
   - `ensure_index` 捕获 `load_local` 异常回落重建；`_markdown_files()` 按 POSIX 相对路径排序；`docstore._dict` 换公开 `index_to_docstore_id`；
-  - mypy `files` 8→14（全部运行时模块）：`_tools: dict[str, Any]`、全局 `Any`；启动期校验 `DEEPSEEK_API_KEY` 非空；`_build_chat_model()` 统一构造（`SecretStr`；`max_tokens` 运行时字段但存根未声明，收敛到 1 处 `# type: ignore[call-arg]`）；manifest 返回 `dict[str, Any]`。
-- **验证**：`ruff check .`、`mypy`（14 files）、`pytest -m "not integration"`（135 passed, 4 deselected）、`pytest -m integration`（4 passed）全部通过；新增单测覆盖并发单飞、失败回收、ping、建表重试、损坏索引自愈、POSIX 排序、mypy 问题修复行为。
+  - mypy `files` 8→15（全部运行时模块）：`_tools: dict[str, Any]`、全局 `Any`；启动期校验 `DEEPSEEK_API_KEY` 非空；`_build_chat_model()` 统一构造（`SecretStr`；`max_tokens` 运行时字段但存根未声明，收敛到 1 处 `# type: ignore[call-arg]`）；manifest 返回 `dict[str, Any]`。
+- **验证**：`ruff check .`、`mypy`（15 files）、`pytest -m "not integration"`（147 passed, 4 deselected）、`pytest -m integration`（4 passed）全部通过；新增单测覆盖并发单飞、失败回收、ping、建表重试、损坏索引自愈、POSIX 排序、mypy 问题修复行为。
 - **边界**：`eval/`/`scripts/`/`tests/` 仍未纳入 mypy（试探有 40+ 历史报错）；DeepSeek 402 与 Docker daemon 未启动两个外部阻塞不变；未做过期 checkpoint 清理 / Postgres / MCP 独立服务化。
 - **收获**：**带锁重建要配版本号做单飞**，否则排队后仍会重复重建；异步资源从 `__aenter__` 成功起每条失败路径都要 `__aexit__`；非核心依赖的启动失败不该反客为主；索引元数据一致 ≠ 文件可读，要自愈；跨平台确定性排序用规范化字符串；类型门禁渐进扩面，第三方存根缺口集中在唯一构造入口。
+
+### 故事 50：接入 OpenCode Go——OpenAI 兼容 ≠ 直接能用
+
+- **问题**：DeepSeek 官方 key 402 后想改用 OpenCode Go 订阅 key（`oc_sk_...`）；直接把 base_url 换成 `https://opencode.ai/zen/go` 或 `.../inference/go/openai/v1` 会报 `400 MissingSessionID`。网关要求：自定义 `User-Agent`（不能是通用 SDK/HTTP 库名）、每个会话带稳定的 `x-opencode-session`、Bearer key；而且 `openai` 3.19 已改用 `httpx2` 客户端，传 `httpx.AsyncClient` 类型不匹配。
+- **方案**：
+  - 新增 `rag_core/llm.py`：`build_chat_model()` / `build_async_openai_client()` 统一构造；用 `openai.DefaultHttpxClient` / `DefaultAsyncHttpxClient` 挂 `event_hooks={"request": [...]}`，发送前写入 `User-Agent: rag-agent-service/1.0` 和 `x-opencode-session`；
+  - 服务端用 `ContextVar` 在 `/chat`、`/chat/stream` 按 `principal:thread_id` 设置 session，请求 finally 重置；非 ASCII/含空格 thread 用 SHA-256 前 32 位（`rag-...`）保证 HTTP 头安全；共享 ChatOpenAI 实例也能并发隔离；
+  - 评估/生成脚本全部改用共享构造器，模型名从 env 读取；`.env`/`.env.example` 切到 OpenCode Go 配置，`DEEPSEEK_*` 变量名保留兼容并可切回官方。
+- **验证**：公开 `/models` 确认 `deepseek-v4.1-flash` 支持 tools/1M；无 session 头 → `400 MissingSessionID`，加自定义 UA+session 头 → `401 authentication_error`；本地 mock server 实测 `ChatOpenAI.ainvoke` 与 `AsyncOpenAI.chat.completions.create` 都发出正确 headers；`tests/test_llm.py` 12 个单测（总数 147），mypy 15 模块通过。
+- **真实 key 验证与追加坑**：用户填入 `.env` 后先报 401——Windows HKCU 里残留的旧 `DEEPSEEK_API_KEY` 环境变量优先级高于 `.env`，把新 key 顶掉了；新增 `OPENCODE_API_KEY`（Settings/脚本均优先）解决。随后 judge 报 `no JSON object`：`deepseek-v4.1-flash` 默认 reasoning 把 judge 的 600 token 全花在 `reasoning_content`（finish_reason=length），Agent 也因 reasoning 多轮工具调用触碰 recursion limit；仅对 OpenCode Go 发 `reasoning_effort`，辅助任务固定 `none`、主 Agent `OPENCODE_REASONING_EFFORT=none`（可配），judge max_tokens 1024。最终 ChatOpenAI 非流式/流式/tools、AsyncOpenAI、judge/改写/充分性、`eval_agent` 1 条全链冒烟（连续 2 次）均通过。
+- **收获**：**OpenAI 兼容只是协议兼容，网关头/UA/会话策略可能是硬要求**；用 ContextVar + httpx event hook 解决并发共享模型实例的按请求头；新 SDK 可能迁到新 HTTP 客户端包（httpx2），应使用 SDK 自带 client 类型而不是手写底层库；凭据不写进代码/对话。
 
 ---
 
@@ -2784,5 +2795,7 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **性能基准负结果** | **ONNX/INT8 无收益/分数漂移，保持 torch 默认；负结果可复现** |
 | **配置/观测/门禁** | **pydantic-settings；JSON 日志 + Prometheus 多进程指标 + OTel；ruff/mypy/CI/Docker Smoke；仓库清理与语料冻结** |
 | **运维边角与门禁扩面** | **高基数标签用路由模板；异常路径 finally 记账；MCP 单飞重连 + 失败回收 + ping；MySQL 非核心不阻断启动；索引损坏自愈；CSS hidden 失效；mypy 渐进扩到全部运行时模块** |
+| **第三方网关适配** | **OpenCode Go 是 OpenAI 兼容但要求自定义 UA + x-opencode-session；httpx event hook + ContextVar 按租户线程注入；openai 3.19 用 httpx2 客户端** |
+| **环境变量优先级 / reasoning 模型** | **系统环境变量会覆盖 `.env`，新提供方用独立 `OPENCODE_API_KEY` 优先；reasoning 模型会给辅助 prompt 生成 reasoning_content 吃光 max_tokens，需按网关关闭 reasoning** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**
