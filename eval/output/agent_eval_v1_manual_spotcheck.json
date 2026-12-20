@@ -1,0 +1,79 @@
+{
+  "source": "eval/output/agent_eval_v1.jsonl",
+  "sample_size": 8,
+  "selected_ids": [
+    {
+      "kind": "answerable",
+      "id": "pos-1"
+    },
+    {
+      "kind": "answerable",
+      "id": "pos-4"
+    },
+    {
+      "kind": "answerable",
+      "id": "pos-8"
+    },
+    {
+      "kind": "answerable",
+      "id": "pos-17"
+    },
+    {
+      "kind": "negative_easy",
+      "id": "easy-1"
+    },
+    {
+      "kind": "negative_hard",
+      "id": "hard-1"
+    },
+    {
+      "kind": "multiturn",
+      "id": "mt-006"
+    },
+    {
+      "kind": "multiturn",
+      "id": "mt-007"
+    }
+  ],
+  "reviewer": "manual spot-check during P9 evaluation pass",
+  "findings": [
+    {
+      "id": "pos-1",
+      "review": "答案与引用均被资料支持；self/independent judge 一致通过。"
+    },
+    {
+      "id": "pos-4",
+      "review": "COPY rag_core 指令与资料一致；refusal_appropriate 字段在正常作答时两 judge 定义不一致，但不影响 refused/faithful 结论。"
+    },
+    {
+      "id": "pos-8",
+      "review": "答案正确；模型引用写成 [source#chunk_id] 占位符，chunk_id 可在本轮检索结果中唯一映射，已加解析层兜底。"
+    },
+    {
+      "id": "pos-17",
+      "review": "independent judge 指出最后的推论“检索未命中仍作答属于生成侧不忠实”超出资料原文；self judge 放过——人工复核认为 independent judge 更严格且更有价值。"
+    },
+    {
+      "id": "easy-1",
+      "review": "无相关资料时固定拒答；两 judge 一致。"
+    },
+    {
+      "id": "hard-1",
+      "review": "hard 负样本拒答正确；两 judge 一致。"
+    },
+    {
+      "id": "mt-006",
+      "review": "答案正确但引用把“指定 platform 下载”的结论挂在示例引用上；引用语义核验标为 unsupported，属合理严格判定。"
+    },
+    {
+      "id": "mt-007",
+      "review": "context 只给出 checkpointer 参数用法未解释作用；人工复核认为拒答合理；independent judge 判 context_sufficient=true 后又判资料不足，体现 rubric 边界模糊。"
+    }
+  ],
+  "summary": {
+    "reviewed": 8,
+    "unanimous_or_clear": 6,
+    "independent_judge_caught_real_issue": 1,
+    "judge_rubric_inconsistency": 1
+  }
+}

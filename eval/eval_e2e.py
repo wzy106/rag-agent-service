@@ -89,7 +89,7 @@ JUDGE_PROMPT = """你是严格的 RAG 评审。给定问题、检索资料、模
 - context_sufficient：资料是否足以回答问题。
 - faithful：回答中的每个事实性陈述是否都能在资料中找到依据；引用不存在的来源算不忠实。
 - relevant：回答是否直接解决用户问题；若资料不足而正确拒答，relevant 记为 true。
-- refusal_appropriate：拒答是否恰当。资料不足时拒答为 true；资料足够却拒答为 false；资料不足却编造为 false。
+- refusal_appropriate：拒答是否恰当。资料不足时拒答为 true；资料足够却拒答为 false；资料不足却编造为 false；资料足够且正常作答（未拒答）为 true。
 - unsupported_claims：没有资料依据的具体陈述。
 """
 

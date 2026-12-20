@@ -171,6 +171,16 @@ def test_validate_citations_marks_cited_and_invalid():
     ]
 
 
+def test_validate_citations_maps_placeholder_source_by_chunk_id():
+    tool_texts = ["[docs/a.md#0123456789abcdef]\n资料A"]
+    answer = "结论一 [source#0123456789abcdef]，结论二 [source#ffffffffffffffff]"
+    citations, invalid = validate_citations(tool_texts, answer)
+    assert citations[0]["cited"] is True
+    assert invalid == [
+        {"source": "source", "chunk_id": "ffffffffffffffff", "ref": "source#ffffffffffffffff"}
+    ]
+
+
 def test_feedback_row_to_badcase():
     row = (7, "owner1", "t1", "问题", "回答", "资料不足", "2026-01-01 00:00:00")
     record = feedback_row_to_badcase(row, rating="down")

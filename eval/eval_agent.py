@@ -316,6 +316,7 @@ async def run_eval(args) -> int:
                 "rewritten_query": rewritten_query,
                 "rewrite_error": rewrite_error,
                 "answer": answer,
+                "context": context,
                 "refused": refused,
                 "tool_called": tool_called,
                 "retrieved_ids": retrieved_ids,

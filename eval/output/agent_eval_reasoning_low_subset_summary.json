@@ -1,0 +1,183 @@
+{
+  "config": {
+    "model": "deepseek-v4.1-flash",
+    "judge_model": "gpt-6-luna",
+    "sufficiency_check": false,
+    "query_rewrite": true,
+    "seed": 42,
+    "recall_k": 20,
+    "final_k": 5,
+    "min_rerank_score": 0.45,
+    "positives": 5,
+    "negatives_easy": 0,
+    "negatives_hard": 0,
+    "multiturn": 0
+  },
+  "answerable": {
+    "n": 5,
+    "tool_called": {
+      "hits": 5,
+      "n": 5,
+      "value": 1.0,
+      "wilson_low": 0.5655085052479191,
+      "wilson_high": 1.0
+    },
+    "retrieval_hit": {
+      "hits": 5,
+      "n": 5,
+      "value": 1.0,
+      "wilson_low": 0.5655085052479191,
+      "wilson_high": 1.0
+    },
+    "refused": {
+      "hits": 0,
+      "n": 5,
+      "value": 0.0,
+      "wilson_low": 0.0,
+      "wilson_high": 0.43449149475208104
+    },
+    "answered": {
+      "hits": 5,
+      "n": 5,
+      "value": 1.0,
+      "wilson_low": 0.5655085052479191,
+      "wilson_high": 1.0
+    },
+    "faithful": {
+      "hits": 4,
+      "n": 5,
+      "value": 0.8,
+      "wilson_low": 0.3755282641185388,
+      "wilson_high": 0.9637768390302125
+    },
+    "relevant": {
+      "hits": 5,
+      "n": 5,
+      "value": 1.0,
+      "wilson_low": 0.5655085052479191,
+      "wilson_high": 1.0
+    },
+    "errors": 0
+  },
+  "negative_easy": {
+    "n": 0,
+    "tool_called": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "empty_retrieval": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "refused": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "refusal_correct": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "errors": 0
+  },
+  "negative_hard": {
+    "n": 0,
+    "tool_called": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "empty_retrieval": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "refused": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "refusal_correct": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "errors": 0
+  },
+  "multiturn": {
+    "n": 0,
+    "rewrite_changed": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "tool_called": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "retrieval_hit": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "refused": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "answered": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "relevant": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "faithful": {
+      "hits": 0,
+      "n": 0,
+      "value": null,
+      "wilson_low": 0.0,
+      "wilson_high": 0.0
+    },
+    "errors": 0
+  },
+  "latency_ms": {
+    "mean": 32006.61129951477,
+    "max": 38725.820779800415
+  }
+}

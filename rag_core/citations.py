@@ -44,15 +44,35 @@ def extract_refs_from_answer(answer: str) -> list[dict]:
     return refs
 
 
+def normalize_answer_refs(answer_refs: list[dict], citations: list[dict]) -> list[dict]:
+    """把模型误写的占位引用 `[source#<chunk_id>]` 按唯一 chunk_id 映射回真实来源。
+
+    仍只映射本轮检索结果里存在且唯一的 chunk_id；映射不到则原样保留，会被判为 invalid。
+    """
+    by_chunk: dict[str, list[str]] = {}
+    for item in citations:
+        by_chunk.setdefault(item["chunk_id"], []).append(item["ref"])
+    out: list[dict] = []
+    for item in answer_refs:
+        matched = by_chunk.get(item["chunk_id"], [])
+        if item.get("source") == "source" and len(matched) == 1:
+            source = matched[0].rsplit("#", 1)[0]
+            out.append({"source": source, "chunk_id": item["chunk_id"], "ref": matched[0]})
+        else:
+            out.append(item)
+    return out
+
+
 def validate_citations(tool_texts: list[str], answer: str) -> tuple[list[dict], list[dict]]:
     """对照本轮检索结果校验回答引用：
 
     - 返回 (citations, invalid_citations)；
     - citations 每项带 `cited` 标记（回答正文是否引用该来源）；
-    - invalid_citations 是回答里出现但不在本轮检索结果中的引用标记。
+    - invalid_citations 是回答里出现但不在本轮检索结果中的引用标记；
+    - 模型误写 `[source#<chunk_id>]` 时按唯一 chunk_id 归一到真实来源。
     """
     citations = extract_citations(tool_texts)
-    answer_refs = extract_refs_from_answer(answer)
+    answer_refs = normalize_answer_refs(extract_refs_from_answer(answer), citations)
     answer_ref_set = {r["ref"] for r in answer_refs}
     retrieved_ref_set = {c["ref"] for c in citations}
     for item in citations:

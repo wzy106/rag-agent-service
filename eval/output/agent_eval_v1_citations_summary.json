@@ -1,0 +1,14 @@
+{
+  "rows": 60,
+  "rows_with_citations": 29,
+  "rows_without_citations": 31,
+  "total_cited_refs": 82,
+  "supported": 80,
+  "unsupported": 2,
+  "unknown": 0,
+  "support_rate": 0.975609756097561,
+  "row_errors": 0,
+  "source": "eval\\output\\agent_eval_v1.jsonl",
+  "judge_model": "gpt-6-luna",
+  "elapsed_seconds": 17.4
+}
