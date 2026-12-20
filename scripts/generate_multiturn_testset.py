@@ -29,6 +29,8 @@ load_dotenv(_PROJECT_ROOT / ".env")
 
 from openai import AsyncOpenAI
 
+from rag_core.llm import aux_extra_body, build_async_openai_client, resolve_llm_api_key
+
 PROMPT_TEMPLATE = """你是一个 RAG 多轮对话测试集生成助手。
 
 下面给出一个独立问题（目标问题）和包含其答案的证据片段。请构造一轮前置对话和一条依赖上下文的追问：
@@ -114,6 +116,7 @@ async def generate_one(
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.7 if attempt == 0 else 0.3,
                     max_tokens=500,
+                    extra_body=aux_extra_body(client),
                 )
                 parsed = parse_json_object(resp.choices[0].message.content or "")
             except Exception as exc:  # noqa: BLE001
@@ -139,8 +142,9 @@ async def generate_one(
 
 
 async def main_async(args) -> int:
-    if not os.getenv("DEEPSEEK_API_KEY"):
-        print("缺少 DEEPSEEK_API_KEY", file=sys.stderr)
+    api_key = resolve_llm_api_key()
+    if not api_key:
+        print("缺少 OPENCODE_API_KEY / DEEPSEEK_API_KEY", file=sys.stderr)
         return 1
     data = json.loads(Path(args.input).read_text(encoding="utf-8"))
     candidates = [x for x in data if x.get("gold_chunk_ids")]
@@ -148,8 +152,8 @@ async def main_async(args) -> int:
     rng.shuffle(candidates)
     gold_contents = load_gold_contents(Path(args.index_dir) / "index.pkl")
 
-    client = AsyncOpenAI(
-        api_key=os.getenv("DEEPSEEK_API_KEY"),
+    client = build_async_openai_client(
+        api_key=api_key,
         base_url=os.getenv("DEEPSEEK_BASE_URL"),
     )
     sem = asyncio.Semaphore(args.concurrency)
@@ -186,7 +190,7 @@ def main() -> int:
     parser.add_argument("--candidates", type=int, default=45)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--concurrency", type=int, default=3)
-    parser.add_argument("--model", default="deepseek-chat")
+    parser.add_argument("--model", default=os.getenv("AGENT_MODEL", "deepseek-chat"))
     args = parser.parse_args()
     return asyncio.run(main_async(args))
 

@@ -30,6 +30,7 @@ load_dotenv(_PROJECT_ROOT / ".env")
 from openai import AsyncOpenAI
 
 from rag_core.eval_metrics import paired_bootstrap_diff, recall_any, wilson_ci
+from rag_core.llm import aux_extra_body, build_async_openai_client, resolve_llm_api_key
 from rag_core.query_rewrite import (
     build_rewrite_messages,
     clean_rewrite_output,
@@ -74,6 +75,7 @@ async def rewrite_question(
             messages=messages,
             temperature=0,
             max_tokens=256,
+            extra_body=aux_extra_body(client),
         )
         content = resp.choices[0].message.content or ""
         return clean_rewrite_output(content, item["question"]), None
@@ -90,8 +92,9 @@ def _hit(results, gold_chunks, gold_sources) -> tuple[bool, list[str], list[str]
 
 
 async def main_async(args) -> int:
-    if not os.getenv("DEEPSEEK_API_KEY"):
-        print("缺少 DEEPSEEK_API_KEY", file=sys.stderr)
+    api_key = resolve_llm_api_key()
+    if not api_key:
+        print("缺少 OPENCODE_API_KEY / DEEPSEEK_API_KEY", file=sys.stderr)
         return 1
 
     items = json.loads(Path(args.test_set).read_text(encoding="utf-8"))
@@ -99,8 +102,8 @@ async def main_async(args) -> int:
         items = items[: args.limit]
     print(f"多轮测试集：{len(items)} 条")
 
-    client = AsyncOpenAI(
-        api_key=os.getenv("DEEPSEEK_API_KEY"),
+    client = build_async_openai_client(
+        api_key=api_key,
         base_url=os.getenv("DEEPSEEK_BASE_URL"),
     )
     model = args.rewrite_model or os.getenv("QUERY_REWRITE_MODEL") or "deepseek-chat"

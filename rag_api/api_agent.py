@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Depends, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field, SecretStr, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware, hook_config
 from langchain_openai import ChatOpenAI
@@ -34,6 +34,7 @@ from rag_core.query_rewrite import (
 )
 from rag_core.sufficiency import check_sufficiency
 from rag_core.citations import validate_citations
+from rag_core.llm import build_chat_model, reset_llm_session, set_llm_session
 from rag_core.logging_utils import log_event
 from rag_core.metrics import METRICS
 from rag_core.tracing import get_trace_id, setup_tracing, start_span
@@ -45,7 +46,7 @@ load_dotenv(env_path)
 
 # ===== 配置（pydantic-settings 统一校验）=====
 AGENT_MODEL = settings.agent_model
-DEEPSEEK_API_KEY = settings.deepseek_api_key
+DEEPSEEK_API_KEY = settings.llm_api_key
 DEEPSEEK_BASE_URL = settings.deepseek_base_url
 RECURSION_LIMIT = settings.recursion_limit
 MAX_TOKENS = settings.max_tokens
@@ -60,6 +61,7 @@ HISTORY_KEEP_MESSAGES = settings.history_keep_messages
 ENABLE_QUERY_REWRITE = settings.enable_query_rewrite
 QUERY_REWRITE_MODEL = settings.rewrite_model_name
 QUERY_REWRITE_TIMEOUT = settings.query_rewrite_timeout
+OPENCODE_REASONING_EFFORT = settings.opencode_reasoning_effort
 
 # ===== 回答层充分性检查（工具返回非空资料后的二次判断）=====
 ENABLE_SUFFICIENCY_CHECK = settings.enable_sufficiency_check
@@ -722,14 +724,16 @@ async def _prewarm(tools):
         print(f"[启动] 预热失败（不影响启动）：{type(e).__name__}: {e}")
 
 
-def _build_chat_model(model_name: str, api_key: str, max_tokens: int) -> ChatOpenAI:
-    """统一构造 ChatOpenAI；max_tokens 在 langchain-openai 运行时有效但类型存根未声明。"""
-    return ChatOpenAI(  # type: ignore[call-arg]
-        model=model_name,
-        api_key=SecretStr(api_key),
-        base_url=DEEPSEEK_BASE_URL,
-        temperature=0,
-        max_tokens=max_tokens,
+def _build_chat_model(
+    model_name: str, api_key: str, max_tokens: int, *, reasoning_effort: str | None = None
+) -> ChatOpenAI:
+    """统一构造 ChatOpenAI（请求头注入见 rag_core.llm）。"""
+    return build_chat_model(
+        model_name,
+        api_key,
+        DEEPSEEK_BASE_URL,
+        max_tokens,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -742,7 +746,7 @@ async def lifespan(app: FastAPI):
 
     api_key = DEEPSEEK_API_KEY
     if not api_key:
-        raise RuntimeError("缺少 DEEPSEEK_API_KEY，请在 .env 中配置")
+        raise RuntimeError("缺少 OPENCODE_API_KEY / DEEPSEEK_API_KEY，请在 .env 中配置")
 
     client = MultiServerMCPClient({
         "rag": {
@@ -754,15 +758,19 @@ async def lifespan(app: FastAPI):
         }
     })
 
-    model = _build_chat_model(AGENT_MODEL, api_key, MAX_TOKENS)
+    model = _build_chat_model(
+        AGENT_MODEL, api_key, MAX_TOKENS, reasoning_effort=OPENCODE_REASONING_EFFORT or None
+    )
     rewriter_model = (
-        _build_chat_model(QUERY_REWRITE_MODEL, api_key, 256)
+        _build_chat_model(QUERY_REWRITE_MODEL, api_key, 256, reasoning_effort="none")
         if ENABLE_QUERY_REWRITE
         else None
     )
     sufficiency_checker = None
     if ENABLE_SUFFICIENCY_CHECK:
-        sufficiency_llm = _build_chat_model(SUFFICIENCY_MODEL, api_key, 128)
+        sufficiency_llm = _build_chat_model(
+            SUFFICIENCY_MODEL, api_key, 128, reasoning_effort="none"
+        )
 
         async def _sufficiency_check(question: str, context: str) -> bool:
             METRICS.inc("rag_sufficiency_checks_total")
@@ -1053,6 +1061,7 @@ async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
         "recursion_limit": RECURSION_LIMIT,
     }
 
+    session_token = set_llm_session(effective_thread)
     try:
         resolved_message = await resolve_query(agent, rewriter_model, config, payload.message)
         result = await agent.ainvoke(
@@ -1066,6 +1075,8 @@ async def chat(payload: ChatRequest, principal: str = Depends(verify_key)):
     except Exception as e:
         print(f"[错误] {type(e).__name__}: {str(e)}")
         raise HTTPException(status_code=500, detail=friendly_error(e))
+    finally:
+        reset_llm_session(session_token)
 
     if citations:
         METRICS.inc("rag_citations_returned_total", len(citations))
@@ -1138,6 +1149,7 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
     print(f"[请求] 收到消息：{payload.message}（thread_id={thread_id}）")
 
     async def event_generator():
+        session_token = set_llm_session(effective_thread)
         try:
             config = {
                 "configurable": {"thread_id": effective_thread},
@@ -1211,6 +1223,7 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
                 },
             )
         finally:
+            reset_llm_session(session_token)
             elapsed = time.time() - start_time
             print(f"[请求] 耗时 {elapsed:.2f} 秒")
 

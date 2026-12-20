@@ -35,6 +35,7 @@ load_dotenv(_PROJECT_ROOT / ".env")
 
 from openai import AsyncOpenAI
 
+from rag_core.llm import aux_extra_body, build_async_openai_client, resolve_llm_api_key
 from rag_core.search import DEFAULT_MODEL, LocalEmbeddings, load_vectorstore
 
 PROMPT_TEMPLATE = """你是一个 RAG 测试集生成助手。
@@ -92,10 +93,11 @@ async def generate_for_source(
         )
         try:
             resp = await client.chat.completions.create(
-                model="deepseek-chat",
+                model=os.getenv("AGENT_MODEL", "deepseek-chat"),
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.7,
                 max_tokens=800,
+                extra_body=aux_extra_body(client),
             )
             parsed = parse_json_object(resp.choices[0].message.content or "")
             questions = parsed.get("questions", [])
@@ -140,8 +142,8 @@ def load_fallback(path: Path) -> dict[str, list[str]]:
 
 
 async def main_async(args) -> int:
-    client = AsyncOpenAI(
-        api_key=os.getenv("DEEPSEEK_API_KEY"),
+    client = build_async_openai_client(
+        api_key=resolve_llm_api_key(),
         base_url=os.getenv("DEEPSEEK_BASE_URL"),
     )
 

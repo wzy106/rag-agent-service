@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     )
 
     app_env: str = "development"
+    # OPENCODE_API_KEY 优先：避免本机残留的旧 DEEPSEEK_API_KEY 环境变量直接覆盖 .env
+    opencode_api_key: str | None = None
+    # 仅对 OpenCode Go 网关生效：主 Agent 的 reasoning_effort（none 关闭 reasoning，避免重构
+    # 失控/耗尽 max_tokens；需要深度思考可设 low/high/max）
+    opencode_reasoning_effort: str = "none"
     deepseek_api_key: str | None = None
     deepseek_base_url: str | None = None
 
@@ -74,6 +79,11 @@ class Settings(BaseSettings):
             if not origins or "*" in origins:
                 raise ValueError("生产环境 CORS_ORIGINS 必须配置显式白名单，禁止 *")
         return origins
+
+    @property
+    def llm_api_key(self) -> str | None:
+        """LLM 密钥：优先 OPENCODE_API_KEY，其次兼容旧的 DEEPSEEK_API_KEY。"""
+        return self.opencode_api_key or self.deepseek_api_key
 
     @property
     def rewrite_model_name(self) -> str:

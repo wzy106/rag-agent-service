@@ -38,6 +38,7 @@ files = [
     "rag_core/eval_metrics.py",
     "rag_core/feedback_export.py",
     "rag_core/ingestion.py",
+    "rag_core/llm.py",
     "rag_core/logging_utils.py",
     "rag_core/metrics.py",
     "rag_core/query_rewrite.py",

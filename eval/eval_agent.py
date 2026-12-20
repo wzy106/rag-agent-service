@@ -39,7 +39,6 @@ from openai import AsyncOpenAI
 
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain_openai import ChatOpenAI
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -48,6 +47,7 @@ from rag_api.api_agent import (
     ENABLE_QUERY_REWRITE,
     ENABLE_SUFFICIENCY_CHECK,
     MAX_TOKENS,
+    OPENCODE_REASONING_EFFORT,
     RECURSION_LIMIT,
     REFUSAL_TEXT,
     SUFFICIENCY_MODEL,
@@ -58,6 +58,12 @@ from rag_api.api_agent import (
     resolve_query,
 )
 from rag_core.citations import extract_tool_refs
+from rag_core.llm import (
+    aux_extra_body,
+    build_async_openai_client,
+    build_chat_model,
+    resolve_llm_api_key,
+)
 from rag_core.eval_metrics import recall_any, wilson_ci
 from rag_core.query_rewrite import content_to_text
 from rag_core.search import FINAL_K, MIN_RERANK_SCORE, RECALL_K
@@ -132,7 +138,8 @@ async def call_judge(
         model=model,
         messages=[{"role": "user", "content": prompt}],
         temperature=0,
-        max_tokens=600,
+        max_tokens=1024,
+        extra_body=aux_extra_body(client),
     )
     parsed = parse_judge(resp.choices[0].message.content or "")
     parsed["source"] = "llm"
@@ -177,27 +184,29 @@ async def run_agent(
 
 
 async def run_eval(args) -> int:
-    if not os.getenv("DEEPSEEK_API_KEY"):
-        print("缺少 DEEPSEEK_API_KEY", file=sys.stderr)
+    api_key = resolve_llm_api_key()
+    if not api_key:
+        print("缺少 OPENCODE_API_KEY / DEEPSEEK_API_KEY", file=sys.stderr)
         return 1
+    base_url = os.getenv("DEEPSEEK_BASE_URL")
 
     model_name = args.model or AGENT_MODEL
-    rewrite_model = None if args.no_rewrite or not ENABLE_QUERY_REWRITE else ChatOpenAI(
-        model=os.getenv("QUERY_REWRITE_MODEL", model_name),
-        api_key=os.getenv("DEEPSEEK_API_KEY"),
-        base_url=os.getenv("DEEPSEEK_BASE_URL"),
-        temperature=0,
-        max_tokens=256,
+    rewrite_model = None if args.no_rewrite or not ENABLE_QUERY_REWRITE else build_chat_model(
+        os.getenv("QUERY_REWRITE_MODEL", model_name),
+        api_key,
+        base_url,
+        256,
+        reasoning_effort="none",
     )
     sufficiency_checker = None
     use_sufficiency = (args.sufficiency or ENABLE_SUFFICIENCY_CHECK) and not args.no_sufficiency
     if use_sufficiency:
-        suff_llm = ChatOpenAI(
-            model=SUFFICIENCY_MODEL,
-            api_key=os.getenv("DEEPSEEK_API_KEY"),
-            base_url=os.getenv("DEEPSEEK_BASE_URL"),
-            temperature=0,
-            max_tokens=128,
+        suff_llm = build_chat_model(
+            SUFFICIENCY_MODEL,
+            api_key,
+            base_url,
+            128,
+            reasoning_effort="none",
         )
 
         async def _sufficiency(question: str, context: str) -> bool:
@@ -207,9 +216,9 @@ async def run_eval(args) -> int:
 
         sufficiency_checker = _sufficiency
 
-    judge_client = AsyncOpenAI(
-        api_key=os.getenv("JUDGE_API_KEY") or os.getenv("DEEPSEEK_API_KEY"),
-        base_url=os.getenv("JUDGE_BASE_URL") or os.getenv("DEEPSEEK_BASE_URL"),
+    judge_client = build_async_openai_client(
+        api_key=os.getenv("JUDGE_API_KEY") or api_key,
+        base_url=os.getenv("JUDGE_BASE_URL") or base_url,
     )
     judge_model = os.getenv("JUDGE_MODEL") or model_name
 
@@ -231,12 +240,12 @@ async def run_eval(args) -> int:
     await mcp.start()
     try:
         tools = mcp.as_langchain_tools()
-        model = ChatOpenAI(
-            model=model_name,
-            api_key=os.getenv("DEEPSEEK_API_KEY"),
-            base_url=os.getenv("DEEPSEEK_BASE_URL"),
-            temperature=0,
-            max_tokens=MAX_TOKENS,
+        model = build_chat_model(
+            model_name,
+            api_key,
+            base_url,
+            MAX_TOKENS,
+            reasoning_effort=OPENCODE_REASONING_EFFORT or None,
         )
         agent = create_agent(
             model,

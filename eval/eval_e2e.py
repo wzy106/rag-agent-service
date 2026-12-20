@@ -35,6 +35,8 @@ load_dotenv(_PROJECT_ROOT / ".env")
 
 from openai import AsyncOpenAI
 
+from rag_core.llm import aux_extra_body, build_async_openai_client, resolve_llm_api_key
+
 from rag_core.eval_metrics import recall_any, wilson_ci
 from rag_core.search import (
     DEFAULT_MODEL,
@@ -206,6 +208,7 @@ async def generate_answer(client: AsyncOpenAI, model: str, question: str, contex
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
             max_tokens=800,
+            extra_body=aux_extra_body(client),
         )
     )
     usage = getattr(resp, "usage", None)
@@ -222,7 +225,8 @@ async def judge_answer(client: AsyncOpenAI, model: str, question: str, context: 
             model=model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
-            max_tokens=600,
+            max_tokens=1024,
+            extra_body=aux_extra_body(client),
         )
     )
     usage = getattr(resp, "usage", None)
@@ -269,8 +273,9 @@ def p95(values):
 
 
 async def main_async(args) -> int:
-    if not os.getenv("DEEPSEEK_API_KEY"):
-        print("缺少 DEEPSEEK_API_KEY", file=sys.stderr)
+    api_key = resolve_llm_api_key()
+    if not api_key:
+        print("缺少 OPENCODE_API_KEY / DEEPSEEK_API_KEY", file=sys.stderr)
         return 1
 
     test_set = json.loads(Path(args.test_set).read_text(encoding="utf-8"))
@@ -280,12 +285,12 @@ async def main_async(args) -> int:
     rng.shuffle(negatives)
     negatives = negatives[: args.negative]
 
-    answer_client = AsyncOpenAI(
-        api_key=os.getenv("DEEPSEEK_API_KEY"),
+    answer_client = build_async_openai_client(
+        api_key=api_key,
         base_url=os.getenv("DEEPSEEK_BASE_URL"),
     )
-    judge_client = AsyncOpenAI(
-        api_key=os.getenv("JUDGE_API_KEY") or os.getenv("DEEPSEEK_API_KEY"),
+    judge_client = build_async_openai_client(
+        api_key=os.getenv("JUDGE_API_KEY") or api_key,
         base_url=os.getenv("JUDGE_BASE_URL") or os.getenv("DEEPSEEK_BASE_URL"),
     )
     judge_model = os.getenv("JUDGE_MODEL", "deepseek-chat")
