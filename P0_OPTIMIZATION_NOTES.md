@@ -8,11 +8,11 @@
 > P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）、
 > P9 全量 Agent 评估与评估可信度（60 条基线+消融、独立 judge 对照、引用语义核验、手工留出集、人工抽检、反馈并入脚本）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 163 个、集成测试 4 个，共 167 个全部通过：
+> 全部完成后：单元测试 165 个、集成测试 4 个，共 169 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 163 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 163 deselected
+pytest -m "not integration" -q   # 165 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 165 deselected
 ruff check .                     # All checks passed!
 mypy                             # Success: no issues found in 15 source files
 ```
@@ -2158,9 +2158,9 @@ python -m pytest -m integration -q    # 4 passed, 147 deselected
 - 新增 `ToolRoundGuardMiddleware(AgentMiddleware)`（`rag_api/api_agent.py`）：
   - 用 `wrap_model_call` / `awrap_model_call` 包在模型节点内部——**不新增图节点**（此前用 `after_model` 的版本在 LangGraph 里会多出一个 `ToolRoundGuardMiddleware.after_model` 节点，挤占 recursion_limit 步数）；
   - 统计 `request.messages` 中最后一条 human 之后「带 `tool_calls` 的 AI 消息」轮数（历史轮次不累计）；
-  - 如果模型本次 `ModelResponse` 的最后一个消息带 `tool_calls`，且此前已有轮数 `>= max_rounds`（即正在发起第 `max_rounds+1` 轮工具调用），把响应替换成 `ModelResponse(result=[AIMessage(LOOP_GUARD_TEXT)], structured_response=...)`：无 `tool_calls`，图自然结束、本轮工具不执行；不需要人工补 ToolMessage；
+  - 如果模型本次 `ModelResponse` 的最后一个消息带 `tool_calls`，且此前已有轮数 `>= max_rounds`（即正在发起第 `max_rounds+1` 轮工具调用），不再执行这批工具：在同一个模型节点内用 `replace(request, messages=[*messages, HumanMessage(GUARD_FINAL_INSTRUCTION)], tools=[], tool_choice=None)` 再调用一次 handler（`tools=[]` 绑定后模型无工具可调），让模型基于已检索资料作答或拒答；若收束调用异常/为空/仍含 `tool_calls`，才回退 `AIMessage(LOOP_GUARD_TEXT)`；
   - 最终回答（无 `tool_calls`）即使在轮次用满时也正常放行；
-  - 指标 `rag_tool_round_limit_total`；`LOOP_GUARD_TEXT = "检索步骤过多，已停止继续调用工具。请缩小问题范围或换一种问法后重试。"`；
+  - 指标 `rag_tool_round_limit_total` + `rag_tool_round_guard_answered_total` / `rag_tool_round_guard_fallback_total`；`LOOP_GUARD_TEXT = "检索步骤过多，已停止继续调用工具。请缩小问题范围或换一种问法后重试。"`；
   - 接入 `api_agent.lifespan`（`AnswerabilityMiddleware` 后、`SummarizationMiddleware` 前）与 `eval/eval_agent.py` 同一 middleware 列表（评估测的就是线上护栏）。
 - **步数预算实测（关键坑）**：`AnswerabilityMiddleware.before_model` 与 `SummarizationMiddleware.before_model` 各自是独立图节点，每次模型调用都要经过；`wrap_model_call` 不增加节点。用“必调工具”的脚本模型测：
   - 评估栈（Answerability + wrap guard，无 Summarization）：循环模型 `max_rounds=2` 在 `limit≥9` 收束；`max_rounds=3` 需 `limit≥12`；正常 2 轮工具调用 + 最终回答在 `limit=10` 可完成。
@@ -2171,28 +2171,48 @@ python -m pytest -m integration -q    # 4 passed, 147 deselected
   - `friendly_error` 将 `GraphRecursionError` 映射为 `LOOP_GUARD_TEXT`；
   - `/chat` 捕获 `GraphRecursionError`：返回 HTTP 200 `reply=LOOP_GUARD_TEXT`、空 citations、写 MySQL 展示层、指标 `rag_agent_recursion_fallback_total`（不再 500）；
   - `/chat/stream` 在 `astream` 循环处捕获：发出 `token` 事件（降级文本）+ `done` 事件（带 `"fallback": true`），不发送 `error`，同样写 MySQL；指标 `rag_agent_recursion_fallback_total`。
-- 新增 `tests/test_tool_guard.py`（9 个测试）：wrap 响应替换、历史轮隔离、最终回答放行、真实 `create_agent` 脚本循环模型同步/异步停止、完整中间件栈 2 轮正常回答在 limit=12 通过、Settings 默认/校验、`friendly_error`、`/chat` 与 `/chat/stream` 降级响应。
-- **局限**：护栏是轮次硬上限，不判断已有检索结果是否足够；触发时返回固定收束文本而不是基于已有上下文再生成（避免多一次不确定的模型调用）；若业务需要“超轮次仍作答”，后续可替换成带 `tool_choice=none` 的有限定答。
+- 新增 `tests/test_tool_guard.py`（11 个测试）：wrap 越限后 `tools=[]` 收束调用得分、收束异常回退固定文本、历史轮隔离、最终回答放行、真实 `create_agent` 脚本循环模型同步/异步停止/护栏恢复回答、完整中间件栈 2 轮正常回答在 limit=12 通过、Settings 默认/校验、`friendly_error`、`/chat` 与 `/chat/stream` 降级响应。
+- **收束策略**：护栏触发时先做一次 `tools=[]` 收束调用，基于已有资料作答（或按 system prompt 拒答）；只有收束调用失败/为空/仍尝试调工具时才返回固定收束文本。这避免“已有资料却只给重试提示”的体验问题；代价是仅护栏触发时多一次 LLM 调用。局限：仍不判断已有检索结果是否足够（由模型按资料拒答）。
 
 ### 17.2 新模型 + 澄清后的 prompt 评估复跑（v2）
 
 - **端到端 v2（`eval/eval_e2e.py` → `eval/output/e2e_v2_summary.json`）**：回答 `deepseek-v4.1-flash`（reasoning none）、独立 judge `gpt-6-luna`（澄清 `JUDGE_PROMPT`）；answerable 80：**63 作答 / 17 拒答**（12 条空检索；旧 v1 为 60/20）；faithfulness **98.4%（62/63，CI 91.5~99.7%）**、relevance **96.8%（61/63，CI 89.1~99.1%）**、unsupported claim 1/63（1.6%）；负样本拒答 100%（20/20，19/20 空检索）。2×2：hit/faithful 42、hit/unfaithful 1、miss/faithful 20。旧 `e2e.jsonl`/`e2e_summary.json`（v1，deepseek-chat 回答+judge，60 作答/20 拒答、faithful/relevance 100%）保留历史对比。延迟检索 P50 7.6s（本轮机器负载；此前约 2.0s）、生成 P50 1.4s、judge P50 1.3s。
 - **多轮改写 v2（`eval/eval_multiturn.py` → `eval/output/multiturn_v2_summary.json`）**：改写模型 `deepseek-v4.1-flash`（reasoning none）；raw 37.5% → rewritten 85.0%，配对 +47.5%（p<0.001）；40/40 改写、错误 0、空检索 15→2，与旧 v1 一致。
-- **Agent 全链路 v2（60 条，澄清 prompt + 护栏 + `RECURSION_LIMIT=12`；`agent_eval_v2_summary.json`）**：
-  - 正样本 n=20：tool_called **100%**、answered **100%**、retrieval_hit **70.0%**（CI 48.1~85.5%）、faithful **90.0%**（18/20）、relevant **95.0%**（19/20）、errors **0**；
+- **Agent 全链路 v2（60 条，澄清 prompt + 护栏收束调用 + `RECURSION_LIMIT=12`；`agent_eval_v2_summary.json`）**：
+  - 正样本 n=20：tool_called **100%**、answered **100%**、retrieval_hit **70.0%**（CI 48.1~85.5%）、faithful **90.0%**（18/20）、relevant **100%**（20/20）、errors **0**；
   - easy n=10：empty_retrieval/refused/refusal_correct 均 100%；hard n=20：empty_retrieval **65%**（13/20）、refused/refusal_correct 100%；
-  - 多轮 n=10：rewrite_changed 100%、tool_called 100%、retrieval_hit 80%、answered 100%、relevant 100%、faithful 90%（9/10）、errors 0；延迟均值 10.7s / 最大 37.4s；
-  - **护栏触发 1 次**：pos-18（模型重复检索）在准备第 3 轮工具调用时被替换为 `LOOP_GUARD_TEXT`，无 `GraphRecursionError`（同一题在 P9 v1 `--sufficiency` 中曾 error）；judge 判 faithful=True/relevant=False，`refused=0`（非固定拒答文本）故 answered 计 20/20；
-  - **占位引用 0 条**（v1 7 条/22 个引用）：澄清 `SYSTEM_PROMPT` 后所有回答使用真实 `[source#chunk_id]`；
-  - v2 独立 judge 重评对照：`context_sufficient`/`relevant`/`refusal_appropriate`/`refused` 一致率均 **100%**，`faithful` **93.3%（56/60）**；独立 judge faithful 90% vs 自评 95%；4 条分歧：pos-7、pos-17、mt-019（独立更严）与 pos-18（护栏提示自判 false、独立判 true）；
-  - v2 引用语义核验：29 条作答行 88 个引用，**87/88=98.9%** 被原文支撑，1 条不支持（pos-7 的 1/MRR 解释超出原文）。
-  - 中途踩坑记录：第一版护栏用 `after_model` 钩子新增一个图节点，+2 轮正常回答在 `recursion_limit=10` 下就会失败（出现 5 条 GraphRecursionError）；改用 `wrap_model_call` 后不新增节点；但 `AnswerabilityMiddleware`/`SummarizationMiddleware` 的 before_model 节点仍计步，完整栈正常 2 轮需 `limit≥12`，故默认 `RECURSION_LIMIT` 10→12、`AGENT_MAX_TOOL_ROUNDS=2` 并加 `4*rounds+4 ≤ limit` 校验；最终 v2 errors=0。
+  - 多轮 n=10：rewrite_changed 100%、tool_called 100%、retrieval_hit 80%、answered 100%、faithful/relevant **100%**、errors 0；延迟（与 seed7/消融并行，CPU 争用）均值 18.0s / 最大 48.2s（单跑约 10.7s，勿直接比较）；
+  - **占位引用 0 条**（v1 7 条/22 个引用）：澄清 `SYSTEM_PROMPT` 后所有回答使用真实 `[source#chunk_id]`；基线 seed42/seed7 护栏均未触发（模型正常 2 轮内完成）；
+  - v2 独立 judge 重评对照：`context_sufficient`/`relevant`/`refusal_appropriate`/`refused` 一致率均 **100%**，`faithful` **96.7%（58/60）**；独立 judge faithful 90% vs 自评 100%（2 条正样本分歧）；
+  - v2 引用语义核验：30 条作答行 86 个引用，**84/86=97.7%** 被原文支撑，2 条不支持。
+  - 中途踩坑记录：第一版护栏用 `after_model` 钩子新增一个图节点，2 轮正常回答在 `recursion_limit=10` 下就会失败（曾出现 5 条 GraphRecursionError）；改用 `wrap_model_call` 后不新增节点；但 `AnswerabilityMiddleware`/`SummarizationMiddleware` 的 before_model 节点仍计步，完整栈正常 2 轮需 `limit≥12`，故默认 `RECURSION_LIMIT` 10→12、`AGENT_MAX_TOOL_ROUNDS=2` 并加 `4*rounds+4 ≤ limit` 校验；最终 v2 errors=0。
+
+#### 17.2.1 消融与 seed 方差（v2 口径，本轮补跑）
+
+| 变体（seed=42 除注明） | 正样本（20） | hard 负样本（20） | 多轮（10） | errors |
+|---|---|---|---|---|
+| 基线 seed=42 | tool 100%、hit 70.0%、faithful 90.0%、relevant 100% | empty 65%、拒答/正确 100% | rewrite 100%、hit 80.0%、refused 0%、answered 100%、faithful/relevant 100% | 0 |
+| 基线 seed=7 | tool 100%、hit 65.0%、faithful 90.0%、relevant 100% | empty 65%、拒答/正确 100% | rewrite 100%、hit 90.0%、refused 10%、answered 90%、faithful 88.9%、relevant 100% | 0 |
+| `--sufficiency` | tool 100%、hit 70.0%、refused 0%、faithful 100%、relevant 100% | empty 65%、拒答/正确 100% | rewrite 100%、hit 80.0%、refused 10%、answered 90%、faithful/relevant 100% | 0 |
+| `--no-rewrite` | tool 100%、hit 75.0%、refused 5%、answered 95%、faithful 89.5%、relevant 100% | empty 65%、拒答/正确 100% | rewrite_changed 0%、hit 70.0%、refused 10%、answered 90%、faithful/relevant 100% | 0 |
+
+- `--sufficiency`：easy/hard 拒答仍 100%，正样本 refused 0%，无新增拒答收益；**护栏触发 1 次并由 `tools=[]` 收束调用成功作答（无固定提示回退）**；与基线并行跑延迟 17.97→18.76s ⇒ 继续默认关闭。
+- `--no-rewrite`：多轮 hit 80→70%、answered 100→90%、refused 0→10%，与 v1 及 40 条离线多轮同向（Agent 不显式 rewrite 也能靠模型从历史生成工具查询，降幅小于纯检索离线） ⇒ 保留 rewrite。正样本 refused 1 条（pos-16）为单次非确定性，不影响结论。
+- seed 方差：seed42 vs seed7 answerable hit 70% vs 65%、faithful 均 90%、relevant 均 100%；easy empty 100% vs 90%（拒答正确均 100%）；hard empty 均 65%；多轮 hit 80% vs 90%、answered 100% vs 90%、faithful 100% vs 88.9%。errors 均 0、占位引用均 0、护栏均未触发。波动 0~10pp，各组 10~20 条 CI 宽。
+- 所有 v2 运行（含消融）护栏固定提示回退均 0 次、占位引用 0 条。
+
+#### 17.2.2 护栏收束策略改进（相对 17.1 首版）
+
+- 首版（已写入 17.1 前一段历史）越限时直接返回 `AIMessage(LOOP_GUARD_TEXT)`；在旧 v2 基线中 pos-18 触发时虽无递归错误，但 judge 判 `relevant=False`（用户只拿到“请重试”提示）。
+- 现版：越限时不执行这批工具，在同一个模型节点内 `replace(request, messages=[*messages, HumanMessage(GUARD_FINAL_INSTRUCTION)], tools=[], tool_choice=None)` 再调一次 handler；模型没有工具可绑定，只能基于已检索资料作答（资料不足按 system prompt 拒答）。只有收束调用异常/空内容/仍返回 `tool_calls` 才回退 `LOOP_GUARD_TEXT`。
+- 指标：`rag_tool_round_limit_total`（触发）、`rag_tool_round_guard_answered_total`（收束调用成功作答）、`rag_tool_round_guard_fallback_total`（回退固定文本）；`tests/test_tool_guard.py` 扩到 11 个测试（成功收束、异常回退、轮次/历史/最终回答、完整栈/状态同步异步）。
+- 验证：v2 `--sufficiency` 运行护栏触发 1 次，日志显示收束调用成功且所有回答无固定提示文本；`refused/faithful/relevant` 无退化。基线 seed42/seed7 护栏未触发（模型未出现 3 轮循环），因此无法从这两轮直接看 pos-18，但单测脚本模型验证收束恢复与回退。
 - **附带修复**：发现并补 `rag_core.citations.normalize_answer_refs`（占位 `[source#chunk_id]` 按唯一 chunk_id 还原）；澄清 `SYSTEM_PROMPT` 禁止 source 占位、`JUDGE_PROMPT` 明确“资料足够且正常作答 `refusal_appropriate=true`”（P9 旧结果注明口径）。
 
 ### 17.3 修改清单与验证
 
 - 代码：`rag_api/settings.py`（`agent_max_tool_rounds=2` + 关系校验）、`rag_api/api_agent.py`（`ToolRoundGuardMiddleware` + `GraphRecursionError` 降级 + `LOOP_GUARD_TEXT`）、`eval/eval_agent.py`（接入护栏）、`eval/eval_e2e.py`（澄清 judge prompt）、`rag_core/citations.py`（占位引用归一）、`rag_core/feedback_export.py`、`rag_api/api_agent.py` SYSTEM_PROMPT 澄清、`.env.example`（judge 示例 gpt-6-luna / Agent 护栏参数）
 - 脚本：`eval/rejudge_agent_eval.py`、`eval/verify_citations.py`、`scripts/merge_reviewed_feedback.py`、`eval/holdout_manual_v1.json`
-- 评估产物：`e2e_v2*`、`multiturn_v2*`、`agent_eval_v2*` 及对 v2 的 `self_judge`/`citations`/`manual_spotcheck`；旧 v1 / `e2e_summary.json` / `multiturn_v1*` 保留历史
-- 测试：`tests/test_tool_guard.py`（9）、`tests/test_eval_rejudge.py`（5）、`tests/test_feedback_merge.py`（1）、`tests/test_observability.py`（+1 占位引用）、`tests/test_llm.py`（12）；单元测试 154→163
-- 验证：`ruff check .`、`mypy`（15 模块）、`pytest -m "not integration"`（163 passed）、`pytest -m integration`（4 passed）；本轮未改 `docs/` 语料/索引。
+- 评估产物：`e2e_v2*`、`multiturn_v2*`、`agent_eval_v2*`、`agent_eval_v2_seed7*`、`agent_eval_v2_sufficiency*`、`agent_eval_v2_norewrite*` 及对 v2 的 `self_judge`/`citations`；旧 v1 / `e2e_summary.json` / `multiturn_v1*` 保留历史
+- 测试：`tests/test_tool_guard.py`（11）、`tests/test_eval_rejudge.py`（5）、`tests/test_feedback_merge.py`（1）、`tests/test_observability.py`（+1 占位引用）、`tests/test_llm.py`（12）；单元测试 154→165
+- 验证：`ruff check .`、`mypy`（15 模块）、`pytest -m "not integration"`（165 passed）、`pytest -m integration`（4 passed）；本轮未改 `docs/` 语料/索引。

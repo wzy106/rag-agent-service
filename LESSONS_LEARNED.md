@@ -4,7 +4,7 @@
 > 每个故事按"问题 → 分析 → 方案 → 收获"结构。
 > **文档定位**：踩坑故事库 + 面试主线话术（回答"你是怎么一步步改好的"）。
 > 配套：`PROJECT_NOTES.md`（全景手册/当前口径）、`P0_OPTIMIZATION_NOTES.md`（P0–P7 工程迭代日志，最新事实依据）、`INTERVIEW_DRILL.md`（闭卷自测）。
-> 最后更新：2026-12-20（对齐 P0–P9；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路 + 独立 judge + 引用语义核验）。
+> 最后更新：2026-12-20（对齐 P0–P9.2；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路 + 独立 judge + 引用语义核验）。
 
 ## 2026-12-18 最新状态（先看这里）
 
@@ -17,7 +17,7 @@
 3. **两级门控**：第一级距离 0.96：easy FPR 4.0%、hard FPR **95.0%**（拦不住近域负样本）；第二级 reranker 分数 0.45：正样本接受 90.3%，easy FPR 0.0%、hard FPR **10.0%**、combined 4.4%。阈值是检索层接受率，不是"幻觉率"。
 4. **端到端（80 正 + 20 负，v2 新口径）**：63 作答 / 17 拒答（12 空检索）；faithfulness **98.4%**（62/63，CI 91.5~99.7%）、relevance **96.8%**（61/63）、负样本拒答 100%（20/20，19/20 空检索）；2×2：42 hit+faithful / 1 hit+unfaithful / 20 miss+faithful。旧 v1（`deepseek-chat` 回答+judge）60/20、100% 是历史上界，不再混用。
 5. **多轮改写（40 条，v2 新口径）**：raw 37.5% → 改写 85.0%（chunk any，配对 +47.5%，p<0.001）；与 v1 一致。
-6. **Agent 全链路评估（v2，60 条，新模型+澄清 prompt+工具护栏）**：正样本 tool/answered 100%、retrieval_hit 70%、faithful 90%、relevant 95%；easy/hard 拒答正确 100%（hard empty 65%）；多轮 rewrite/tool/answered/relevant 100%、hit 80%、faithful 90%；errors 0；护栏触发 1 次（pos-18 循环 → 收束文本）；占位引用 0。v1 消融（sufficiency 无增益/一次递归错误、no-rewrite 多轮 hit 70%）为历史口径；v2 独立 judge 一致率 context/relevant/refusal_appropriate/refused 100%、faithful 93.3%；引用语义 87/88=98.9%。详见故事 51–52。
+6. **Agent 全链路评估（v2，60 条，新模型+澄清 prompt+工具护栏）**：seed42 正样本 tool/answered 100%、hit 70%、faithful 90%、relevant 100%；easy/hard 拒答正确 100%（hard empty 65%）；多轮 rewrite/tool/answered/faithful/relevant 100%、hit 80%；errors 0、占位引用 0；seed7 对照 hit 65%、多轮 hit 90%/answered 90%/faithful 88.9%。v2 `--sufficiency` 无增益（护栏触发 1 次并成功用 tools=[] 收束作答）、`--no-rewrite` 多轮 hit 80→70%/answered 100→90%；独立 judge 一致率 context/relevant/refusal_appropriate/refused 100%、faithful 96.7%；引用语义 84/86=97.7%。详见故事 51–52。
 7. **Reranker 基准**：torch 14 线程/512 = 1.447s/query；ONNX FP32 0.80x、INT8 0.98x 且分数漂移 → 保持 torch 默认；现有 0.45 门槛标定继续有效。
 
 **P0–P7 与清理新增了什么**（细节见 `P0_OPTIMIZATION_NOTES.md`，精炼故事见本文"P0–P7 补编"故事 36–47）
@@ -32,7 +32,7 @@
 - **P6 硬化 + 可观测性**：pydantic-settings；CORS 白名单；非 root uid 10001 + HEALTHCHECK + DB/Redis 绑 127.0.0.1；requirements.lock（CPU torch）；JSON 日志 + `/metrics`；反馈 bad case 导出。
 - **P7 观测闭环 + 门禁**：`prometheus_client` + 多进程聚合；Prometheus 告警/Grafana 仪表盘/Jaeger overlay；可选 OTel（默认关，`X-Trace-ID`）；CI mypy；Docker Smoke 脚本 + 手动 workflow。
 - **仓库清理**：删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 只留生产 `mcp_rag_server.py`；`docs/` 语料冻结不动。
-- **当前门禁**：163 单元 + 4 集成 = 167；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 待真实 Docker daemon 验证。
+- **当前门禁**：165 单元 + 4 集成 = 169；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 待真实 Docker daemon 验证。
 
 **历史故事 → 当前状态对照**（防止被旧数字误导）
 
@@ -2766,7 +2766,8 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
   - 实测步数：评估栈（Answerability+guard）循环模型 `max_rounds=2` 在 `limit≥9` 收束；完整生产栈（Answerability+guard+Summarization）正常 **2 轮工具调用需 `limit≥12`**，循环模型 `max_rounds=2` 也在 `limit≥12` 收束，`max_rounds=3` 需 `≥16`（约 `4*rounds+4`）。
   - 因此默认 `RECURSION_LIMIT` 10→12、`AGENT_MAX_TOOL_ROUNDS=2`，Settings 校验 `4*rounds+4 ≤ recursion_limit`；`.env.example` 同步；`/chat`、`/chat/stream` 捕获 `GraphRecursionError` 降级为 200/中文提示（流式 `done` 带 `fallback: true`）。
   - 修改 `SYSTEM_PROMPT` 引用格式（真实来源路径、禁止 `source` 占位符）；`JUDGE_PROMPT` 明确“资料足够正常作答 refusal_appropriate=true”。
-- **v2 复核结果**：e2e v2 63 作答/17 拒答、faithful 98.4%/relevance 96.8%、负样本 100%；multiturn v2 37.5%→85.0%（同 v1）；Agent v2 errors **0**、护栏触发 1 次（pos-18 收束，无 500/递归错误）、占位引用 **0**、正样本 faithful 90%/relevant 95%、多轮 hit 80%/answered 100%；v2 独立 judge 一致率 context/relevant/refusal_appropriate/refused 100%、faithful 93.3%；引用语义支撑 87/88=98.9%。
+- **v2 复核结果**：e2e v2 63 作答/17 拒答、faithful 98.4%/relevance 96.8%、负样本 100%；multiturn v2 37.5%→85.0%（同 v1）；Agent v2（升级护栏收束后）errors **0**、占位引用 **0**，seed42 正样本 faithful 90%/relevant 100%、多轮 hit 80%/answered 100%，seed7 hit 65%/多轮 hit 90%/answered 90%/faithful 88.9%；v2 `--sufficiency` 无增益且护栏触发 1 次由 tools=[] 收束调用作答（无固定提示回退），`--no-rewrite` 多轮 hit 80→70%/answered 100→90%；独立 judge 一致率 context/relevant/refusal_appropriate/refused 100%、faithful 96.7%；引用语义 84/86=97.7%。
+- **再优化（护栏收束）**：固定 `LOOP_GUARD_TEXT` 虽止住递归，但旧 v2 pos-18 被 judge 判 relevant=False（用户只收到重试提示）。改为越限后用 `tools=[]` + HumanMessage 收束指令在同节点再调一次模型，只基于已检索资料回答/拒答；异常/空/仍 tool_calls 才回退固定文本；指标 `guard_answered_total`/`guard_fallback_total`。单测覆盖恢复与回退。这也是 v2 `--sufficiency` 触发时无回退文本的原因。
 - **收获**：**middleware 钩子在 LangGraph 里会变成图节点，`recursion_limit` 不是“模型调用次数”而是节点步数**；改 middleware 前先 `get_graph().nodes` + 脚本模型量步数；能改写响应就不新增钩子节点（`wrap_model_call`）；护栏、预算和启动校验要一起改，否则默认配置会误伤正常 2 轮检索。
 
 ---
