@@ -4,7 +4,7 @@
 > 每个故事按"问题 → 分析 → 方案 → 收获"结构。
 > **文档定位**：踩坑故事库 + 面试主线话术（回答"你是怎么一步步改好的"）。
 > 配套：`PROJECT_NOTES.md`（全景手册/当前口径）、`P0_OPTIMIZATION_NOTES.md`（P0–P7 工程迭代日志，最新事实依据）、`INTERVIEW_DRILL.md`（闭卷自测）。
-> 最后更新：2026-12-18（对齐 P0–P7 + 仓库清理；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控）。
+> 最后更新：2026-12-20（对齐 P0–P9；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路 + 独立 judge + 引用语义核验）。
 
 ## 2026-12-18 最新状态（先看这里）
 
@@ -17,7 +17,7 @@
 3. **两级门控**：第一级距离 0.96：easy FPR 4.0%、hard FPR **95.0%**（拦不住近域负样本）；第二级 reranker 分数 0.45：正样本接受 90.3%，easy FPR 0.0%、hard FPR **10.0%**、combined 4.4%。阈值是检索层接受率，不是"幻觉率"。
 4. **端到端（80 正 + 20 负）**：60 作答 / 20 拒答（12 空检索）；faithfulness 100%（60/60，CI 94~100%）、relevance 100%、负样本拒答 100%（20/20，19/20 空检索）；2×2 里 43 hit+faithful / 17 未命 gold 但忠实 / 0 unfaithful。**瓶颈在检索/标注，faithfulness ≠ correctness；judge 同模型，100% 是上界**。
 5. **多轮改写（40 条）**：raw 37.5% → 改写 85.0%（chunk any，配对 +47.5%，p<0.001）。
-6. **Agent 全链路评估**：`eval_agent.py` 仅接线冒烟；完整约 60 条未跑（DeepSeek **402 余额耗尽**）；`ENABLE_SUFFICIENCY_CHECK=0` 默认关闭待校准。
+6. **Agent 全链路评估（P9，60 条）**：正样本 tool_called/answered 100%、retrieval_hit 65%、faithful 95%、relevant 100%（独立 judge gpt-6-luna）；easy/hard 拒答正确 100%；多轮 retrieval_hit 80%、faithful/relevant 100%；`ENABLE_SUFFICIENCY_CHECK=0`（消融无增益、延迟 +1s，一次 GraphRecursionError）。消融与可信度细节见故事 51。
 7. **Reranker 基准**：torch 14 线程/512 = 1.447s/query；ONNX FP32 0.80x、INT8 0.98x 且分数漂移 → 保持 torch 默认；现有 0.45 门槛标定继续有效。
 
 **P0–P7 与清理新增了什么**（细节见 `P0_OPTIMIZATION_NOTES.md`，精炼故事见本文"P0–P7 补编"故事 36–47）
@@ -26,12 +26,12 @@
 - **P1 性能/架构**：精确 query LRU 缓存（key 含配置）；Rerank 并发信号量；懒加载双检锁；`RAG_FINAL_K` 可配；`index_manifest.json` 新鲜度校验；`/healthz` `/readyz`；`X-Request-ID`。
 - **P2 门控**：`final_k` 3→5；reranker 分数门控 `RAG_MIN_RERANK_SCORE=0.45`；完整重跑检索/端到端评估。
 - **P3 拒答 + 改写**：`AnswerabilityMiddleware` 空检索 `jump_to=end` 固定拒答；`resolve_query` 多轮改写；40 条多轮评估集。
-- **P4 充分性 + Agent 评估**：`rag_core/sufficiency.py`（默认关）；`eval/eval_agent.py`（402 阻塞）；MCP 输出 `[source#chunk_id]`。
+- **P4 充分性 + Agent 评估**：`rag_core/sufficiency.py`（默认关）；`eval/eval_agent.py`（P9 已完成 60 条 + 消融）；MCP 输出 `[source#chunk_id]`。
 - **P5 产品化**：SSE 具名事件 `token/tool/citations/error/done`；引用 cited/invalid 校验；`/feedback` + feedback 表；`/demo` + `client.html`；aiomysql 连接池；Reranker 基准负结果。
 - **P6 硬化 + 可观测性**：pydantic-settings；CORS 白名单；非 root uid 10001 + HEALTHCHECK + DB/Redis 绑 127.0.0.1；requirements.lock（CPU torch）；JSON 日志 + `/metrics`；反馈 bad case 导出。
 - **P7 观测闭环 + 门禁**：`prometheus_client` + 多进程聚合；Prometheus 告警/Grafana 仪表盘/Jaeger overlay；可选 OTel（默认关，`X-Trace-ID`）；CI mypy；Docker Smoke 脚本 + 手动 workflow。
 - **仓库清理**：删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 只留生产 `mcp_rag_server.py`；`docs/` 语料冻结不动。
-- **当前门禁**：121 单元 + 4 集成 = 125；`ruff` + `mypy`（8 模块）；CI；Docker Smoke 待真实 Docker daemon 验证。
+- **当前门禁**：154 单元 + 4 集成 = 158；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 待真实 Docker daemon 验证。
 
 **历史故事 → 当前状态对照**（防止被旧数字误导）
 
@@ -2743,6 +2743,18 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 - **验证**：公开 `/models` 确认 `deepseek-v4.1-flash` 支持 tools/1M；无 session 头 → `400 MissingSessionID`，加自定义 UA+session 头 → `401 authentication_error`；本地 mock server 实测 `ChatOpenAI.ainvoke` 与 `AsyncOpenAI.chat.completions.create` 都发出正确 headers；`tests/test_llm.py` 12 个单测（总数 147），mypy 15 模块通过。
 - **真实 key 验证与追加坑**：用户填入 `.env` 后先报 401——Windows HKCU 里残留的旧 `DEEPSEEK_API_KEY` 环境变量优先级高于 `.env`，把新 key 顶掉了；新增 `OPENCODE_API_KEY`（Settings/脚本均优先）解决。随后 judge 报 `no JSON object`：`deepseek-v4.1-flash` 默认 reasoning 把 judge 的 600 token 全花在 `reasoning_content`（finish_reason=length），Agent 也因 reasoning 多轮工具调用触碰 recursion limit；仅对 OpenCode Go 发 `reasoning_effort`，辅助任务固定 `none`、主 Agent `OPENCODE_REASONING_EFFORT=none`（可配），judge max_tokens 1024。最终 ChatOpenAI 非流式/流式/tools、AsyncOpenAI、judge/改写/充分性、`eval_agent` 1 条全链冒烟（连续 2 次）均通过。
 - **收获**：**OpenAI 兼容只是协议兼容，网关头/UA/会话策略可能是硬要求**；用 ContextVar + httpx event hook 解决并发共享模型实例的按请求头；新 SDK 可能迁到新 HTTP 客户端包（httpx2），应使用 SDK 自带 client 类型而不是手写底层库；凭据不写进代码/对话。
+
+### 故事 51：全量 Agent 评估与评估可信度（2026-12-20，P9）
+
+- **问题**：此前 `eval_agent.py` 只有 1 条接线冒烟（402 阻塞）；即使能跑，judge 和回答同模型有自评偏好，引用校验只查“存在/被引用”，测试集全部由 LLM 基于同一语料生成，缺少独立留出信号。
+- **方案（P9）**：
+  - 60 条全量（正 20 + easy 10 + hard 20 + 多轮 10）+ `--sufficiency` / `--no-rewrite` 消融；JSONL 保存每轮检索 `context` 供重评/核验。
+  - 独立 judge：`JUDGE_MODEL=gpt-6-luna`（非 DeepSeek 家族），再用 `eval/rejudge_agent_eval.py` 用 `deepseek-v4.1-flash` 重评同一批回答计算一致率；
+  - 引用语义核验：`eval/verify_citations.py` 逐条判断引用原文是否支撑该引用附近陈述；发现 7 条回答写 `[source#chunk_id]` 占位引用（22 个引用全部可按唯一 chunk_id 映射），给 `rag_core.citations` 加归一化兜底，核验脚本做同样还原；
+  - 手工留出集 `eval/holdout_manual_v1.json`（12 条手工编写问题 + gold chunk）跑本地检索评估；
+  - 人工抽检 8 条并落盘 `agent_eval_v1_manual_spotcheck.json`；`scripts/merge_reviewed_feedback.py` 支持人工复核反馈标 approved 后并入测试集。
+- **结果**：基线 60 条 errors=0；正样本 tool_called/answered 100%、retrieval_hit 65%、faithful 95%、relevant 100%；easy 负样本 100% 拒答正确；hard 负样本 empty_retrieval 55% 但拒答正确 100%；多轮 retrieval_hit 80%、faithful/relevant 100%；消融：`--sufficiency` 无新增拒答收益、延迟 12.7→13.7s、出现 1 条模型循环 GraphRecursionError（保持默认关闭）；`--no-rewrite` 多轮 retrieval_hit 80%→70%、answered 90%→80%（保留 rewrite）；`none vs low` reasoning 5 条配对 hit 2/5→5/5 但延迟 18.9→32.0s、faithful 5/5→4/5，小样本保持默认 none。独立 judge vs 自评一致率 context/faithful/relevant 98.3%、refused 100%、refusal_appropriate 81.7%（`refusal_appropriate` 对正常作答无定义）；引用语义支撑 80/82=97.6%；手工留出集 Rerank+门控 12/12=100%（CI 75.7~100%）。
+- **收获**：独立 judge 确实更严格（抓到 pos-17 的过度推论），但 `refusal_appropriate` 这类字段必须在 prompt 里给出完整真值表，否则两模型对正常作答的默认判断不同；引用校验的“存在性”与“语义支撑”是两层问题，22 个占位引用能全部按 chunk_id 还原说明格式问题可以在解析层兜底，但提示词也应直接要求真实来源路径；手工留出集/人工抽检样本很小，只能作为可信度补丁，不能宣称外部效度解决。
 
 ---
 

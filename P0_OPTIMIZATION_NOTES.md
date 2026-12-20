@@ -1,17 +1,18 @@
-# P0–P8 优化笔记：从「能跑」到「有依据地调优」
+# P0–P9 优化笔记：从「能跑」到「有依据地调优」
 
 > 本文记录项目九轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
 > P3 Agent 路径拒答 + 多轮 query rewrite + 多轮评估、P4 Agent 全链路评估 + 回答层充分性、
 > P5 SSE 事件协议/引用/反馈 + MySQL 异步连接池 + Reranker 延迟基准、
 > P6 配置/部署安全硬化 + 可观测性 + 引用校验与反馈回流、
 > P7 可观测性闭环（Prometheus/Grafana/Jaeger + OTel）+ 工程门禁（mypy + Docker Smoke）、
-> P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）。
+> P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）、
+> P9 全量 Agent 评估与评估可信度（60 条基线+消融、独立 judge 对照、引用语义核验、手工留出集、人工抽检、反馈并入脚本）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 147 个、集成测试 4 个，共 151 个全部通过：
+> 全部完成后：单元测试 154 个、集成测试 4 个，共 158 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 147 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 147 deselected
+pytest -m "not integration" -q   # 154 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 154 deselected
 ruff check .                     # All checks passed!
 mypy                             # Success: no issues found in 15 source files
 ```
@@ -20,7 +21,7 @@ mypy                             # Success: no issues found in 15 source files
 > 改动它会导致提交的 FAISS 索引与文档不一致（CI 的 `test_index_consistency` 会失败），
 > 还会改变评估集对应关系。这篇笔记属于工程记录，不进检索语料。
 >
-> 配套文档：`PROJECT_NOTES.md`（当前全景口径与高频问答）、`LESSONS_LEARNED.md`（踩坑故事库，含 P0–P8 补编故事 36–49）、`INTERVIEW_DRILL.md`（闭卷自测，本地 gitignored）、`CLAUDE.md`（AI 助手约定，本地未跟踪）。
+> 配套文档：`PROJECT_NOTES.md`（当前全景口径与高频问答）、`LESSONS_LEARNED.md`（踩坑故事库，含 P0–P9 补编故事 36–51）、`INTERVIEW_DRILL.md`（闭卷自测，本地 gitignored）、`CLAUDE.md`（AI 助手约定，本地未跟踪）。
 
 ---
 
@@ -2086,3 +2087,59 @@ python -m pytest -m integration -q    # 4 passed, 147 deselected
   - 真实验证发现 OpenCode Go 上的 `deepseek-v4.1-flash` 默认带 reasoning：judge 长上下文用 600 token 时 `reasoning_content` 占满 600、`content` 为空（finish_reason=length），Agent 也会因 reasoning 多轮工具调用撞上 `recursion_limit=10`。修法：`rag_core/llm.py` 仅对 `opencode.ai` 端点支持 `reasoning_effort`；judge/改写/充分性/测试集生成固定 `reasoning_effort=none`；主 Agent 用 `OPENCODE_REASONING_EFFORT`（默认 `none`，可设 `low/high/max`）；judge `max_tokens` 600→1024。
 - **验证**：公开探测确认 `/zen/go/v1/models` 列出 `deepseek-v4.1-flash`（tools/1M），不带 session 头请求返回 `400 MissingSessionID`、带自定义 UA + session 头返回 `401 authentication_error`；本地 mock server 验证 `ChatOpenAI.ainvoke` 与 `AsyncOpenAI.chat.completions.create` 实际发出 `user-agent: rag-agent-service/1.0` 与 `x-opencode-session: <tenant:thread>`。用户填入真实 `oc_sk_...` 后实测：ChatOpenAI 非流式/流式、tools function calling（返回 `search_knowledge`）、AsyncOpenAI create、judge/改写/充分性均成功；`eval/eval_agent.py` 1 条正样本全链冒烟（MCP+工具+judge）连续 2 次通过（tool_called 100%、faithful/relevant 100%）。新增 `tests/test_llm.py` 12 个测试，单测 135→147，mypy 14→15 个模块。
 - **边界/踩坑**：最初自动权限策略拦截读取本机 CC Switch/Claude 配置里的完整 key，未把密钥写入对话；由用户把 key 填入 `.env`（gitignored）后实测。曾因 Windows HKCU 级旧 `DEEPSEEK_API_KEY` 环境变量覆盖 `.env` 出现 401（`Invalid credential`），改用 `OPENCODE_API_KEY` 优先解决。若网关策略变更（UA/头要求/模型名/reasoning 行为），以 `https://opencode.ai/docs/console/go/` 为准。
+
+---
+
+## 十六、P9：全量 Agent 评估 + 评估可信度（2026-12-20）
+
+**背景**：P8 接入 OpenCode Go 后 402 阻塞解除；按路线完成两件事：
+1. 跑通 `eval/eval_agent.py` 完整 60 条（正 20 + easy 10 + hard 20 + 多轮 10）与 `--sufficiency` / `--no-rewrite` 消融；
+2. 评估可信度补强：独立 judge 对照、引用语义核验、手工留出检索集、人工抽检、复核反馈并入评估集脚本。
+
+所有评估使用 `deepseek-v4.1-flash`（`OPENCODE_REASONING_EFFORT=none`）；judge 用 **`gpt-6-luna`（非 DeepSeek 家族）**，`eval_agent.py` 逐条保存检索上下文（`context`）以便独立重评/引用核验。
+
+### 16.1 全量基线（60 条，`eval/output/agent_eval_v1_summary.json`）
+
+| 分组 | n | 指标（Wilson 95% CI） |
+|---|---:|---|
+| 单轮正样本 | 20 | tool_called 100% (83.9~100%)；retrieval_hit 65.0% (43.3~81.9%)；answered 100%；faithful **95.0%** (76.4~99.1%)；relevant 100% |
+| easy 负样本 | 10 | empty_retrieval 100%、refused 100%、refusal_correct 100% (72.2~100%) |
+| hard 负样本 | 20 | empty_retrieval **55.0%** (34.2~74.2%)、refused 100%、refusal_correct 100% |
+| 多轮样本 | 10 | rewrite_changed 100%、retrieval_hit 80.0% (49.0~94.3%)、refused 10%（1 条）、answered 90%、faithful/relevant 100%（9/9） |
+| 延迟 | 60 | 平均 12.7s / 最大 31.2s；errors 0 |
+
+- 正样本 retrieval_hit 65% 与 v3 检索 `chunk any 65.5%` 同量级；7 条未命中里 6 条仍被 judge 判 faithful/relevant（检索的 chunk 不是 gold 但足以回答），1 条（pos-17）被独立 judge 判 faithful=false（过度推论）。
+- hard 负样本 9/20 检索非空，但全部仍被拒答（context_sufficient=false → model 拒答/middleware/充分性无），`refusal_correct` 仍 100%。
+
+### 16.2 消融实验
+
+| 变体（同 seed 60 条） | 正样本 20 | hard 负样本 20 | 多轮 10 | 延迟 | errors |
+|---|---|---|---|---:|---|
+| 基线（reasoning none） | tool 100%、hit 65.0%、refused 0%、answered 100%、faithful 95.0%、relevant 100% | empty 55.0%、refused/refusal_correct 100% | hit 80%、refused 10%、answered 90%、faithful/relevant 100% | mean 12.7s / max 31.2s | 0 |
+| `--sufficiency` | tool 95%（19/20）、hit 60.0%、refused 5%（1/20）、answered 95%、faithful 94.7%（18/19）、relevant 100% | empty 65%（13/20）、refused/refusal_correct 100% | 同基线 | mean 13.7s / max 41.5s | 1（pos-18 GraphRecursionError） |
+| `--no-rewrite` | tool 100%、hit 70.0%、refused 0%、answered 100%、faithful 90.0%、relevant 100% | empty 60%（12/20）、refused/refusal_correct 100% | rewrite_changed 0%、hit 70.0%、refused 20%（2/10）、answered 80%（8/10）、faithful/relevant 100% | mean 12.4s / max 46.4s | 0 |
+
+- **sufficiency**：easy 负样本三组均 10/10；hard 拒答均 100%。开启后没有新增拒答收益（正样本反而因 pos-18 模型循环触发 `GraphRecursionError` 记 1 条 refused/error，不是检查器误拒），平均延迟 +1.0s；29/29 条作答文本因模型非确定性变化（即使 temperature=0）→ 单次差异不能归因检查器；结论保持默认关闭。
+- **no-rewrite**：多轮 10 条 retrieval_hit 80%→70%、answered 90%→80%、refused 10%→20%，方向与 40 条离线多轮检索（raw 37.5%→改写 85.0%）一致；幅度较小因为 Agent 即使不显式 rewrite 也可根据历史生成工具查询（只是不稳定）→ 保留 rewrite。
+- **reasoning none vs low 配对（5 条正样本，seed 42；`eval/output/agent_eval_reasoning_{none,low}_subset*`）**：hit 2/5→5/5、faithful 5/5→4/5、answered 5/5 不变、errors 0；平均延迟 18.9s→32.0s（+13.1s）。n=5 不足以改默认；保持 `none`（延迟/稳定性优先），高质量可设 `low` 后续做全量配对。
+
+### 16.3 评估可信度补充
+
+- **独立 judge 重评对照**（`eval/rejudge_agent_eval.py` → `agent_eval_v1_self_judge_summary.json`）：
+  - 同一批 60 条改用 `deepseek-v4.1-flash` 重评，与独立 judge `gpt-6-luna` 对比：`context_sufficient` / `faithful` / `relevant` 一致率均 **98.3%（59/60）**，`refused` **100%（60/60）**，`refusal_appropriate` **81.7%（49/60）**。
+  - `refusal_appropriate` 的 11 条分歧全部集中在“资料足够并正常作答”的行：prompt 只定义了“资料不足拒答 / 资料足够却拒答 / 资料不足编造”，未明确“正常作答”该记 true/false；不影响 `refused` 与负样本拒答结论。已在 P9 收尾澄清 `JUDGE_PROMPT`（正常作答=true），本轮评估结果为澄清前口径。
+  - 正样本 faithful：独立 judge 19/20（95%），自评 judge 20/20（100%）；差异来自 pos-17，人工复核认为独立 judge 指出的“资料未支持的推论”成立 → 自评确实偏松。
+  - 局限：两者仍在同一 OpenCode Go 账号/网关，不是外部人工标注；只是不同模型家族的交叉校验。
+- **引用语义核验**（`eval/verify_citations.py` → `agent_eval_v1_citations_summary.json`）：
+  - 29 条作答行、82 个 `[source#chunk_id]` 引用：独立 judge 判 **80/82（97.6%）** 被原始资料支撑；不支持 2 条为 `pos-9`（把“重建容器 SQLite 是否保留”挂到只讲 volume 的 chunk）与 `mt-006`（把 `manylinux_2_28` 绝对兼容结论挂到示例 chunk），属“结论范围超出原文”。
+  - **发现并修复占位引用**：7 条回答写成了字面 `[source#chunk_id]`（22 个引用），但 22/22 的 chunk_id 可唯一映射回本轮检索结果。`rag_core.citations.normalize_answer_refs/validate_citations` 增加按唯一 chunk_id 归一（映射不到仍算 invalid）；`verify_citations.py` 做同样还原后再做语义核验。旧 prompt 下这条路径会被误报为 invalid；已澄清 `SYSTEM_PROMPT`（必须写真实来源路径、禁止 `source` 占位符），本轮评估结果为澄清前口径，解析层兜底保持兼容。
+- **手工留出集（12 条，`eval/holdout_manual_v1.json`）**：不经过 LLM 生成题干（手工编写），覆盖 12 个 docs 主题并给出 gold chunk_id；`eval_retrieval.py` 结果：混合检索+Rerank+门控 **source strict / chunk any 100%（12/12，Wilson 75.7%~100%）**，candidate@20 100%；混合检索 83.3%、普通相似度 75.0%；随机基线 source strict 4.6% / chunk any 1.5%。边界：只测检索、n 小 CI 宽、仍同 docs 语料。
+- **人工抽检 8 条**（`agent_eval_v1_manual_spotcheck.json`）：6 条一致通过、pos-17 独立 judge 抓到过度概括、mt-007 独立 judge rubric 自相矛盾（说资料足够又判资料不足）；说明独立 judge 更严格但需校准。
+- **复核反馈回流**：`scripts/merge_reviewed_feedback.py` + `rag_core.feedback_export.reviewed_feedback_to_test_item`，人工在导出 JSONL 标 `status=approved` + `gold_chunk_ids` 后可并入测试集（校验 chunk_id 属于当前 docs、按 question 去重、默认不覆盖原集）；无真实复核数据，未实际执行合并。
+
+### 16.4 修改清单与验证
+
+- 代码/脚本：`eval/eval_agent.py`（保存 `context`）、`rag_core/citations.py`（占位引用归一）、`eval/rejudge_agent_eval.py`、`eval/verify_citations.py`、`scripts/merge_reviewed_feedback.py`、`rag_core/feedback_export.py`、`.env.example`（JUDGE_MODEL 示例 gpt-6-luna）
+- 评估产物：`eval/output/agent_eval_v1*`、`agent_eval_v1_self_judge*`、`agent_eval_v1_citations*`、`agent_eval_v1_manual_spotcheck.json`、`retrieval_holdout_v1*`
+- 测试：`tests/test_eval_rejudge.py`（5）、`tests/test_feedback_merge.py`（1）、`tests/test_observability.py` 新增占位引用测试（1）→ 单元测试 147→154，mypy 仍 15 模块。
+- 验证：`ruff check .`、`mypy`、`pytest -m "not integration"`（154 passed）、`pytest -m integration`（4 passed）全部通过。
