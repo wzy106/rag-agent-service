@@ -4,7 +4,7 @@
 > 每个故事按"问题 → 分析 → 方案 → 收获"结构。
 > **文档定位**：踩坑故事库 + 面试主线话术（回答"你是怎么一步步改好的"）。
 > 配套：`PROJECT_NOTES.md`（全景手册/当前口径）、`P0_OPTIMIZATION_NOTES.md`（P0–P9 工程迭代日志，最新事实依据）、`INTERVIEW_DRILL.md`（闭卷自测）。
-> 最后更新：2026-12-21（对齐 P0–P9.3 + Docker/MySQL/Redis 全栈实测 + 检索参数扫描；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路×3 seed + 三 judge + 40 条手工留出集 + 引用语义核验）。
+> 最后更新：2026-12-21（对齐 P0–P9.3 + Docker 五容器全栈实测 + 检索参数扫描 + P10 Postgres checkpointer/多 worker + MCP 独立服务化；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路×3 seed + 三 judge + 40 条手工留出集 + 引用语义核验）。
 
 ## 2026-12-18 最新状态（先看这里）
 
@@ -32,7 +32,7 @@
 - **P6 硬化 + 可观测性**：pydantic-settings；CORS 白名单；非 root uid 10001 + HEALTHCHECK + DB/Redis 绑 127.0.0.1；requirements.lock（CPU torch）；JSON 日志 + `/metrics`；反馈 bad case 导出。
 - **P7 观测闭环 + 门禁**：`prometheus_client` + 多进程聚合；Prometheus 告警/Grafana 仪表盘/Jaeger overlay；可选 OTel（默认关，`X-Trace-ID`）；CI mypy；Docker Smoke 脚本 + 手动 workflow。
 - **仓库清理**：删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 只留生产 `mcp_rag_server.py`；`docs/` 语料冻结不动。
-- **当前门禁**：175 单元 + 4 集成 = 179；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 本地全栈已于 2026-12-21 实测通过（镜像/三容器 healthy/真实对话+SSE+MySQL/Redis/checkpointer/重启持久化，见故事 54），GitHub 托管 runner 上的手动 workflow 未实跑。
+- **当前门禁**：182 单元 + 4 集成 = 186；`ruff` + `mypy`（16 个运行时模块）；CI；Docker 五容器全栈已于 2026-12-21 实测通过（mysql/redis/postgres/mcp-rag/agent-api 2 workers + 真实对话/SSE/MySQL/Postgres checkpointer/过期清理/MCP metrics/重启持久化，见故事 54、57），GitHub 托管 runner 上的手动 workflow 未实跑。
 
 **历史故事 → 当前状态对照**（防止被旧数字误导）
 
@@ -45,7 +45,7 @@
 | 故事 13 / 16 / 17 记忆 | AsyncSqliteSaver + MySQL 展示层 | 另加 `SummarizationMiddleware`（20 触发 / 保留 10）+ 租户命名空间 |
 | 故事 32 安全 | 多 key 租户隔离 + thread_id 必填 | 另加生产 fail-closed key、输入边界、pydantic-settings、CORS 白名单 |
 | 故事 34 限流 | 同步 `incr + expire` | P0 改 `redis.asyncio` + Lua 原子脚本（防永久无 TTL），429 Retry-After |
-| 故事 35 测试/CI | 23 个用例、无 lint | 175 单元 + 4 集成；ruff + mypy + CI；Docker Smoke 本地全栈已实测 |
+| 故事 35 测试/CI | 23 个用例、无 lint | 182 单元 + 4 集成；ruff + mypy + CI；Docker 五容器全栈已实测 |
 | 故事 28/33 Docker | 2.42GB、volume 开发 | 非 root uid 10001 + HEALTHCHECK + DB/Redis 127.0.0.1 + requirements.lock + monitoring overlay；2026-12-21 全栈实测（镜像 2.49GB / CONTENT 533MB） |
 
 ## 快速索引
@@ -2834,6 +2834,23 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
   - 候选层是精排上界且 decline，**未继续花时间补算精排，也未进入父子文档改造**；默认保持 `RAG_QUERY_PREFIX=""`，保留可选开关。
 - **收获**：模型卡建议是通用分布上的结论，**必须在自有语料/查询长度分布上实测**；换 query 表示会改变向量距离分布，和 `MAX_DISTANCE=0.96` 强耦合（正样本空检索从 0.4% 涨到 3.0% 就是信号）；**候选层是上界，上界下降就不必再投精排算力**；负结果也保留脚本/产物并写进文档。
 
+### 故事 57：P10 生产化——Postgres checkpointer/多 worker + MCP 独立服务化
+
+- **问题**：① Agent 记忆用 SQLite 单文件，只能单进程，多 worker 无法共享状态，checkpoint 无限增长；② MCP 是 API 里的 stdio 子进程，断线重启要重载模型（35~44s），指标/trace 也看不到。
+- **方案**：
+  - 新增 `rag_core/checkpointing.py`：`open_checkpointer` 按 `CHECKPOINTER_BACKEND` 选 `AsyncSqliteSaver`（本地默认）或 `AsyncPostgresSaver`（compose 默认）；Postgres 多 worker 并发 setup 用 `pg_advisory_lock` 串行化，避免迁移重复插入；过期清理把线程按 `MAX(checkpoint_id)` 与 `now - TTL` 生成的 UUIDv6 下界比较，调用 `adelete_thread`；lifespan 启动后台周期清理。
+  - 多 worker：Dockerfile `CMD` 改 shell 形式，启动前清空 `PROMETHEUS_MULTIPROC_DIR`，`uvicorn --workers ${UVICORN_WORKERS:-1}`；compose 默认 2 workers + Postgres service。
+  - MCP 独立服务：`mcp_rag_server.py` 支持 `MCP_TRANSPORT=streamable-http` + `/healthz` `/metrics` + 工具指标/span；`rag_core/tracing.py` 的 `TraceContextMiddleware` 从 `traceparent` 恢复父上下文；API 侧 `_mcp_connection_config` 在 `MCP_URL` 存在时走 `streamable_http`，httpx hook 注入 `traceparent`，`McpSessionManager.call` 加指标与 `mcp.call_tool` span；compose 新增 `mcp-rag` 容器、Prometheus `rag-mcp` job、3 条 MCP 告警、monitoring overlay 给 MCP 开 OTel。
+- **实测**：
+  - 五容器全栈冒烟通过：mysql/redis/postgres/mcp-rag/agent-api 全 healthy；`docker top` 两个 worker；`/tmp/prometheus_multiproc` 生成 pid 10/11 的 counter/histogram mmap；真实 `/chat` + `/chat/stream` + `/history` + `/feedback`；Postgres 写入 thread 14 条 checkpoint；重启 `agent-api` 后 healthy、历史保留；Postgres 过期清理实测删除旧 thread 1 个、保留当前 14 条。
+  - 指标：MCP `/metrics` `rag_mcp_tool_calls_total{tool="search_knowledge"} 3`、`results_returned 5`、`empty 2`；API `/metrics` `rag_mcp_calls_total 3`、`rag_mcp_call_duration_seconds_count 3`；主指标跨 worker 聚合。
+  - 顺手加速构建：Dockerfile 拆分 torch CPU `--no-deps` 安装 + 其余依赖走镜像源，pip 阶段从 3629s（~60min）降到 325s（~5.4min）。
+- **踩坑**：
+  - httpx **AsyncClient** 的 event hook 必须是 async 函数；写成同步函数在容器启动时报 `TypeError: object NoneType can't be used in 'await' expression`，两个 worker 同时启动失败（本地假 client 单测测不到，真实 HTTP 会话才暴露）；
+  - 本机 3306/6379/8000 被其他项目占用导致 compose 端口绑定失败 → 用 smoke 脚本端口覆盖（18080/13306/16379/15432/18001）；
+  - Postgres 与 SQLite `adelete_thread` 删除的表不同（多 `checkpoint_blobs`/`checkpoint_writes`）；UUIDv6 下界与真实 checkpoint_id 高位时间一致（低位 100ns/微秒差异不影响天级 TTL）。
+- **收获**：状态层多 worker = 共享存储 + 并发安全初始化（advisory lock）；`prometheus_client` 多进程必须启动前清空 mmap 目录；服务化后 stdio→HTTP 不只是换 transport，还要处理健康检查、host 校验、traceparent 透传和优雅重连；异步客户端 hook、跨服务 trace、长构建慢源拆分都是“本地单测发现不了、容器里一跑就现形”的问题。
+
 ---
 
 ## 总结
@@ -2892,5 +2909,6 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **Docker 全栈实测** | **`config -q` 通过≠跑通：要验证 uid/HEALTHCHECK/探针/MySQL 行/Redis key/checkpointer/重启；构建缓存随 ARG 取值变化；非 root HOME 与 stdio 子进程 HF_HOME 要兜底；空目录不等于可用缓存** |
 | **检索参数扫描 / 负结果** | **候选召回涨 ≠ 最终命中涨；reranker 分数可按 (query,chunk) 跨配置复用；阈值比较要等接受率；+2.2pp 不显著且 1.6× 延迟就保持默认；CPU 延迟测量要交替配置防主机漂移** |
 | **Query 指令前缀负结果** | **模型卡建议 ≠ 自有数据增益；改 query 表示会改变向量距离门控分布（正样本空检索 0.4%→3.0%）；候选层上界下降就不用再投精排算力** |
+| **Postgres checkpointer / 多 worker / MCP 服务化** | **多 worker 共享状态用 Postgres + advisory lock 串行 setup + UUIDv6 过期清理；Prometheus 多进程靠 mmap 目录；MCP 从 stdio 拆独立 streamable-http 服务，补齐健康检查/指标/traceparent 透传；httpx AsyncClient hook 必须 async；长构建拆分慢源依赖** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**

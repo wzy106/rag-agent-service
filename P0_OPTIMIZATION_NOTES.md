@@ -7,15 +7,15 @@
 > P7 可观测性闭环（Prometheus/Grafana/Jaeger + OTel）+ 工程门禁（mypy + Docker Smoke）、
 > P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）、
 > P9 全量 Agent 评估与评估可信度（60 条基线+消融、独立 judge 对照、引用语义核验、手工留出集、人工抽检、反馈并入脚本）；
-> P9.1–P9.3 工具轮次护栏、多 seed/三 judge/40 条手工留出集与综合报告；2026-12-21 完成真实 Docker/MySQL/Redis 全栈联调（第十八章）、检索参数扫描（第十九章）与 Query 侧前缀负结果（第二十章）。
+> P9.1–P9.3 工具轮次护栏、多 seed/三 judge/40 条手工留出集与综合报告；2026-12-21 完成真实 Docker/MySQL/Redis 全栈联调（第十八章）、检索参数扫描（第十九章）、Query 侧前缀负结果（第二十章）与 P10 Postgres checkpointer/多 worker + MCP 独立服务化（第二十一章）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 175 个、集成测试 4 个，共 179 个全部通过：
+> 全部完成后：单元测试 182 个、集成测试 4 个，共 186 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 175 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 175 deselected
+pytest -m "not integration" -q   # 182 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 182 deselected
 ruff check .                     # All checks passed!
-mypy                             # Success: no issues found in 15 source files
+mypy                             # Success: no issues found in 16 source files
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
@@ -1964,7 +1964,7 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
 2. **MCP 独立 HTTP 服务**：与 API 拆分，补超时/重试/熔断，并把 MCP 侧检索/rerank 指标与 span 接入主监控。
 3. **Checkpointer 扩展与清理**：Postgres checkpointer 支持多 worker；过期 checkpoint/thread 清理。
-4. **工程门禁补全**：全量传递依赖哈希 lock；mypy 已扩到全部 15 个运行时模块（P8 / OpenCode Go 适配新增 `rag_core/llm.py`），脚本 / `eval/` / 测试仍待覆盖；Docker Smoke 本地全栈已于 2026-12-21 跑通（第十八章），仍待在 GitHub 托管 runner 上跑通并作为发布前 gate。
+4. **工程门禁补全**：全量传递依赖哈希 lock；mypy 已扩到全部 16 个运行时模块（含 P10 `rag_core/checkpointing.py`），脚本 / `eval/` / 测试仍待覆盖；Docker 五容器冒烟本地已于 2026-12-21 跑通（第十八/二十一章），仍待在 GitHub 托管 runner 上跑通并作为发布前 gate。
 5. **检索质量路线**：父子文档检索、chunk 参数；残余 hard 负样本的回答层充分性阈值/样本校准（当前 prompt 未完全标定）。
 6. **评估可信度**：独立 judge 模型对照、人工标注留出集、多轮评估集扩充（当前 40 条同模型生成）。
 7. **产品闭环**：反馈 JSONL 人工复核后自动并入评估集；引用语义核验（引用是否真的支撑结论）；前端 Playwright 冒烟。
@@ -2372,4 +2372,58 @@ mypy                                      # Success: no issues found in 15 sourc
 python -m pytest -m "not integration" -q  # 175 passed, 4 deselected
 python -m pytest -m integration -q        # 4 passed, 175 deselected
 python eval/query_prefix_experiment.py    # 候选层负结果（见上表）
+```
+
+---
+
+## 二十一、P10：Postgres checkpointer/多 worker + MCP 独立服务化（2026-12-21）
+
+**问题**：
+1. 持久化记忆用 `AsyncSqliteSaver` 单文件，只能单进程；多 worker/多副本共享不了状态，且 checkpoint 无限增长无过期清理；
+2. MCP 是 API 进程拉起的 stdio 子进程：断线重建要重新加载模型（历史 35~44s/次），MCP 自身指标/追踪也无法被主进程/监控体系看到。
+
+**方案**：
+- **Checkpointer 抽象**（新 `rag_core/checkpointing.py`）：
+  - `open_checkpointer(backend, data_dir, postgres_dsn)`：`sqlite` 用 `AsyncSqliteSaver`（本地默认单进程），`postgres` 用 `AsyncPostgresSaver.from_conn_string(dsn)`；统一调用幂等 `setup()`；Postgres 多 worker 并发启动时用 `pg_advisory_lock` 串行化 setup，避免迁移重复插入；
+  - 过期清理：LangGraph `checkpoint_id` 是时间有序 UUIDv6，`uuid6_cutoff_id(now - ttl_days*86400)` 生成下界；`cleanup_expired_checkpoints` 按 `thread_id` 取 `MAX(checkpoint_id)` 与下界比较，对过期 thread 调用 `checkpointer.adelete_thread`（SQLite 删 checkpoints/writes；Postgres 删 checkpoints/checkpoint_blobs/checkpoint_writes）；`checkpoint_cleanup_loop` 作为 lifespan 后台任务周期执行（`CHECKPOINT_TTL_DAYS=30`、`CHECKPOINT_CLEANUP_INTERVAL_MINUTES=60`，0 可关闭）；
+  - `Settings` 增加 `checkpointer_backend`/`postgres_dsn`/`checkpoint_ttl_days`/`checkpoint_cleanup_interval_minutes` 及校验（postgres 必须有 DSN）。
+- **多 worker**：Dockerfile CMD 改成 shell 形式，启动前清空 `PROMETHEUS_MULTIPROC_DIR` 再 `uvicorn --workers ${UVICORN_WORKERS:-1}`；compose 默认 `UVICORN_WORKERS=2` + `PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc` + `CHECKPOINTER_BACKEND=postgres` + 新增 `postgres:16-alpine` 服务（healthcheck `pg_isready`）。
+- **MCP 独立服务**：
+  - `mcp_test/mcp_rag_server.py` 支持 `MCP_TRANSPORT=streamable-http`（`MCP_HOST/MCP_PORT/MCP_PATH`，`allowed_hosts` 含 `mcp-rag`/localhost/127.0.0.1）；保留 stdio 默认供本地/eval 回退；
+  - 用 FastMCP `custom_route` 暴露 `/healthz` 与 `/metrics`：记录 `rag_mcp_tool_calls_total`/`rag_mcp_tool_errors_total`/`rag_mcp_tool_duration_seconds`/`rag_mcp_empty_results_total`/`rag_mcp_results_returned_total`；工具调用包 `mcp.tool.search_knowledge` span；
+  - `rag_core/tracing.py` 新增 `TraceContextMiddleware`（ASGI）：从 `traceparent` `extract` 父上下文并建 `mcp.http.request` span；API 侧 `McpSessionManager.call` 加 `mcp.call_tool` span 与 `rag_mcp_calls_total`/`rag_mcp_call_retries_total`/`rag_mcp_call_errors_total`/`rag_mcp_call_duration_seconds`；streamable-http 客户端用 `create_mcp_http_client` + **async** httpx request hook 注入 `traceparent`（实测同步 hook 会报 `TypeError: object NoneType can't be used in 'await' expression`，导致启动失败）；
+  - API `_mcp_connection_config()`：`MCP_URL` 有值时走 `streamable_http`（30s/60s 超时 + 60s session read timeout），否则回退本地 stdio 子进程；
+  - compose 新增 `mcp-rag` 服务（同镜像、独立容器、端口 `127.0.0.1:${MCP_HOST_PORT:-8001}:8001`、挂载 hf_cache/rag_core/mcp_test/docs/faiss_index、不传 LLM 密钥只传检索配置）；`agent-api` 增加 `MCP_URL=http://mcp-rag:8001/mcp`、`depends_on mcp-rag/postgres`；
+  - 监控：`monitoring/prometheus.yml` 增加 `rag-mcp` 抓取 job；`alerts.yml` 增加 `McpToolErrorRateHigh`/`McpToolLatencyP95High`/`McpServiceDown`（9→12 条）；`docker-compose.monitoring.yml` 给 `mcp-rag` 注入 OTel→Jaeger 环境变量。
+- **构建加速**：Dockerfile 将 torch CPU wheel 单独 `--no-deps` 从 PyTorch index 安装，其余依赖去掉 `--extra-index-url` 从镜像源安装（避免 pip 从 PyTorch index 慢速拉 numpy/sympy；一次完整构建从 ~60 分钟降到 ~5.5 分钟）；`requirements.lock` 增加 `langgraph-checkpoint-postgres==3.3.0`、`psycopg[binary]==3.3.10`、`psycopg-pool==3.3.4`。
+- **测试**：`tests/test_checkpointing.py`（4）：UUIDv6 时间序、Settings 校验、SQLite 临时库过期清理、未知后端；`tests/test_stream.py` 新增 MCP HTTP/stdio 配置切换、traceparent 注入（+2）；`tests/test_observability.py` 新增 API 侧 MCP 指标断言（+1）→ 单元 175→182。
+
+**实测（2026-12-21，本地 Docker Desktop Linux engine，端口冲突改用 18080/13306/16379/15432/18001）**：
+- 镜像 `rag-agent:smoke` 重建成功：DISK USAGE 2.51 GB / CONTENT 538 MB，非 root uid 10001，HEALTHCHECK 存在；buildx 拆分 torch 安装后 pip 阶段约 325s（之前 3629s）。
+- 五容器 `agent-mysql`/`agent-redis`/`agent-postgres`/`agent-mcp`/`agent-api` 全部 healthy（`agent-mcp` 独立启动并健康）；`/readyz` = `{"status":"ready","checks":{"agent":true,"mysql":true,"redis":true}}`，`/healthz` `/metrics` `/demo` 与 MCP `/healthz` 200。
+- `agent-api` 以 `--workers 2` 启动：日志出现两个 `Started server process`，`docker top` 显示两个 spawn worker；`/tmp/prometheus_multiproc/` 生成 `counter_10.db`/`counter_11.db`/`histogram_10.db`/`histogram_11.db`，主 `/metrics` 聚合两个 worker 的请求/对话计数。
+- 真实链路：`/chat` + `/chat/stream`（SSE `token`+`done`）+ `/feedback` + `/history` 通过；MCP `/metrics` 出现 `rag_mcp_tool_calls_total{tool="search_knowledge"} 3`、`rag_mcp_results_returned_total 5`、`rag_mcp_empty_results_total 2`；API `/metrics` 出现 `rag_mcp_calls_total 3`、`rag_mcp_call_duration_seconds_count 3`、`rag_chat_requests_total{json/stream} 1`。
+- Postgres：自动建表 `checkpoints`/`checkpoint_blobs`/`checkpoint_writes`/`checkpoint_migrations`；thread `ddd26fba85a3c49a:docker-smoke` 写入 14 条（复跑累计 24 条）；`docker compose restart agent-api` 后 healthy、`/history` 仍返回 8 条（含持久化 volume 历史），Postgres 行仍在。
+- 过期清理实测：向 Postgres 插入旧 thread（checkpoint_id `1f1c2046-...`，2026-10-07），在 `agent-api` 容器内调用 `cleanup_expired_checkpoints(..., ttl_days=30)` 返回 `deleted_threads: 1`，旧 thread 行删除、当前 thread 14 条保留。
+- 资源：`docker stats` agent-api ~382 MiB、mcp-rag ~458 MiB、postgres ~28 MiB、mysql ~436 MiB、redis ~7 MiB。
+- 收尾：`docker compose down` 清理干净；`docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q` 通过；门禁 `ruff`、`mypy`（16 文件）、`pytest -m "not integration"` **182 passed**、`pytest -m integration` **4 passed**。
+
+**知识点**：多 worker 共享状态必须用共享存储（Postgres），SQLite 适合单进程；`AsyncPostgresSaver.setup()` 非并发安全，多 worker 启动需 advisory lock；LangGraph checkpoint_id 是时间有序 UUIDv6，可直接做字典序过期比较；`adelete_thread` 各后端删表不同（SQLite: checkpoints/writes；Postgres: checkpoints/checkpoint_blobs/checkpoint_writes）；`prometheus_client` 多进程模式靠 `PROMETHEUS_MULTIPROC_DIR` mmap 文件聚合，启动前必须清空旧文件；httpx AsyncClient 的 event hook 必须是 async；W3C `traceparent` 可手工用 OTel propagate inject/extract 跨 HTTP 服务串联 trace；MCP `streamable-http` 比 stdio 子进程更适合服务化（重连不需重载模型）；Docker 构建缓存会被 requirements.lock 变更整体失效，拆分慢源依赖可大幅降构建时间。
+
+**边界**：MCP 服务尚无独立鉴权/限流/水平扩缩；监控 overlay 只过配置校验未起 Prometheus/Grafana/Jaeger（trace 链路有单测但未在 Jaeger 实看）；Grafana 仪表盘未加 MCP 面板；过期清理在多 worker 会重复执行（删除幂等，未加分布式锁）；本地默认仍 SQLite 单进程。
+
+### 21.1 修改清单与验证
+
+- 新增：`rag_core/checkpointing.py`、`tests/test_checkpointing.py`
+- 修改：`rag_api/settings.py`、`rag_api/api_agent.py`、`rag_core/tracing.py`、`mcp_test/mcp_rag_server.py`、`tests/test_stream.py`、`tests/test_observability.py`、`Dockerfile`、`docker-compose.yml`、`docker-compose.monitoring.yml`、`monitoring/prometheus.yml`、`monitoring/alerts.yml`、`scripts/docker_smoke.py`、`requirements.txt`、`requirements.lock`、`pyproject.toml`、`.env.example`、`README.md`、`PROJECT_NOTES.md`、`P0_OPTIMIZATION_NOTES.md`、`LESSONS_LEARNED.md`
+- 验证：
+
+```bash
+ruff check .                              # All checks passed!
+mypy                                      # Success: no issues found in 16 source files
+python -m pytest -m "not integration" -q  # 182 passed, 4 deselected
+python -m pytest -m integration -q        # 4 passed, 182 deselected
+docker compose config -q && docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
+python scripts/docker_smoke.py --skip-build --chat-smoke --keep \
+  --http-port 18080 --mysql-port 13306 --redis-port 16379 --postgres-port 15432 --mcp-port 18001
 ```

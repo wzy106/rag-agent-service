@@ -14,7 +14,7 @@ FastAPI（api_agent.py）
     ↓ agent.astream() / ainvoke()
 LangChain Agent（ReAct 循环 + 护栏中间件）
     ↓ 工具调用
-MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
+MCP Client ──streamable-http──→ MCP 独立服务（mcp-rag:8001/mcp；本地默认回退 stdio 子进程）
                             ↓
                     rag_core/search.py（公共混合检索）
                             ↓
@@ -50,8 +50,8 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 
 记忆层：
 - LangGraph checkpointer（唯一真相源）
-- AsyncSqliteSaver 持久化到 SQLite 文件（重启不丢）
-- checkpoints.db 挂载到宿主机 ./data/，容器重建也不丢
+- SQLite（`AsyncSqliteSaver`，本地默认单进程）或 PostgreSQL（`AsyncPostgresSaver`，docker compose 默认，支持多 worker/多副本）
+- 过期清理：thread 最后活跃超过 `CHECKPOINT_TTL_DAYS`（默认 30 天）删除其 checkpoints/writes
 - SummarizationMiddleware：消息数达到阈值时摘要压缩较早历史，只保留最近 N 条，防止无限增长
 - MySQL 只做展示层（给 /history 接口用）
 
@@ -62,7 +62,7 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 
 ## 核心功能
 
-- **持久化记忆**：LangGraph checkpointer + AsyncSqliteSaver，服务重启/容器重建不丢历史
+- **持久化记忆**：LangGraph checkpointer；本地默认 SQLite（`AsyncSqliteSaver`），docker compose 默认 PostgreSQL（`AsyncPostgresSaver`）+ 多 worker；支持过期 checkpoint 清理（`CHECKPOINT_TTL_DAYS`）
 - **API Key 鉴权**：`/chat`、`/chat/stream`、`/history` 都需要 Bearer token（仅 `/`、`/healthz`、`/readyz` 公开）；支持多 key，每个 key 一个租户，会话与历史互相隔离
 - **Redis 限流**：按 API Key 限流，20 次/分钟（Lua 原子脚本固定窗口 + `redis.asyncio`，fail-open）
 - **RAG 检索增强**：本地 embedding（BAAI/bge-small-zh-v1.5）+ FAISS 持久化
@@ -74,7 +74,7 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **Rerank 精排**：bge-reranker-base（CrossEncoder）；效果按 candidate recall@20 / final recall@5 分阶段评估（见「RAG 评估」）
 - **公共检索模块**：`rag_core/search.py`，服务端和评估脚本共用同一份 `hybrid_search`
 - **降级策略**：向量距离阈值（0.96）+ reranker 分数门控；注意它只 gate 检索，不 gate 生成（见「已知不足」）
-- **MCP 工具解耦**：工具独立成 Server，跨进程 stdio 通信；**常驻 session + 断线自动重建**（子进程只拉起一次，模型不重复加载；调用失败时重建 session 并重试一次；并发失败只重建一次，打开失败会回收子进程；`/readyz` 通过 `send_ping` 探活）
+- **MCP 独立服务**：工具独立成 streamable-http 服务（compose 中的 `mcp-rag:8001`，可配置 `MCP_URL`），本地/评估可回退 stdio 子进程；**常驻 session + 断线自动重建**（调用失败时重建 session 并重试一次，并发单飞重建；HTTP 重连无需重载模型，修复 stdio 子进程重启 35~44s 的问题；`/readyz` 通过 `send_ping` 探活）；MCP 服务自带 `/healthz`、`/metrics`（`rag_mcp_tool_*`），API 侧 `mcp.call_tool` span 通过 `traceparent` 透传到 MCP 服务
 - **检索可配置**：候选数 `RAG_RECALL_K`（默认 20）、返回数 `RAG_FINAL_K`（默认 5）、可答性阈值 `RAG_MIN_RERANK_SCORE`（默认 0.45）、精排截断 `RAG_RERANK_MAX_LENGTH`、精排开关 `RAG_ENABLE_RERANK`、并发 `RAG_RERANK_CONCURRENCY`、缓存 `RAG_RETRIEVAL_CACHE_SIZE`
 - **SSE 事件协议**：`event: token / tool / citations / error / done`，每个事件独立 data JSON；引用下发 `{"source","chunk_id","ref"}`，前端按事件解析（支持跨 chunk/多字节缓冲）
 - **多轮 query rewrite**：有历史时把指代/省略追问改写成独立检索查询（`ENABLE_QUERY_REWRITE`，默认开；首轮跳过、超时/失败回退原问题）；MySQL 展示层仍保存用户原话
@@ -84,9 +84,9 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **反馈闭环**：`POST /feedback` 按租户记录 `up/down`、问题、回答与评论，供后续 bad case 回流评估集
 - **可用的演示页**：`rag_api/client.html` 支持配置 API 地址/Key/thread_id、SSE 流式渲染、工具状态、引用来源展示、加载多轮历史与反馈提交
 - **引用校验**：系统提示要求回答标注 `[source#chunk_id]`；API 返回 `citations[*].cited` 与 `invalid_citations`（引用不存在来源的标记）
-- **可观测性闭环**：结构化 JSON 访问日志（含 `request_id`/`trace_id`）+ `/metrics` Prometheus 指标 + 可选 OpenTelemetry OTLP 追踪（`X-Trace-ID` 响应头）；指标 path 使用路由模板（未知路径聚合 `<unmatched>`，避免高基数标签）、注册表线程安全、未捕获异常也记 500、可选 `METRICS_TOKEN` 保护 `/metrics`；配套 Prometheus 抓取/告警规则、Grafana 仪表盘、Jaeger 的可选 monitoring compose 栈；多 worker 指标聚合支持 `PROMETHEUS_MULTIPROC_DIR`
+- **可观测性闭环**：结构化 JSON 访问日志（含 `request_id`/`trace_id`）+ `/metrics` Prometheus 指标 + 可选 OpenTelemetry OTLP 追踪（`X-Trace-ID` 响应头）；指标 path 使用路由模板（未知路径聚合 `<unmatched>`，避免高基数标签）、注册表线程安全、未捕获异常也记 500、可选 `METRICS_TOKEN` 保护 `/metrics`；MCP 独立服务暴露 `/metrics`（Prometheus 第二个抓取 job）并通过 `traceparent` 继承链路；配套 Prometheus 抓取/告警规则、Grafana 仪表盘、Jaeger 的可选 monitoring compose 栈；多 worker 指标聚合使用 `PROMETHEUS_MULTIPROC_DIR`（compose 默认 2 workers）
 - **部署安全硬化**：CORS 白名单（production 禁止 `*`）、容器非 root（uid 10001）、MySQL/Redis 仅绑定 `127.0.0.1`、Docker `HEALTHCHECK`、`pydantic-settings` 启动校验、`requirements.lock` 直接依赖锁定
-- **工程门禁**：CI 运行 `ruff check .` + `mypy`（全部 15 个运行时模块，含 `api_agent.py` / `search.py` / `ingestion.py`）+ 单元测试；`scripts/docker_smoke.py` 与手动 `Docker Smoke` workflow 校验镜像构建、非 root 用户、HEALTHCHECK 与 compose 配置
+- **工程门禁**：CI 运行 `ruff check .` + `mypy`（全部 16 个运行时模块，含 `api_agent.py` / `search.py` / `ingestion.py` / `checkpointing.py`）+ 单元测试；`scripts/docker_smoke.py` 与手动 `Docker Smoke` workflow 校验镜像构建、非 root 用户、HEALTHCHECK 与 compose 配置
 - **Agent 护栏**：`recursion_limit`（默认 12，完整中间件栈下的步数预算）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸；系统提示声明工具资料是数据而非指令，降低间接提示注入风险
 - **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MCP 支持 `send_ping` 探活；MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
 - **友好错误处理**：异常映射为可读提示，不泄漏 API key、路径等内部信息
@@ -95,7 +95,7 @@ MCP Client ──stdio──→ MCP Server（mcp_rag_server.py）
 - **测试集自动生成**：脚本用 DeepSeek API 批量生成带 evidence chunk 的问题
 - **阈值标定**：easy/hard 负样本距离分布 + PR 曲线，分别报告 FPR / FDR
 - **端到端评估**：LLM-as-judge 评 faithfulness / relevance / refusal，并输出「检索命中 × 回答忠实」2×2 交叉表
-- **Docker 部署**：多阶段构建，镜像 2.49 GB（CONTENT 533 MB），一键启动；已通过真实 Docker/MySQL/Redis 全栈冒烟（含 `/chat`、SSE、`/history`、`/feedback` 与容器重启持久化）
+- **Docker 部署**：多阶段构建，镜像 2.51 GB（CONTENT 538 MB），一键启动；compose 含 MySQL/Redis/PostgreSQL/MCP 独立服务/多 worker API；已通过真实 Docker 五容器全栈冒烟（含 `/chat`、SSE、`/history`、`/feedback`、Postgres checkpointer、MCP metrics、多 worker 指标聚合与重启持久化）
 
 ## 目录结构
 
@@ -142,6 +142,7 @@ python -c "from huggingface_hub import snapshot_download; snapshot_download('BAA
 python -c "from huggingface_hub import snapshot_download; snapshot_download('BAAI/bge-reranker-base', cache_dir='hf_cache/hub')"
 
 # 2. 构建并启动（首次约 5~10 分钟；国内网络可在 .env 设置 DOCKER_APT_MIRROR / DOCKER_PIP_INDEX 换镜像源）
+# compose 默认启动：mysql / redis / postgres / mcp-rag（独立 MCP 服务）/ agent-api（2 workers + Postgres checkpointer）
 docker compose up --build -d
 
 # 3. 后续启动（镜像已存在，几秒）
@@ -149,6 +150,7 @@ docker compose up -d
 
 # 4. 查看日志
 docker compose logs -f agent-api
+docker compose logs -f mcp-rag
 
 # 5. 停止（保留容器，最快下次启动）
 docker compose stop
@@ -159,12 +161,12 @@ docker compose down
 
 ### 开发期 volume 挂载
 
-`docker-compose.yml` 里 `agent-api` 服务挂载了这些目录：
+`docker-compose.yml` 里 `agent-api` 与 `mcp-rag` 挂载了代码/语料/索引/模型缓存目录（开发期改代码 restart 即可）：
 
 ```yaml
 volumes:
   - ./hf_cache:/home/app/.cache/huggingface
-  - ./data:/app/data
+  - ./data:/app/data                # SQLite 回退模式用；compose 默认 Postgres checkpointer
   - ./rag_api:/app/rag_api
   - ./mcp_test:/app/mcp_test
   - ./rag_core:/app/rag_core
@@ -172,7 +174,9 @@ volumes:
   - ./faiss_index:/app/faiss_index
 ```
 
-> 镜像以非 root 用户 `app`（uid 10001）运行，并带 `HEALTHCHECK`（探测 `/healthz`）；Linux 宿主机需确保挂载目录可写：`sudo chown -R 10001:10001 hf_cache data`。MySQL/Redis 端口只在 `127.0.0.1` 暴露；`.env` 配置 `CORS_ORIGINS` 白名单（production 下禁止 `*`）。容器使用 `requirements.lock` 安装已锁定版本的直接依赖（含 `torch==2.14.1+cpu`）。
+> 镜像以非 root 用户 `app`（uid 10001）运行，并带 `HEALTHCHECK`（探测 `/healthz`）；Linux 宿主机需确保挂载目录可写：`sudo chown -R 10001:10001 hf_cache data`。MySQL/Redis/PostgreSQL/MCP 端口只在 `127.0.0.1` 暴露；`.env` 配置 `CORS_ORIGINS` 白名单（production 下禁止 `*`）。容器使用 `requirements.lock` 安装已锁定版本的直接依赖（含 `torch==2.14.1+cpu`、`langgraph-checkpoint-postgres==3.3.0`、`psycopg[binary]==3.3.10`）。
+>
+> 多 worker：compose 默认 `UVICORN_WORKERS=2` + `PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc`；对话记忆走 Postgres checkpointer（`CHECKPOINTER_BACKEND=postgres` + `POSTGRES_DSN`），SQLite 仅适合单 worker/本地开发。MCP 服务是独立容器（`mcp-rag`，streamable-http `:8001/mcp`，自带 `/healthz`、`/metrics`），API 通过 `MCP_URL` 连接；本地不设置 `MCP_URL` 时回退 stdio 子进程（兼容评估脚本/无容器开发）。
 
 ### 可选监控栈（Prometheus + Grafana + Jaeger）
 
@@ -183,16 +187,17 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
 # 访问（均只绑定 127.0.0.1）
 # Prometheus: http://127.0.0.1:9090  (告警规则: monitoring/alerts.yml)
 # Grafana:    http://127.0.0.1:3000  (admin / ${GRAFANA_PASSWORD:-admin}，预置 RAG Agent Overview 仪表盘)
-# Jaeger:     http://127.0.0.1:16686 (monitoring overlay 会为 agent-api 打开 OTEL_TRACING_ENABLED=1 并指向 Jaeger OTLP)
+# Jaeger:     http://127.0.0.1:16686 (monitoring overlay 会为 agent-api 与 mcp-rag 打开 OTEL_TRACING_ENABLED=1 并指向 Jaeger OTLP)
 
 # Docker 冒烟脚本（本地需要 Docker daemon 与 hf_cache；--skip-stack 只验镜像）
-# 全栈 + 真实对话：--chat-smoke 需 .env/环境变量 API_KEY，覆盖 /chat、/chat/stream(SSE)、/history、/feedback
+# 全栈 + 真实对话：--chat-smoke 需 .env/环境变量 API_KEY，覆盖 /chat、/chat/stream(SSE)、/history、/feedback、
+#   MCP 独立服务 metrics、Postgres checkpointer 行数
 python scripts/docker_smoke.py [--skip-build] [--skip-stack] [--keep] \
-  [--chat-smoke] [--http-port 8000 --mysql-port 3306 --redis-port 6379] \
+  [--chat-smoke] [--http-port 8000 --mysql-port 3306 --redis-port 6379 --postgres-port 5432 --mcp-port 8001] \
   [--apt-mirror https://mirrors.tuna.tsinghua.edu.cn] [--pip-index https://pypi.tuna.tsinghua.edu.cn/simple]
 ```
 
-> 2026-12-21 本地 Docker Desktop（Linux engine）实测：`--chat-smoke` 全链路通过（镜像非 root uid 10001、HEALTHCHECK、三容器 healthy、`/readyz` agent/mysql/redis 均 true、真实对话 + SSE token/done + MySQL 历史 4 条 + 反馈入库、checkpointer 落 `data/checkpoints.db`、重启 `agent-api` 后健康且历史保留）。监控 overlay 仅验证 `compose config`；GitHub 托管 runner 上的手动 `Docker Smoke` workflow 尚未实跑。
+> 2026-12-21 本地 Docker Desktop（Linux engine）五容器实测：`--chat-smoke` 全链路通过——镜像 2.51 GB / CONTENT 538 MB、非 root uid 10001、HEALTHCHECK；`agent-mysql`/`agent-redis`/`agent-postgres`/`agent-mcp`/`agent-api` 五容器 healthy；`/readyz` agent/mysql/redis 均 true，`/healthz` `/metrics` `/demo` 与 MCP `/healthz` 200；`agent-api` 以 `--workers 2` 运行（两个 uvicorn worker + `/tmp/prometheus_multiproc` 两份 counter/histogram mmap 文件聚合）；真实 `/chat` + `/chat/stream`（SSE token/done）+ MySQL `/history` + `/feedback`；Postgres 写入 thread `ddd26fba85a3c49a:docker-smoke`（14 条 checkpoint，后累计 24 条）；MCP `/metrics` 出现 `rag_mcp_tool_calls_total`，API `/metrics` 出现 `rag_mcp_calls_total`；`docker compose restart agent-api` 后仍 healthy 且历史保留；Postgres 过期清理实测删除旧 thread 1 个、保留当前 thread。端口冲突时可用 `--http-port/--mysql-port/--redis-port/--postgres-port/--mcp-port` 覆盖（本次因本机 3306/6379/8000 被占用，使用 18080/13306/16379/15432/18001）。监控 overlay 仍只验证 `compose config`（未实际启动 Prometheus/Grafana/Jaeger）；GitHub 托管 runner 上的手动 `Docker Smoke` workflow 尚未实跑。
 
 > 多 worker 部署时若需聚合指标：在启动 Python 之前设置 `PROMETHEUS_MULTIPROC_DIR`（目录需存在/可写并在启动前清空），`/metrics` 会用 `MultiProcessCollector` 聚合各 worker 的 mmap 指标文件。
 
@@ -378,7 +383,12 @@ RATE_LIMIT_PER_MINUTE=20
 | `OTEL_SERVICE_NAME` | `rag-agent` | 追踪 service.name |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318/v1/traces` | OTLP HTTP 导出地址（monitoring overlay 指向 Jaeger） |
 | `METRICS_TOKEN` | — | 可选；设置后 `/metrics` 需要 `Authorization: Bearer <METRICS_TOKEN>`（Prometheus 抓取需同步配置鉴权） |
-| `PROMETHEUS_MULTIPROC_DIR` | — | 多 worker 指标聚合目录（需在启动 Python 前设置；单 worker 不需要） |
+| `PROMETHEUS_MULTIPROC_DIR` | — | 多 worker 指标聚合目录（需在启动 Python 前设置并清空；compose 中为 `/tmp/prometheus_multiproc`） |
+| `MCP_URL` | — | MCP 独立服务地址（如 `http://mcp-rag:8001/mcp`，`streamable_http`）；不设则用本地 stdio 子进程 |
+| `CHECKPOINTER_BACKEND` | `sqlite` | `sqlite`（本地单进程）或 `postgres`（多 worker，需 `POSTGRES_DSN`；compose 默认 postgres） |
+| `POSTGRES_DSN` | — | Postgres 连接串（`postgresql://user:pass@host:5432/db`）；`CHECKPOINTER_BACKEND=postgres` 时必填 |
+| `CHECKPOINT_TTL_DAYS` | `30` | thread 最后活跃超过 N 天删除其 checkpoints/writes（`0` 关闭） |
+| `CHECKPOINT_CLEANUP_INTERVAL_MINUTES` | `60` | 后台清理周期（分钟） |
 | `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数；2026-12-21 扫描：30 使 chunk any +2.2pp（p=0.064）但 rerank 约 1.6×，默认保持 20 |
 | `RAG_QUERY_PREFIX` | 空 | Query 侧 embedding 指令前缀；2026-12-21 实测 BGE 中文官方前缀使候选召回 -1.1pp、正样本空检索 0.4%→3.0%，保持空 |
 | `RAG_FINAL_K` | `5` | 精排后返回条数（漏斗实验：3→5 使 chunk any +9.0pp） |
@@ -399,7 +409,13 @@ RATE_LIMIT_PER_MINUTE=20
 | `HF_ENDPOINT` | `https://hf-mirror.com` | 国内镜像 |
 | `HF_HUB_OFFLINE` | `1` | 离线模式 |
 | `TRANSFORMERS_OFFLINE` | `1` | 离线模式 |
-| `DATA_DIR` | `/app/data` | checkpoints 持久化目录 |
+| `DATA_DIR` | `/app/data` | SQLite 回退模式 checkpoints 目录（compose 默认 Postgres） |
+| `MCP_URL` | `http://mcp-rag:8001/mcp` | 独立 MCP 服务（streamable-http） |
+| `MCP_TRANSPORT` | `streamable-http` | MCP 服务传输方式（`mcp-rag` 容器；默认 stdio 兼容本地/eval） |
+| `MCP_PORT` | `8001` | MCP 服务端口（容器内） |
+| `CHECKPOINTER_BACKEND` | `postgres` | compose 默认使用 Postgres checkpointer（多 worker） |
+| `POSTGRES_DSN` | `postgresql://agent:...@postgres:5432/agent` | 由 compose 按 `POSTGRES_USER/PASSWORD/DB` 拼装 |
+| `UVICORN_WORKERS` | `2` | API worker 数（多 worker 依赖 Postgres checkpointer + `PROMETHEUS_MULTIPROC_DIR`） |
 | `API_KEY` | `${API_KEY:-dev-key-change-me}` | 从宿主机 `.env` 读，读不到用默认值 |
 | `API_KEYS` | `${API_KEYS:-}` | 多租户 key 列表，从宿主机 `.env` 读 |
 | `RATE_LIMIT_PER_MINUTE` | `${RATE_LIMIT_PER_MINUTE:-20}` | 从宿主机 `.env` 读，读不到用默认值 |
@@ -432,8 +448,11 @@ RATE_LIMIT_PER_MINUTE=20
 | `rag_citations_returned_total` / `rag_invalid_citations_total` | counter | 引用下发 / 回答引用非法来源 |
 | `rag_empty_retrieval_total` / `rag_refusal_total` / `rag_no_tool_call_total` | counter | 空检索 / 拒答 / 未调用检索 |
 | `rag_feedback_total{rating}` | counter | 用户反馈 |
+| `rag_mcp_calls_total{tool}` / `rag_mcp_call_retries_total` / `rag_mcp_call_errors_total` / `rag_mcp_call_duration_seconds` | counter/histogram | API 侧 MCP 代理调用次数 / 重试 / 最终失败 / 耗时 |
+| `rag_mcp_tool_calls_total{tool}` / `rag_mcp_tool_errors_total` / `rag_mcp_tool_duration_seconds{tool}` | counter/histogram | **MCP 独立服务**（`mcp-rag:8001/metrics`）工具调用/错误/耗时 |
+| `rag_mcp_empty_results_total` / `rag_mcp_results_returned_total` | counter | MCP 服务空检索 / 返回文档数 |
 
-配套文件：`monitoring/prometheus.yml`、`monitoring/alerts.yml`（5xx 比例、P95 延迟、限流/Redis 降级、空检索率、拒答率、改写失败、非法引用、充分性错误）、`monitoring/grafana/dashboards/rag-agent.json`。
+配套文件：`monitoring/prometheus.yml`（两个抓取 job：`rag-agent` 与 `rag-mcp`）、`monitoring/alerts.yml`（5xx 比例、P95 延迟、限流/Redis 降级、空检索率、拒答率、改写失败、非法引用、充分性错误、MCP 错误率/P95/服务不可达）、`monitoring/grafana/dashboards/rag-agent.json`。
 
 - 指标注册表带锁：并发首次注册同名指标不会触发 `Duplicated timeseries`。
 - 访问保护：设置环境变量 `METRICS_TOKEN` 后，`/metrics` 需要 `Authorization: Bearer <METRICS_TOKEN>`（常量时间比较）；未设置时保持开放（本地/内网默认）。启用后需同步在 Prometheus 抓取配置里加 `authorization`。
@@ -460,7 +479,8 @@ pytest                        # 全部
 | 单元（`test_chunking.py` / `test_eval_metrics.py` / `test_hybrid_search_units.py`） | chunk_id/section_path、重复内容不塌缩、召回/MRR/nDCG/CI | 否 |
 | 单元（`test_index_consistency.py` / `test_manifest.py`） | 提交的 FAISS 索引与 docs chunk_id 集合一致；manifest 指纹/模型校验与当前 docs 一致；POSIX 路径排序；manifest 新鲜但索引文件损坏时自动重建 | 否 |
 | 单元（`test_search_cache.py`） | 检索缓存命中/LRU、Reranker 并发单例加载、Rerank 并发上限、可答性门控接收/拦截与阈值解析、Query 侧 embedding 前缀只加 query 不加文档 | 否 |
-| 单元（`test_stream.py` / `test_health.py`） | SSE 事件协议（token/tool/citations/error/done）、渐进产出、输入校验、MySQL 合并写入、引用解析、`/feedback`、MCP session 重建/并发单飞重连/加载失败回收/ping、MySQL 建表失败重试、演示页反馈面板隐藏规则、健康/就绪探针、请求 ID | 否 |
+| 单元（`test_stream.py` / `test_health.py`） | SSE 事件协议（token/tool/citations/error/done）、渐进产出、输入校验、MySQL 合并写入、引用解析、`/feedback`、MCP session 重建/并发单飞重连/加载失败回收/ping、MCP HTTP/stdio 连接配置切换、traceparent 注入、MySQL 建表失败重试、演示页反馈面板隐藏规则、健康/就绪探针、请求 ID | 否 |
+| 单元（`test_checkpointing.py`） | SQLite/Postgres checkpointer 后端选择与 Settings 校验、UUIDv6 时间序、过期 thread 清理（SQLite 临时库删除 checkpoints/writes） | 否 |
 | 单元（`test_tool_guard.py`） | wrap_model_call 工具轮次护栏（轮次计数/历史轮隔离/最终回答放行）、越限后 tools=[] 收束调用基于已有资料回答、收束失败/仍调工具回退固定文本、真实 `create_agent` 循环模型同步/异步收束、完整中间件栈 2 轮在 limit=12 通过、Settings `4×轮次+4 ≤ RECURSION_LIMIT` 校验、`GraphRecursionError` 映射与 `/chat` `/chat/stream` 降级 | 否 |
 | 单元（`test_query_rewrite.py` / `test_query_rewrite_api.py`） | 历史格式化/改写消息构造/输出清洗；多轮改写生效、首轮跳过、失败回退、流式使用改写、DB 存原话 | 否 |
 | 单元（`test_agent_refusal.py`） | middleware 空检索拒答、历史轮次不误伤、真实 `create_agent` 图跳转（假模型只调 1 次）、非空结果正常作答、流式从 state 兜底拒答、异步充分性拦截/fail-open | 否 |
@@ -471,9 +491,9 @@ pytest                        # 全部
 | 单元（`test_retrieval_param_sweep.py` / `test_hf_home.py`） | 检索参数扫描的候选重排/门控/阈值扫描纯函数；HF 缓存目录探测优先级（容器路径→仓库 `hf_cache`→用户 HOME→`/root`）与空目录回退 | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
-当前本地验证：**175 单元 + 4 集成 = 179 passed**（集成测试需本地模型与索引）。
+当前本地验证：**182 单元 + 4 集成 = 186 passed**（集成测试需本地模型与索引）。
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
-- **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（15 个运行时模块）、单元测试（集成测试需下载模型，CI 跳过）
+- **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（16 个运行时模块）、单元测试（集成测试需下载模型，CI 跳过）
 - **Docker Smoke**：`.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`）构建镜像、校验非 root uid 10001 / HEALTHCHECK / compose（含 monitoring）配置与非 root import；本地 `scripts/docker_smoke.py --chat-smoke` 已实测全栈（2026-12-21）
 - `rag_core.search` 对 sentence-transformers 做懒加载，没装 torch 时也能导入跑纯函数测试
 - 测试用的 API key 固定为 `key_alice` / `key_bob`，不读真实 `.env`
@@ -837,7 +857,7 @@ python eval/analyze_rerank.py \
 - **记忆持久化**：AsyncSqliteSaver
 - **展示层**：MySQL（aiomysql 异步连接池）
 - **服务**：FastAPI + Uvicorn
-- **部署**：Docker + Docker Compose（多阶段构建，2.49 GB / CONTENT 533 MB）
+- **部署**：Docker + Docker Compose（多阶段构建，2.51 GB / CONTENT 538 MB）
 - **流式**：SSE（`token / tool / citations / error / done` 事件 + 引用下发）
 
 ## 设计决策
@@ -883,12 +903,12 @@ python eval/analyze_rerank.py \
 | **引用校验 + 反馈回流** | **系统提示要求 `[source#chunk_id]`；API 校验 cited/invalid_citations；`export_feedback_badcases.py` 导出差评** |
 | **Prometheus + Grafana + Jaeger 监控栈** | **Prometheus 抓取/告警规则、Grafana 仪表盘预置、Jaeger OTLP 收集器作为可选 compose overlay；多 worker 指标走 MultiProcessCollector** |
 | **OpenTelemetry 可选追踪** | **默认 no-op，`OTEL_TRACING_ENABLED=1` 启用；中间件创建 http.request span，返回 X-Trace-ID 并写入 JSON 日志** |
-| **mypy + Docker Smoke 门禁** | **CI 的 mypy 扩到全部 15 个运行时模块；手动 workflow 校验镜像非 root/HEALTHCHECK/compose 配置** |
+| **mypy + Docker Smoke 门禁** | **CI 的 mypy 扩到全部 16 个运行时模块；手动 workflow 校验镜像非 root/HEALTHCHECK/compose 配置** |
 | **Agent 路径拒答** | **工具空结果时 middleware `jump_to=end` 注入固定拒答；非空资料再过 LLM 充分性检查（fail-open）；非空但不足由 system prompt 约束** |
 | **回答层充分性** | **reranker 分数门控后仍可能放过 near-domain 资料；生成前用 LLM-as-checker 判资料是否包含关键事实，失败不阻断主流程** |
 | **多轮 query rewrite** | **指代/省略改写后才能检索命中（raw 37.5%→改写 85.0%）；有历史才触发、失败回退原问题；线上与评估共用 prompt** |
 | **开发期 volume 挂载** | **改代码不用 rebuild，迭代秒级** |
-| Docker 多阶段构建 | 镜像从 3.51 GB 降到 2.49 GB（CONTENT 533 MB，2026-12-21 实测） |
+| Docker 多阶段构建 | 镜像从 3.51 GB 降到 2.51 GB（CONTENT 538 MB，2026-12-21 实测） |
 | CPU 版 torch | 下载量从 5 GB 降到 600 MB |
 
 ## 已知不足
@@ -906,10 +926,10 @@ python eval/analyze_rerank.py \
 - 多轮评估集 40 条由 LLM 基于同一知识库生成，存在自产自测/生成偏置；v2 已用 OpenCode Go 复跑（与旧 v1 结果一致：37.5%→85.0%），仍同模型族生成/改写。
 - LLM-as-judge 已做三模型家族对照（`gpt-6-luna` / `deepseek-v4.1-flash` / `claude-haiku-5-5`）：两两 faithful 一致率 96.7%/98.3%/95.0%，relevant 98.3~100%，context/refusal_appropriate/refused 均 100%；Claude 最严格（answerable faithful 85%、relevant 95%），自评最宽松（100%）；仍同属 OpenCode Go 网关/账号，非外部 API/人工标注。`refusal_appropriate` 澄清 prompt 后一致率由 v1 81.7% 升到 100%。
 - MySQL 已切 `aiomysql` 异步连接池（`MYSQL_POOL_SIZE=5`）；历史/反馈仍属展示与采集层，写失败只记日志不影响问答；启动期建表失败不阻断启动，首次访问时重试
-- `requirements.lock` 锁定直接依赖版本（含 `torch==2.14.1+cpu` 及可观测性依赖）；传递依赖仍由 pip 解析，尚未做全量哈希锁定
-- 多 worker 指标聚合依赖 `PROMETHEUS_MULTIPROC_DIR` 在启动前设置并清理目录；进程内单 worker 默认开箱即用。MCP 子进程指标/追踪尚未接入主进程 `/metrics` 与 trace（需独立服务化后补齐）；`/readyz` 已通过 `send_ping` 探活，但 MCP 子进程仍随 API 进程生命周期管理
-- Docker 全栈冒烟已在本地 Docker Desktop（Linux engine）实测通过（2026-12-21，`scripts/docker_smoke.py --chat-smoke`）：镜像构建、非 root uid 10001、HEALTHCHECK、mysql/redis/agent-api 三容器 healthy、`/readyz`（agent/mysql/redis 均 true）、真实 `/chat`（冷启动 14.1s，含首次 reranker 加载）与 `/chat/stream`（SSE token/done，4.6s）、MySQL 历史 4 条 + 反馈 1 条、checkpointer 写入 `data/checkpoints.db`、重启 `agent-api` 后仍 healthy 且 `/history` 保留；仍待在 GitHub 托管 runner 上手动执行 `Docker Smoke` workflow 实跑，监控 overlay 仅验证 `compose config` 未起容器
-- `mypy` 已覆盖 15 个运行时模块（`rag_api/api_agent.py`、`rag_api/settings.py`、全部 `rag_core/*.py`、`mcp_test/mcp_rag_server.py`）；`eval/`、`scripts/`、`tests/` 仍不在 mypy 目标内
+- `requirements.lock` 锁定直接依赖版本（含 `torch==2.14.1+cpu`、`langgraph-checkpoint-postgres==3.3.0`、`psycopg[binary]==3.3.10` 及可观测性依赖）；传递依赖仍由 pip 解析，尚未做全量哈希锁定
+- 多 worker 依赖 Postgres checkpointer（compose 默认 `UVICORN_WORKERS=2` + `PROMETHEUS_MULTIPROC_DIR`，SQLite 仍仅适合单 worker 本地开发）；过期清理按 `CHECKPOINT_TTL_DAYS` 周期执行（多 worker 并发执行但删除幂等）。MCP 已拆独立 streamable-http 服务（自带 `/metrics` 与 `traceparent` 透传链路），但尚无独立鉴权/限流、Grafana 仪表盘未加 MCP 面板、监控 overlay 仍只验证 `compose config` 未实际启动三件套
+- Docker 五容器全栈冒烟已在本地 Docker Desktop（Linux engine）实测通过（2026-12-21，`scripts/docker_smoke.py --chat-smoke`）：镜像 2.51 GB / CONTENT 538 MB、非 root uid 10001、HEALTHCHECK、mysql/redis/postgres/mcp-rag/agent-api 全部 healthy、agent-api `--workers 2` + `PROMETHEUS_MULTIPROC_DIR` 两份 worker mmap 聚合、真实 `/chat`/`/chat/stream`（SSE token/done）/MySQL `/history`/`/feedback`、Postgres checkpointer 写入与重启持久化、MCP 独立服务 `/healthz` `/metrics`（`rag_mcp_tool_calls_total`）与 API 侧 `rag_mcp_calls_total`、Postgres 过期 thread 清理实测；仍待在 GitHub 托管 runner 上手动执行 `Docker Smoke` workflow 实跑，监控 overlay 仅验证 `compose config` 未起三件套
+- `mypy` 已覆盖 16 个运行时模块（`rag_api/api_agent.py`、`rag_api/settings.py`、全部 `rag_core/*.py` 含 `checkpointing.py`、`mcp_test/mcp_rag_server.py`）；`eval/`、`scripts/`、`tests/` 仍不在 mypy 目标内
 - `/metrics` 可通过 `METRICS_TOKEN` 加 Bearer 鉴权（默认未设置=开放），`/demo` 仍是公开静态页，生产需反代/隔离；Grafana 默认密码仍需修改
 - SSE 协议已从旧版 `data: {"text"}` + `[DONE]` 改为具名事件（`token/tool/citations/error/done`），旧客户端需要同步适配
 - 线上引用校验只能发现“回答引用了不存在的来源”或占位引用，不能保证每条结论都被引用或引用与结论语义一致；离线 `eval/verify_citations.py` v2 的 86 个引用中 84 个有原文支撑（97.7%，2 条不支持），已纳入 `eval/agent_eval_report.py` 综合报告但尚未接入线上主流程
