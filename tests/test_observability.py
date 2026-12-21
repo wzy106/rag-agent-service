@@ -220,3 +220,48 @@ def test_tracing_middleware_creates_span(api, client, monkeypatch):
     http_spans = [s for s in spans if s.name == "http.request"]
     assert http_spans
     assert http_spans[-1].attributes.get("http.response.status_code") == 200
+
+
+def test_mcp_metrics_exist_after_tool_proxy_call(monkeypatch):
+    """API 侧 MCP 代理调用记录计数/耗时指标（不触发真实 MCP）。"""
+    import asyncio
+    from pydantic import BaseModel
+    from rag_api import api_agent as m
+
+    class _Args(BaseModel):
+        query: str
+
+    class _Tool:
+        name = "search_knowledge"
+        description = "fake"
+        args_schema = _Args
+
+        async def ainvoke(self, args):
+            return "ok"
+
+    async def fake_load(session):
+        return [_Tool()]
+
+    monkeypatch.setattr(m, "load_mcp_tools", fake_load)
+
+    class _Client:
+        def session(self, name):
+            class _CM:
+                async def __aenter__(self_inner):
+                    return object()
+
+                async def __aexit__(self_inner, *exc):
+                    return False
+
+            return _CM()
+
+    async def scenario():
+        mgr = m.McpSessionManager(_Client())  # type: ignore[arg-type]
+        await mgr.start()
+        tools = mgr.as_langchain_tools()
+        await tools[0].ainvoke({"query": "MMR"})
+
+    asyncio.run(scenario())
+    text = m.METRICS.render()
+    assert 'rag_mcp_calls_total{tool="search_knowledge"}' in text
+    assert 'rag_mcp_call_duration_seconds_count{tool="search_knowledge"}' in text

@@ -34,6 +34,70 @@ services:
       - agent-net
     restart: unless-stopped
 
+  # PostgreSQL（LangGraph checkpointer：多 worker / 多副本持久化记忆）
+  postgres:
+    image: postgres:16-alpine
+    container_name: agent-postgres
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentpass}
+      POSTGRES_DB: ${POSTGRES_DB:-agent}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agent-net
+    restart: unless-stopped
+
+  # MCP RAG 检索服务（独立 streamable-http 服务；加载 embedding/reranker + 索引）
+  mcp-rag:
+    image: rag-agent:smoke
+    container_name: agent-mcp
+    command: ["python", "mcp_test/mcp_rag_server.py"]
+    ports:
+      - "127.0.0.1:${MCP_HOST_PORT:-8001}:8001"
+    environment:
+      - MCP_TRANSPORT=streamable-http
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=8001
+      - MCP_PATH=/mcp
+      - HF_ENDPOINT=https://hf-mirror.com
+      - HF_HOME=/home/app/.cache/huggingface
+      - HF_HUB_OFFLINE=1
+      - TRANSFORMERS_OFFLINE=1
+      - OTEL_SERVICE_NAME=rag-mcp
+      # 检索配置与 API 保持一致（不传入 .env 里的 LLM 密钥）
+      - RAG_RECALL_K=${RAG_RECALL_K:-20}
+      - RAG_FINAL_K=${RAG_FINAL_K:-5}
+      - RAG_MIN_RERANK_SCORE=${RAG_MIN_RERANK_SCORE:-0.45}
+      - RAG_RERANK_MAX_LENGTH=${RAG_RERANK_MAX_LENGTH:-512}
+      - RAG_ENABLE_RERANK=${RAG_ENABLE_RERANK:-1}
+      - RAG_RERANK_CONCURRENCY=${RAG_RERANK_CONCURRENCY:-1}
+      - RAG_RETRIEVAL_CACHE_SIZE=${RAG_RETRIEVAL_CACHE_SIZE:-256}
+      - RAG_QUERY_PREFIX=${RAG_QUERY_PREFIX:-}
+    volumes:
+      - ./hf_cache:/home/app/.cache/huggingface
+      # 开发期挂载：改代码 restart 即可
+      - ./rag_core:/app/rag_core
+      - ./mcp_test:/app/mcp_test
+      - ./docs:/app/docs
+      - ./faiss_index:/app/faiss_index
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - agent-net
+    restart: unless-stopped
+
   # Agent API 服务
   agent-api:
     build:
@@ -61,6 +125,16 @@ services:
       - HF_HUB_OFFLINE=1
       - TRANSFORMERS_OFFLINE=1
       - DATA_DIR=/app/data
+      # 独立 MCP 服务（streamable-http）
+      - MCP_URL=http://mcp-rag:8001/mcp
+      # Postgres checkpointer（多 worker）+ 过期 checkpoint 清理
+      - CHECKPOINTER_BACKEND=postgres
+      - POSTGRES_DSN=postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD:-agentpass}@postgres:5432/${POSTGRES_DB:-agent}
+      - CHECKPOINT_TTL_DAYS=${CHECKPOINT_TTL_DAYS:-30}
+      - CHECKPOINT_CLEANUP_INTERVAL_MINUTES=${CHECKPOINT_CLEANUP_INTERVAL_MINUTES:-60}
+      # 多 worker 指标聚合（启动脚本会清空目录）
+      - UVICORN_WORKERS=${UVICORN_WORKERS:-2}
+      - PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc
       # API Key 鉴权：从宿主机 .env 读 API_KEY，读不到就用默认值
       - API_KEY=${API_KEY:-dev-key-change-me}
       # 多 key（可选）：每个 key 一个独立租户，逗号分隔；设置了则优先于 API_KEY
@@ -76,7 +150,7 @@ services:
     volumes:
       # 模型缓存挂载到宿主机，避免每次重建都重新下载（需对容器 uid 10001 可读写）
       - ./hf_cache:/home/app/.cache/huggingface
-      # LangGraph checkpointer 持久化，避免容器重建时记忆丢失
+      # LangGraph checkpointer 持久化（SQLite 回退模式用）
       - ./data:/app/data
       # === 开发期挂载：改代码不用 rebuild ===
       - ./rag_api:/app/rag_api
@@ -89,12 +163,17 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+      mcp-rag:
+        condition: service_healthy
     networks:
       - agent-net
     restart: unless-stopped
 
 volumes:
   mysql_data:
+  postgres_data:
 
 networks:
   agent-net:

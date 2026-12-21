@@ -53,5 +53,11 @@ services:
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318/v1/traces
       - OTEL_SERVICE_NAME=rag-agent
 
+  mcp-rag:
+    environment:
+      - OTEL_TRACING_ENABLED=${OTEL_TRACING_ENABLED:-1}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318/v1/traces
+      - OTEL_SERVICE_NAME=rag-mcp
+
 volumes:
   grafana_data:

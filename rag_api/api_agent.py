@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import Annotated, Any, Literal
 from datetime import timedelta
 from pathlib import Path
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Depends, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,8 +25,8 @@ from langchain_openai import ChatOpenAI
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.sessions import Connection
 from langchain_mcp_adapters.tools import load_mcp_tools
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.errors import GraphRecursionError
 
 from rag_core.query_rewrite import (
@@ -37,6 +37,7 @@ from rag_core.query_rewrite import (
 from rag_core.sufficiency import check_sufficiency
 from rag_core.citations import validate_citations
 from rag_core.llm import build_chat_model, reset_llm_session, set_llm_session
+from rag_core.checkpointing import checkpoint_cleanup_loop, open_checkpointer
 from rag_core.logging_utils import log_event
 from rag_core.metrics import METRICS
 from rag_core.tracing import get_trace_id, setup_tracing, start_span
@@ -106,6 +107,11 @@ RATE_LIMIT_PER_MINUTE = settings.rate_limit_per_minute
 CORS_ORIGINS = settings.cors_origin_list
 METRICS_TOKEN = settings.metrics_token or ""
 DATA_DIR = settings.data_dir
+MCP_URL = (settings.mcp_url or "").strip()
+CHECKPOINTER_BACKEND = (settings.checkpointer_backend or "sqlite").strip().lower()
+POSTGRES_DSN = settings.postgres_dsn
+CHECKPOINT_TTL_DAYS = settings.checkpoint_ttl_days
+CHECKPOINT_CLEANUP_INTERVAL_MINUTES = settings.checkpoint_cleanup_interval_minutes
 
 # ===== API Key 鉴权（认证 + 租户识别）=====
 # 支持逗号分隔的多个 key：每个 key 是一个独立租户（principal）。
@@ -808,12 +814,23 @@ class McpSessionManager:
     async def call(self, name: str, args: dict):
         tool = self._get(name)
         generation = self._generation
+        METRICS.inc("rag_mcp_calls_total", tool=name)
+        started = time.perf_counter()
         try:
-            return await tool.ainvoke(args)
-        except Exception as e:
-            print(f"[MCP] 工具 {name} 调用失败，重建 session 后重试一次：{type(e).__name__}: {e}")
-            await self._reconnect_if_stale(generation)
-            return await self._get(name).ainvoke(args)
+            with start_span("mcp.call_tool", {"mcp.tool.name": name}):
+                try:
+                    return await tool.ainvoke(args)
+                except Exception as e:
+                    METRICS.inc("rag_mcp_call_retries_total", tool=name)
+                    print(f"[MCP] 工具 {name} 调用失败，重建 session 后重试一次：{type(e).__name__}: {e}")
+                    await self._reconnect_if_stale(generation)
+                    try:
+                        return await self._get(name).ainvoke(args)
+                    except Exception:
+                        METRICS.inc("rag_mcp_call_errors_total", tool=name)
+                        raise
+        finally:
+            METRICS.observe("rag_mcp_call_duration_seconds", time.perf_counter() - started, tool=name)
 
     def as_langchain_tools(self) -> list[StructuredTool]:
         """生成代理工具：schema/description 与原工具一致，调用时转发到当前 session。"""
@@ -830,6 +847,53 @@ class McpSessionManager:
                 )
             )
         return proxies
+
+
+def _trace_carrier() -> dict[str, str]:
+    """当前 OTel 上下文对应的 W3C traceparent 等传播头（未启用时返回空 dict）。"""
+    try:
+        from opentelemetry.propagate import inject
+
+        carrier: dict[str, str] = {}
+        inject(carrier)
+        return carrier
+    except Exception:
+        return {}
+
+
+async def _inject_traceparent(request) -> None:
+    """httpx AsyncClient request hook：把当前 trace 上下文写入 MCP HTTP 请求头。"""
+    for key, value in _trace_carrier().items():
+        request.headers[key] = value
+
+
+def _mcp_httpx_client_factory(headers=None, timeout=None, auth=None):
+    """streamable-http MCP 客户端：沿用 MCP SDK 默认配置并附加 traceparent 注入。"""
+    from mcp.client.streamable_http import create_mcp_http_client
+
+    client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
+    client.event_hooks["request"].append(_inject_traceparent)
+    return client
+
+
+def _mcp_connection_config() -> Connection:
+    """MCP 连接配置：配置了 MCP_URL 时连独立 HTTP 服务，否则回退本地 stdio 子进程。"""
+    if MCP_URL:
+        return {
+            "url": MCP_URL,
+            "transport": "streamable_http",
+            "timeout": timedelta(seconds=30),
+            "sse_read_timeout": timedelta(seconds=60),
+            "httpx_client_factory": _mcp_httpx_client_factory,
+            "session_kwargs": {"read_timeout_seconds": timedelta(seconds=60)},
+        }
+    return {
+        "command": "python",
+        "args": [str(Path(__file__).resolve().parent.parent / "mcp_test" / "mcp_rag_server.py")],
+        "transport": "stdio",
+        # 常驻 session 默认没有读超时；设一个上限，避免工具卡死时请求永久挂起
+        "session_kwargs": {"read_timeout_seconds": timedelta(seconds=60)},
+    }
 
 
 async def _prewarm(tools):
@@ -870,15 +934,7 @@ async def lifespan(app: FastAPI):
     if not api_key:
         raise RuntimeError("缺少 OPENCODE_API_KEY / DEEPSEEK_API_KEY，请在 .env 中配置")
 
-    client = MultiServerMCPClient({
-        "rag": {
-            "command": "python",
-            "args": [str(Path(__file__).resolve().parent.parent / "mcp_test" / "mcp_rag_server.py")],
-            "transport": "stdio",
-            # 常驻 session 默认没有读超时；设一个上限，避免工具卡死时请求永久挂起
-            "session_kwargs": {"read_timeout_seconds": timedelta(seconds=60)},
-        }
-    })
+    client = MultiServerMCPClient({"rag": _mcp_connection_config()})
 
     model = _build_chat_model(
         AGENT_MODEL, api_key, MAX_TOKENS, reasoning_effort=OPENCODE_REASONING_EFFORT or None
@@ -915,13 +971,28 @@ async def lifespan(app: FastAPI):
         Path(DATA_DIR) if DATA_DIR else Path(__file__).resolve().parent / "data"
     )
     data_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_path = str(data_dir / "checkpoints.db")
     mcp_manager = McpSessionManager(client)
-    async with AsyncSqliteSaver.from_conn_string(checkpoint_path) as saver:
+    print(
+        f"[启动] checkpointer={CHECKPOINTER_BACKEND} "
+        f"(ttl={CHECKPOINT_TTL_DAYS}d, interval={CHECKPOINT_CLEANUP_INTERVAL_MINUTES}m)"
+    )
+    async with open_checkpointer(
+        CHECKPOINTER_BACKEND, data_dir=data_dir, postgres_dsn=POSTGRES_DSN
+    ) as saver:
+        cleanup_task = None
         try:
-            # 常驻 session：MCP Server 子进程整个服务生命周期只拉起一次，模型/索引也只加载一次。
+            if CHECKPOINT_TTL_DAYS > 0:
+                cleanup_task = asyncio.create_task(
+                    checkpoint_cleanup_loop(
+                        saver,
+                        CHECKPOINTER_BACKEND,
+                        CHECKPOINT_TTL_DAYS,
+                        CHECKPOINT_CLEANUP_INTERVAL_MINUTES * 60,
+                    )
+                )
+            # 常驻 session：MCP Server 整个服务生命周期只建立一次，模型/索引只加载一次。
             # 注意不要用 client.get_tools()——它每次工具调用都会新建 session，
-            # 等于每次调用都重新 spawn 子进程 + 重载全部模型（实测 35~44s/次）。
+            # 等于每次调用都重新加载全部模型（stdio 时代实测 35~44s/次）。
             await mcp_manager.start()
             tools = mcp_manager.as_langchain_tools()
             print(f"[启动] 从 MCP 加载了 {len(tools)} 个工具：{[t.name for t in tools]}")
@@ -965,6 +1036,10 @@ async def lifespan(app: FastAPI):
 
             yield
         finally:
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cleanup_task
             if mcp_manager is not None:
                 await mcp_manager.close()
             mcp_manager = None

@@ -19,14 +19,19 @@ COPY requirements.lock .
 # 可选 PyPI 镜像源：默认阿里云；国内网络可 --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 
-# PyPI 镜像 + PyTorch CPU 源，装到 /install 前缀
-RUN pip install --no-cache-dir --prefix=/install \
-        -r requirements.lock \
+# PyTorch CPU wheel 单独安装（--no-deps）：避免 pip 从 PyTorch 索引慢速下载 numpy/sympy 等依赖
+RUN TORCH_SPEC=$(grep '^torch==' requirements.lock | tr -d '\r') \
+    && pip install --no-cache-dir --no-deps --prefix=/install \
+        --index-url https://download.pytorch.org/whl/cpu \
+        --trusted-host download.pytorch.org \
+        "$TORCH_SPEC" \
+    && grep -v -E '^torch==|^--extra-index-url' requirements.lock | tr -d '\r' > /tmp/requirements-rest.lock \
+    && PYTHONPATH=/install/lib/python3.12/site-packages \
+       pip install --no-cache-dir --prefix=/install \
+        -r /tmp/requirements-rest.lock \
         -i "${PIP_INDEX_URL}" \
-        --extra-index-url https://download.pytorch.org/whl/cpu \
         --trusted-host mirrors.aliyun.com \
         --trusted-host pypi.tuna.tsinghua.edu.cn \
-        --trusted-host download.pytorch.org \
         --timeout 300 \
         --retries 10
 
@@ -71,4 +76,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
 
 EXPOSE 8000
 
-CMD ["uvicorn", "rag_api.api_agent:app", "--host", "0.0.0.0", "--port", "8000"]
+# 多 worker：默认 1；compose 设置 UVICORN_WORKERS=2 + PROMETHEUS_MULTIPROC_DIR（启动前清空目录）
+CMD ["sh", "-c", "if [ -n \"$PROMETHEUS_MULTIPROC_DIR\" ]; then mkdir -p \"$PROMETHEUS_MULTIPROC_DIR\" && rm -f \"$PROMETHEUS_MULTIPROC_DIR\"/*; fi; exec uvicorn rag_api.api_agent:app --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-1}"]

@@ -9,6 +9,9 @@ langchain-community==0.4.2
 langchain-text-splitters==1.1.2
 langgraph==1.2.12
 langgraph-checkpoint-sqlite==3.1.1
+langgraph-checkpoint-postgres==3.3.0
+psycopg[binary]==3.3.10
+psycopg-pool==3.3.4
 aiosqlite==0.22.1
 fastmcp==3.4.7
 sentence-transformers==5.5.1

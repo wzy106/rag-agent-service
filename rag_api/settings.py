@@ -64,10 +64,27 @@ class Settings(BaseSettings):
     metrics_token: str | None = None
 
     data_dir: str = ""
+    # ===== LangGraph checkpointer 后端 =====
+    # sqlite（默认，本地单进程）/ postgres（多 worker/多副本，需 POSTGRES_DSN）
+    checkpointer_backend: str = "sqlite"
+    postgres_dsn: str | None = None
+    # 过期 checkpoint 清理：thread 最后活跃超过 ttl_days 则删除全部 checkpoints/writes
+    checkpoint_ttl_days: int = Field(default=30, ge=0)
+    checkpoint_cleanup_interval_minutes: int = Field(default=60, ge=1)
+
+    # ===== MCP 服务连接 =====
+    # 设置后走 streamable-http 独立服务（如 http://mcp-rag:8001/mcp）；否则本地 stdio 子进程
+    mcp_url: str | None = None
+
     cors_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
 
     @model_validator(mode="after")
     def _validate_relations(self) -> "Settings":
+        backend = (self.checkpointer_backend or "sqlite").strip().lower()
+        if backend not in ("sqlite", "postgres"):
+            raise ValueError("CHECKPOINTER_BACKEND 只能是 sqlite 或 postgres")
+        if backend == "postgres" and not (self.postgres_dsn or "").strip():
+            raise ValueError("CHECKPOINTER_BACKEND=postgres 时必须配置 POSTGRES_DSN")
         if self.history_keep_messages >= self.history_trigger_messages:
             raise ValueError("HISTORY_KEEP_MESSAGES 必须小于 HISTORY_TRIGGER_MESSAGES")
         if self.agent_max_tool_rounds * 4 + 4 > self.recursion_limit:

@@ -522,3 +522,31 @@ def test_mysql_table_init_retries_after_startup_failure(api, monkeypatch):
 
     asyncio.run(scenario())
     assert calls["n"] == 2
+
+
+# ---------- 独立 MCP HTTP 服务连接配置 / traceparent 注入 ----------
+
+def test_mcp_connection_config_switches_between_http_and_stdio(monkeypatch):
+    monkeypatch.setattr(m, "MCP_URL", "http://mcp-rag:8001/mcp")
+    http_cfg = m._mcp_connection_config()
+    assert http_cfg["transport"] == "streamable_http"
+    assert http_cfg["url"] == "http://mcp-rag:8001/mcp"
+    assert http_cfg["httpx_client_factory"] is m._mcp_httpx_client_factory
+
+    monkeypatch.setattr(m, "MCP_URL", "")
+    stdio_cfg = m._mcp_connection_config()
+    assert stdio_cfg["transport"] == "stdio"
+    assert stdio_cfg["args"][-1].endswith("mcp_rag_server.py")
+
+
+def test_inject_traceparent_sets_request_headers(monkeypatch):
+    class _Req:
+        def __init__(self):
+            self.headers = {}
+
+    monkeypatch.setattr(
+        m, "_trace_carrier", lambda: {"traceparent": "00-abc-def-01"}
+    )
+    req = _Req()
+    asyncio.run(m._inject_traceparent(req))
+    assert req.headers["traceparent"] == "00-abc-def-01"

@@ -35,6 +35,8 @@ def compose_env(args) -> dict:
     env = os.environ.copy()
     env["MYSQL_HOST_PORT"] = str(args.mysql_port)
     env["REDIS_HOST_PORT"] = str(args.redis_port)
+    env["POSTGRES_HOST_PORT"] = str(args.postgres_port)
+    env["MCP_HOST_PORT"] = str(args.mcp_port)
     env["API_HOST_PORT"] = str(args.http_port)
     return env
 
@@ -79,8 +81,10 @@ def wait_healthy(names: list[str], timeout: int) -> None:
         raise SystemExit(f"容器未在 {timeout}s 内 healthy: {sorted(pending)}")
 
 
-def chat_smoke(base_url: str, api_key: str, question: str, thread_id: str) -> None:
-    """真实跑一轮 JSON / SSE 对话 + 历史 + 反馈（验证 MCP/LLM/MySQL 全链路）。"""
+def chat_smoke(
+    base_url: str, api_key: str, question: str, thread_id: str, mcp_base_url: str = ""
+) -> None:
+    """真实跑一轮 JSON / SSE 对话 + 历史 + 反馈（验证 MCP/LLM/MySQL/Postgres 全链路）。"""
     auth = {"Authorization": f"Bearer {api_key}"}
     json_headers = {"Content-Type": "application/json", **auth}
 
@@ -144,6 +148,32 @@ def chat_smoke(base_url: str, api_key: str, question: str, thread_id: str) -> No
     status, _, metrics_text = http_text(f"{base_url}/metrics")
     if status != 200 or "rag_chat_requests_total" not in metrics_text:
         raise SystemExit("/metrics 缺少业务指标")
+    if "rag_mcp_calls_total" not in metrics_text:
+        raise SystemExit("/metrics 缺少 API 侧 MCP 调用指标（rag_mcp_calls_total）")
+
+    if mcp_base_url:
+        status, _, mcp_metrics = http_text(f"{mcp_base_url}/metrics")
+        if status != 200 or "rag_mcp_tool_calls_total" not in mcp_metrics:
+            raise SystemExit("MCP /metrics 缺少 rag_mcp_tool_calls_total")
+        print("  MCP 独立服务 metrics ok")
+
+    # Postgres checkpointer：对话后应已有 checkpoint 记录
+    proc = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "agent-postgres",
+            "sh",
+            "-c",
+            'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT count(*) FROM checkpoints"',
+        ],
+        text=True,
+        capture_output=True,
+    )
+    count = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not count.isdigit() or int(count) <= 0:
+        raise SystemExit(f"Postgres 未写入 checkpoint: rc={proc.returncode} out={proc.stdout!r} err={proc.stderr[-300:]!r}")
+    print(f"  Postgres checkpoints ok: {count} rows")
 
 
 def main() -> int:
@@ -151,10 +181,12 @@ def main() -> int:
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--skip-stack", action="store_true", help="只验证镜像构建与非 root")
     parser.add_argument("--keep", action="store_true")
-    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--timeout", type=int, default=240)
     parser.add_argument("--http-port", type=int, default=8000)
     parser.add_argument("--mysql-port", type=int, default=3306)
     parser.add_argument("--redis-port", type=int, default=6379)
+    parser.add_argument("--postgres-port", type=int, default=5432)
+    parser.add_argument("--mcp-port", type=int, default=8001)
     parser.add_argument(
         "--chat-smoke",
         action="store_true",
@@ -180,6 +212,7 @@ def main() -> int:
         return 1
     env = compose_env(args)
     base_url = f"http://127.0.0.1:{args.http_port}"
+    mcp_base_url = f"http://127.0.0.1:{args.mcp_port}"
 
     if not args.skip_build:
         build_cmd = ["docker", "build", "-t", "rag-agent:smoke"]
@@ -212,10 +245,24 @@ def main() -> int:
 
     try:
         run(
-            ["docker", "compose", "up", "-d", "--no-build", "mysql", "redis", "agent-api"],
+            [
+                "docker",
+                "compose",
+                "up",
+                "-d",
+                "--no-build",
+                "mysql",
+                "redis",
+                "postgres",
+                "mcp-rag",
+                "agent-api",
+            ],
             env=env,
         )
-        wait_healthy(["agent-mysql", "agent-redis", "agent-api"], args.timeout)
+        wait_healthy(
+            ["agent-mysql", "agent-redis", "agent-postgres", "agent-mcp", "agent-api"],
+            args.timeout,
+        )
         status, ready = http_json(f"{base_url}/readyz")
         if status != 200 or ready.get("status") != "ready":
             raise SystemExit(f"/readyz 未就绪: {status} {ready}")
@@ -223,18 +270,24 @@ def main() -> int:
             with urllib.request.urlopen(f"{base_url}{path}", timeout=5) as resp:
                 if resp.status != 200:
                     raise SystemExit(f"{path} 返回 {resp.status}")
+        status, mcp_health = http_json(f"{mcp_base_url}/healthz")
+        if status != 200 or mcp_health.get("status") != "ok":
+            raise SystemExit(f"MCP /healthz 异常: {status} {mcp_health}")
         uid = run(["docker", "exec", "agent-api", "id", "-u"], capture=True).stdout.strip()
         if uid != "10001":
             raise SystemExit(f"运行中容器 uid 不是 10001: {uid}")
         print(
-            f"Compose 冒烟通过：readyz/healthz/metrics/demo 正常，容器 uid=10001，"
-            f"host ports={args.http_port}/{args.mysql_port}/{args.redis_port}"
+            f"Compose 冒烟通过：readyz/healthz/metrics/demo/MCP healthz 正常，容器 uid=10001，"
+            f"host ports={args.http_port}/{args.mysql_port}/{args.redis_port}/"
+            f"{args.postgres_port}/{args.mcp_port}"
         )
         if args.chat_smoke:
             if not args.api_key:
                 raise SystemExit("--chat-smoke 需要 --api-key 或环境变量 API_KEY")
-            chat_smoke(base_url, args.api_key, args.question, args.thread_id)
-            print("Chat/SSE/History/Feedback 全链路冒烟通过")
+            chat_smoke(
+                base_url, args.api_key, args.question, args.thread_id, mcp_base_url=mcp_base_url
+            )
+            print("Chat/SSE/History/Feedback/MCP/Postgres 全链路冒烟通过")
         return 0
     finally:
         if not args.keep:

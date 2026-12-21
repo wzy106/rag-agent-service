@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from pathlib import Path
 
 # ===== 确保能找到项目根的 rag_core 包（本地/容器都适用）=====
@@ -22,9 +23,13 @@ from rag_core.search import (
     MIN_RERANK_SCORE,
 )
 from rag_core.ingestion import ensure_index
+from rag_core.metrics import METRICS
+from rag_core.tracing import TraceContextMiddleware, setup_tracing, start_span
 
 import anyio
 from fastmcp import FastMCP
+from starlette.middleware import Middleware
+from starlette.responses import JSONResponse, PlainTextResponse
 
 print(f"[RAG Server] HF_HOME={os.environ.get('HF_HOME')}", file=sys.stderr)
 
@@ -56,22 +61,39 @@ mcp = FastMCP("RAG Knowledge Server")
 @mcp.tool
 async def search_knowledge(query: str) -> str:
     """从知识库中检索与问题相关的信息，返回最相关的文档片段。"""
-    # 两阶段检索：混合检索召回 Top-N（配置 RECALL_K）→ Reranker 精排 Top-3。
-    # 检索是 CPU 密集的同步逻辑，丢到线程池执行，避免阻塞 MCP server 的事件循环
-    # （否则并发的工具调用会被串行化）。
-    results = await anyio.to_thread.run_sync(
-        lambda: hybrid_search_with_rerank(
-            query,
-            vectorstore=vectorstore,
-            bm25=bm25,
-            all_docs=all_docs,
-            verbose=True,
+    tool_name = "search_knowledge"
+    METRICS.inc("rag_mcp_tool_calls_total", tool=tool_name)
+    started = time.perf_counter()
+    try:
+        with start_span(
+            "mcp.tool.search_knowledge",
+            {"mcp.tool.name": tool_name, "mcp.query.length": len(query)},
+        ):
+            # 两阶段检索：混合检索召回 Top-N（配置 RECALL_K）→ Reranker 精排 Top-3。
+            # 检索是 CPU 密集的同步逻辑，丢到线程池执行，避免阻塞 MCP server 的事件循环
+            # （否则并发的工具调用会被串行化）。
+            results = await anyio.to_thread.run_sync(
+                lambda: hybrid_search_with_rerank(
+                    query,
+                    vectorstore=vectorstore,
+                    bm25=bm25,
+                    all_docs=all_docs,
+                    verbose=True,
+                )
+            )
+    except Exception:
+        METRICS.inc("rag_mcp_tool_errors_total", tool=tool_name)
+        raise
+    finally:
+        METRICS.observe(
+            "rag_mcp_tool_duration_seconds", time.perf_counter() - started, tool=tool_name
         )
-    )
 
     # 降级：没有相关结果
     if not results:
+        METRICS.inc("rag_mcp_empty_results_total", tool=tool_name)
         return "知识库中没有找到相关信息。"
+    METRICS.inc("rag_mcp_results_returned_total", len(results), tool=tool_name)
 
     return "\n\n".join(
         f"[{doc.metadata['source']}#{doc.metadata.get('chunk_id', '')}]\n{doc.page_content}"
@@ -79,5 +101,40 @@ async def search_knowledge(query: str) -> str:
     )
 
 
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(_request):
+    return JSONResponse({"status": "ok", "service": "rag-mcp"})
+
+
+@mcp.custom_route("/metrics", methods=["GET"])
+async def metrics_endpoint(_request):
+    return PlainTextResponse(
+        METRICS.render(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
 if __name__ == "__main__":
-    mcp.run()
+    setup_tracing(service_name=os.getenv("OTEL_SERVICE_NAME", "rag-mcp"))
+    transport = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
+    if transport in ("http", "streamable-http", "streamable_http"):
+        host = os.getenv("MCP_HOST", "0.0.0.0")
+        port = int(os.getenv("MCP_PORT", "8001"))
+        path = os.getenv("MCP_PATH", "/mcp")
+        allowed_hosts = ["mcp-rag", "localhost", "127.0.0.1"]
+        extra = os.getenv("MCP_ALLOWED_HOSTS", "")
+        allowed_hosts.extend(h.strip() for h in extra.split(",") if h.strip())
+        print(
+            f"[RAG Server] HTTP/streamable-http 监听 {host}:{port}{path}",
+            file=sys.stderr,
+        )
+        mcp.run(
+            transport="streamable-http",
+            host=host,
+            port=port,
+            path=path,
+            middleware=[Middleware(TraceContextMiddleware)],
+            allowed_hosts=allowed_hosts,
+        )
+    else:
+        mcp.run()

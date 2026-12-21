@@ -86,3 +86,48 @@ def start_span(name: str, attributes: dict[str, Any] | None = None):
         set_status_on_exception=True,
     ) as span:
         yield span
+
+
+class TraceContextMiddleware:
+    """ASGI 中间件：从 traceparent 恢复远端 OTel 上下文并创建 HTTP span。
+
+    用于独立 MCP 服务：API 侧 httpx hook 注入 traceparent，这里 extract 后作为
+    当前 span 父上下文，使 MCP 服务的 span 与 API 请求落在同一条 trace 上。
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        token = None
+        otel_context = None
+        try:
+            from opentelemetry import context as otel_context_mod
+            from opentelemetry.propagate import extract
+
+            headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in scope.get("headers", [])
+            }
+            otel_context = otel_context_mod
+            token = otel_context.attach(extract(headers))
+        except Exception:  # noqa: BLE001
+            token = None
+        try:
+            with start_span(
+                "mcp.http.request",
+                {
+                    "http.request.method": scope.get("method", ""),
+                    "url.path": scope.get("path", ""),
+                },
+            ):
+                await self.app(scope, receive, send)
+        finally:
+            if token is not None and otel_context is not None:
+                try:
+                    otel_context.detach(token)
+                except Exception:  # noqa: BLE001
+                    pass

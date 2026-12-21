@@ -10,3 +10,9 @@ scrape_configs:
     metrics_path: /metrics
     static_configs:
       - targets: ["agent-api:8000"]
+
+  # 独立 MCP 服务：暴露 rag_mcp_* 工具调用/错误/耗时指标
+  - job_name: rag-mcp
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["mcp-rag:8001"]

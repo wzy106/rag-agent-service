@@ -33,6 +33,7 @@ namespace_packages = true
 files = [
     "rag_api/api_agent.py",
     "rag_api/settings.py",
+    "rag_core/checkpointing.py",
     "rag_core/chunking.py",
     "rag_core/citations.py",
     "rag_core/eval_metrics.py",
