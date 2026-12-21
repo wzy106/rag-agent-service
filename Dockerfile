@@ -2,20 +2,30 @@
 FROM python:3.12-slim AS builder
 WORKDIR /app
 
+# 可选 Debian 镜像源：默认官方源；国内网络可 --build-arg APT_MIRROR=https://mirrors.tuna.tsinghua.edu.cn
+ARG APT_MIRROR=http://deb.debian.org
+
 # 安装编译工具（只在 builder 阶段存在）
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ "$APT_MIRROR" != "http://deb.debian.org" ]; then \
+        sed -i "s|http://deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # 复制依赖清单（直接依赖锁定版本）
 COPY requirements.lock .
 
-# 阿里云源 + PyTorch CPU 源，装到 /install 前缀
+# 可选 PyPI 镜像源：默认阿里云；国内网络可 --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+
+# PyPI 镜像 + PyTorch CPU 源，装到 /install 前缀
 RUN pip install --no-cache-dir --prefix=/install \
         -r requirements.lock \
-        -i https://mirrors.aliyun.com/pypi/simple/ \
+        -i "${PIP_INDEX_URL}" \
         --extra-index-url https://download.pytorch.org/whl/cpu \
         --trusted-host mirrors.aliyun.com \
+        --trusted-host pypi.tuna.tsinghua.edu.cn \
         --trusted-host download.pytorch.org \
         --timeout 300 \
         --retries 10

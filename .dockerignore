@@ -9,3 +9,18 @@ venv/
 rag_api/__pycache__/
 README.md
 *.md
+!docs/**/*.md
+
+# 本地模型缓存 / checkpointer 数据（运行时 volume 挂载；不进构建上下文）
+hf_cache/
+data/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 评估产物与测试/监控（镜像运行只需要 docs/faiss_index/rag_core/rag_api/mcp_test）
+eval/output/
+tests/
+monitoring/
+scripts/
+*.log

@@ -24,12 +24,29 @@ def _safe_exists(path: Path) -> bool:
         return False
 
 
+def _safe_has_entries(path: Path) -> bool:
+    """目录存在且非空（权限错误/空目录都按不可用处理）。"""
+    if not _safe_exists(path):
+        return False
+    try:
+        next(path.iterdir())
+        return True
+    except (OSError, StopIteration):
+        return False
+
+
 def _resolve_hf_home() -> str:
     if os.environ.get("HF_HOME"):
         return os.environ["HF_HOME"]
-    container_default = Path("/root/.cache/huggingface")
-    if _safe_exists(container_default):
-        return str(container_default)
+    # MCP stdio 子进程默认只继承安全环境变量，HF_HOME 可能丢失；按用户 HOME / 容器默认挂载点探测。
+    # 非 root 镜像 HOME=/home/app（docker-compose 把 hf_cache 挂到 /home/app/.cache/huggingface）。
+    for candidate in (
+        Path.home() / ".cache" / "huggingface",
+        Path("/home/app/.cache/huggingface"),
+        Path("/root/.cache/huggingface"),
+    ):
+        if _safe_has_entries(candidate):
+            return str(candidate)
     return str(Path(__file__).resolve().parent.parent / "hf_cache")
 
 _HF_HOME = _resolve_hf_home()

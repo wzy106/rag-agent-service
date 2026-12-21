@@ -4,7 +4,7 @@ services:
     image: mysql:8
     container_name: agent-mysql
     ports:
-      - "127.0.0.1:3306:3306"
+      - "127.0.0.1:${MYSQL_HOST_PORT:-3306}:3306"
     environment:
       # 与宿主机 .env 的 MYSQL_PASSWORD 保持一致，避免改了密码后 API 连不上
       MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-root123}
@@ -24,7 +24,7 @@ services:
     image: redis:7
     container_name: agent-redis
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -36,11 +36,16 @@ services:
 
   # Agent API 服务
   agent-api:
-    build: .
+    build:
+      context: .
+      # 可选构建镜像源（仅本地/国内网络需要；默认走官方/阿里云配置）
+      args:
+        APT_MIRROR: ${DOCKER_APT_MIRROR:-http://deb.debian.org}
+        PIP_INDEX_URL: ${DOCKER_PIP_INDEX:-https://mirrors.aliyun.com/pypi/simple/}
     image: rag-agent:smoke
     container_name: agent-api
     ports:
-      - "8000:8000"
+      - "${API_HOST_PORT:-8000}:8000"
     env_file:
       - .env
     environment:
