@@ -35,16 +35,26 @@ def _safe_has_entries(path: Path) -> bool:
         return False
 
 
+def _hf_home_candidates() -> list[Path]:
+    """候选缓存目录（按优先级）。
+
+    容器（非 root 镜像 HOME=/home/app，compose 把 hf_cache 挂到 /home/app/.cache/huggingface）
+    与本地开发（仓库 hf_cache/ 同时有 embedding + reranker）都要命中完整缓存；
+    MCP stdio 子进程默认只继承安全环境变量，HF_HOME 可能丢失，因此这里显式探测路径。
+    用户 HOME 缓存放仓库缓存之后：本地 ~/.cache/huggingface 可能只有部分模型。
+    """
+    return [
+        Path("/home/app/.cache/huggingface"),
+        Path(__file__).resolve().parent.parent / "hf_cache",
+        Path.home() / ".cache" / "huggingface",
+        Path("/root/.cache/huggingface"),
+    ]
+
+
 def _resolve_hf_home() -> str:
     if os.environ.get("HF_HOME"):
         return os.environ["HF_HOME"]
-    # MCP stdio 子进程默认只继承安全环境变量，HF_HOME 可能丢失；按用户 HOME / 容器默认挂载点探测。
-    # 非 root 镜像 HOME=/home/app（docker-compose 把 hf_cache 挂到 /home/app/.cache/huggingface）。
-    for candidate in (
-        Path.home() / ".cache" / "huggingface",
-        Path("/home/app/.cache/huggingface"),
-        Path("/root/.cache/huggingface"),
-    ):
+    for candidate in _hf_home_candidates():
         if _safe_has_entries(candidate):
             return str(candidate)
     return str(Path(__file__).resolve().parent.parent / "hf_cache")
@@ -80,8 +90,11 @@ RERANKER_MODEL = "BAAI/bge-reranker-base"
 # 服务端和评估脚本共用同一份配置，保证"评估跑的就是部署的代码"。
 
 # 粗排召回候选数：Rerank 耗时与候选数近似线性，候选越少越快，但会伤召回率。
-# 实测（249 条测试集）：k=20 时 Rerank 召回 57.0%；k=10 时掉到 53.8%，且 Rerank 增益
-# 从 +4.4 塌缩到 +1.2。故默认保留 20；追求极致延迟可调小（代价是召回）。
+# 2026-12-21 扫描（eval/retrieval_param_sweep.py，267 v3 + 40 手工留出集 + 45 负样本）：
+# k=20 候选召回 77.9% / chunk any 65.5% / hard FPR 10%；
+# k=30 候选召回 83.5% / chunk any 67.8%（+2.2pp，p=0.064 不显著、留出集 97.5% 无变化），
+#   rerank 延迟约 1.6×，weight 0.7/0.3 仍最优；k=40 无额外 chunk 收益、hard FPR 15%、约 2× 延迟。
+# 故默认保留 20（质量优先可设 RAG_RECALL_K=30，需重做阈值标定）；k=10 候选仅 68.9%。
 RECALL_K = int(os.getenv("RAG_RECALL_K", "20"))
 # Reranker 输入截断长度（token），越大越准也越慢。
 # 基准（eval/benchmark_rerank.py，2026-12-16）：当前候选文本长度未触及 256/384/512，
