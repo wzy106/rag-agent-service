@@ -3,8 +3,8 @@
 > 记录项目开发过程中遇到的问题、分析过程和解决方案。
 > 每个故事按"问题 → 分析 → 方案 → 收获"结构。
 > **文档定位**：踩坑故事库 + 面试主线话术（回答"你是怎么一步步改好的"）。
-> 配套：`PROJECT_NOTES.md`（全景手册/当前口径）、`P0_OPTIMIZATION_NOTES.md`（P0–P7 工程迭代日志，最新事实依据）、`INTERVIEW_DRILL.md`（闭卷自测）。
-> 最后更新：2026-12-20（对齐 P0–P9.2；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路 + 独立 judge + 引用语义核验）。
+> 配套：`PROJECT_NOTES.md`（全景手册/当前口径）、`P0_OPTIMIZATION_NOTES.md`（P0–P9 工程迭代日志，最新事实依据）、`INTERVIEW_DRILL.md`（闭卷自测）。
+> 最后更新：2026-12-21（对齐 P0–P9.3 + Docker/MySQL/Redis 全栈实测；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路×3 seed + 三 judge + 40 条手工留出集 + 引用语义核验）。
 
 ## 2026-12-18 最新状态（先看这里）
 
@@ -17,7 +17,7 @@
 3. **两级门控**：第一级距离 0.96：easy FPR 4.0%、hard FPR **95.0%**（拦不住近域负样本）；第二级 reranker 分数 0.45：正样本接受 90.3%，easy FPR 0.0%、hard FPR **10.0%**、combined 4.4%。阈值是检索层接受率，不是"幻觉率"。
 4. **端到端（80 正 + 20 负，v2 新口径）**：63 作答 / 17 拒答（12 空检索）；faithfulness **98.4%**（62/63，CI 91.5~99.7%）、relevance **96.8%**（61/63）、负样本拒答 100%（20/20，19/20 空检索）；2×2：42 hit+faithful / 1 hit+unfaithful / 20 miss+faithful。旧 v1（`deepseek-chat` 回答+judge）60/20、100% 是历史上界，不再混用。
 5. **多轮改写（40 条，v2 新口径）**：raw 37.5% → 改写 85.0%（chunk any，配对 +47.5%，p<0.001）；与 v1 一致。
-6. **Agent 全链路评估（v2，60 条，新模型+澄清 prompt+工具护栏）**：seed42 正样本 tool/answered 100%、hit 70%、faithful 90%、relevant 100%；easy/hard 拒答正确 100%（hard empty 65%）；多轮 rewrite/tool/answered/faithful/relevant 100%、hit 80%；errors 0、占位引用 0；seed7 对照 hit 65%、多轮 hit 90%/answered 90%/faithful 88.9%。v2 `--sufficiency` 无增益（护栏触发 1 次并成功用 tools=[] 收束作答）、`--no-rewrite` 多轮 hit 80→70%/answered 100→90%；独立 judge 一致率 context/relevant/refusal_appropriate/refused 100%、faithful 96.7%；引用语义 84/86=97.7%。详见故事 51–52。
+6. **Agent 全链路评估（v2，60 条×3 seed，新模型+澄清 prompt+工具护栏）**：seed42/7/13 正样本 tool 均 100%、hit **70% / 65% / 55%**、faithful 90% / 90% / 93.8%、relevant 均 100%、answered 100% / 100% / 80%（seed13 2 次护栏收束）；easy/hard 拒答正确均 100%（hard empty 65% / 65% / 55%）；多轮 hit 80% / 90% / 90%、faithful 100% / 88.9% / 88.9%；errors/占位引用均 0。v2 `--sufficiency` 无增益（护栏触发 1 次并成功用 tools=[] 收束作答）、`--no-rewrite` 多轮 hit 80→70%/answered 100→90%；三模型家族 judge 两两一致率 faithful 96.7% / 98.3% / 95.0%、context/refusal_appropriate/refused 100%；引用语义 84/86=97.7%；手工留出集扩到 40 条（Rerank+门控 97.5%）；综合报告 `eval/output/agent_eval_v2_report.json`。详见故事 51–53。
 7. **Reranker 基准**：torch 14 线程/512 = 1.447s/query；ONNX FP32 0.80x、INT8 0.98x 且分数漂移 → 保持 torch 默认；现有 0.45 门槛标定继续有效。
 
 **P0–P7 与清理新增了什么**（细节见 `P0_OPTIMIZATION_NOTES.md`，精炼故事见本文"P0–P7 补编"故事 36–47）
@@ -32,7 +32,7 @@
 - **P6 硬化 + 可观测性**：pydantic-settings；CORS 白名单；非 root uid 10001 + HEALTHCHECK + DB/Redis 绑 127.0.0.1；requirements.lock（CPU torch）；JSON 日志 + `/metrics`；反馈 bad case 导出。
 - **P7 观测闭环 + 门禁**：`prometheus_client` + 多进程聚合；Prometheus 告警/Grafana 仪表盘/Jaeger overlay；可选 OTel（默认关，`X-Trace-ID`）；CI mypy；Docker Smoke 脚本 + 手动 workflow。
 - **仓库清理**：删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 只留生产 `mcp_rag_server.py`；`docs/` 语料冻结不动。
-- **当前门禁**：165 单元 + 4 集成 = 169；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 待真实 Docker daemon 验证。
+- **当前门禁**：168 单元 + 4 集成 = 172；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 本地全栈已于 2026-12-21 实测通过（镜像/三容器 healthy/真实对话+SSE+MySQL/Redis/checkpointer/重启持久化，见故事 54），GitHub 托管 runner 上的手动 workflow 未实跑。
 
 **历史故事 → 当前状态对照**（防止被旧数字误导）
 
@@ -45,8 +45,8 @@
 | 故事 13 / 16 / 17 记忆 | AsyncSqliteSaver + MySQL 展示层 | 另加 `SummarizationMiddleware`（20 触发 / 保留 10）+ 租户命名空间 |
 | 故事 32 安全 | 多 key 租户隔离 + thread_id 必填 | 另加生产 fail-closed key、输入边界、pydantic-settings、CORS 白名单 |
 | 故事 34 限流 | 同步 `incr + expire` | P0 改 `redis.asyncio` + Lua 原子脚本（防永久无 TTL），429 Retry-After |
-| 故事 35 测试/CI | 23 个用例、无 lint | 121 单元 + 4 集成；ruff + mypy + CI；Docker Smoke 脚本/workflow |
-| 故事 28/33 Docker | 2.42GB、volume 开发 | 非 root uid 10001 + HEALTHCHECK + DB/Redis 127.0.0.1 + requirements.lock + monitoring overlay |
+| 故事 35 测试/CI | 23 个用例、无 lint | 168 单元 + 4 集成；ruff + mypy + CI；Docker Smoke 本地全栈已实测 |
+| 故事 28/33 Docker | 2.42GB、volume 开发 | 非 root uid 10001 + HEALTHCHECK + DB/Redis 127.0.0.1 + requirements.lock + monitoring overlay；2026-12-21 全栈实测（镜像 2.49GB / CONTENT 533MB） |
 
 ## 快速索引
 
@@ -187,7 +187,7 @@
 > ② **安全线**：我先加了 API Key 鉴权，但后来意识到那**只做了认证、没做授权**——`/history` 没鉴权加上 `thread_id` 有默认值，等于任何人能读别人的会话（IDOR）。修的时候才明白，根因是系统里没有'身份'概念；后来 P0/P6 又补了生产默认 key fail-closed、输入边界、CORS 白名单和容器非 root。
 > ③ **性能与可靠性线**：旧文档写着'单次请求 2~3 秒'，但我没测过；真去计时发现**每次 MCP 工具调用要 35~44 秒**——根因是每次调用重开子进程重载模型。改常驻 session 后降到 7 秒，再加断线自动重建、精确 query LRU 缓存、并发上限和启动预热；Reranker 也做了基准，ONNX/INT8 反而更慢/分数漂移，所以保留 torch 默认。
 > ④ **产品与工程线**：把假流式修成真流式并升级 SSE 具名事件（token/tool/citations/error/done），加引用校验、反馈闭环、演示页；把同步 Redis/MySQL 换成异步 + Lua 原子限流 + aiomysql 池；再补 JSON 日志、Prometheus/Grafana/Jaeger 可观测性、mypy/Docker Smoke 门禁和仓库清理。
-> **共同点**：都不是'我加了个功能'，而是**'我发现原来那样是错的，然后有证据地改对了'**；数字以 `eval/output/*.json` 为准，阻塞（DeepSeek 402、Docker daemon 未启动）也诚实写在 README 里。"
+> **共同点**：都不是'我加了个功能'，而是**'我发现原来那样是错的，然后有证据地改对了'**；数字以 `eval/output/*.json` 为准，阻塞（曾出现的 DeepSeek 402、Docker daemon 未启动，现均已解除）也诚实写在 README 里。"
 
 ---
 
@@ -2699,7 +2699,7 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
   - JSON 日志 `rag_core/logging_utils.py`；`/metrics` 用 `prometheus_client`（动态 Counter/Histogram、低基数标签、`PROMETHEUS_MULTIPROC_DIR` MultiProcessCollector）；可选 OTel `rag_core/tracing.py`（默认关、`X-Trace-ID`、日志 `trace_id`）；`monitoring/`（Prometheus/Grafana/Jaeger）+ overlay；9 条告警；
   - 门禁：ruff + mypy（8 个核心模块，渐进式）+ 121 单元/4 集成 + CI；`scripts/docker_smoke.py` + 手动 workflow；`export_feedback_badcases.py`；
   - 清理：删除 `first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md` 与 `mcp_test/` 非生产脚本，同步清 `.dockerignore`/`pyproject.toml`；`docs/` 语料冻结不改（改 docs 必须重建索引并重跑评估）。
-- **当前验证/边界**：`ruff`、`mypy`、`pytest -m "not integration"`（121 passed, 4 deselected）通过；`docker compose config -q` base + monitoring 通过；**本机 Docker daemon 未启动**，实际镜像 build/非 root 运行/HEALTHCHECK/全栈抓取需在有 daemon 环境用 `scripts/docker_smoke.py` 或 workflow 验证；MCP 子进程指标/trace 未接入；`/metrics` `/demo` 生产需隔离；Grafana 默认密码需改。
+- **当前验证/边界**：`ruff`、`mypy`、`pytest -m "not integration"`（121 passed, 4 deselected）通过；`docker compose config -q` base + monitoring 通过；**本机 Docker daemon 未启动**，实际镜像 build/非 root 运行/HEALTHCHECK/全栈抓取需在有 daemon 环境用 `scripts/docker_smoke.py` 或 workflow 验证（历史；Docker 全栈已于 2026-12-21 实测通过，见故事 54）；MCP 子进程指标/trace 未接入；`/metrics` `/demo` 生产需隔离；Grafana 默认密码需改。
 - **收获**：配置即模型（启动期校验/安全策略）；可观测性要 logs/metrics/traces 配套 + 告警/仪表盘闭环；多进程指标有启动约束；类型门禁渐进扩展；**仓库也是作品集**，死代码删掉而不是靠 exclude 藏起来；当文档是 RAG 语料时，根笔记与 `docs/` 语料必须分离。
 
 ### 故事 48：可观测性与安全的边角（P8）
@@ -2770,6 +2770,41 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 - **再优化（护栏收束）**：固定 `LOOP_GUARD_TEXT` 虽止住递归，但旧 v2 pos-18 被 judge 判 relevant=False（用户只收到重试提示）。改为越限后用 `tools=[]` + HumanMessage 收束指令在同节点再调一次模型，只基于已检索资料回答/拒答；异常/空/仍 tool_calls 才回退固定文本；指标 `guard_answered_total`/`guard_fallback_total`。单测覆盖恢复与回退。这也是 v2 `--sufficiency` 触发时无回退文本的原因。
 - **收获**：**middleware 钩子在 LangGraph 里会变成图节点，`recursion_limit` 不是“模型调用次数”而是节点步数**；改 middleware 前先 `get_graph().nodes` + 脚本模型量步数；能改写响应就不新增钩子节点（`wrap_model_call`）；护栏、预算和启动校验要一起改，否则默认配置会误伤正常 2 轮检索。
 
+### 故事 53：评估可信度的三块补丁——多 seed / 三 judge 家族 / 40 条手工留出集（P9.3）
+
+- **问题**：v2 只有单 seed（42）+ 单独立 judge（gpt-6-luna）+ 12 条手工留出集；不知道 seed 方差多大，judge 与自评同属一个网关，留出集 n=12 CI 太宽。
+- **方案**：
+  - 补 seed13 基线（`agent_eval_v2_seed13_summary.json`）；
+  - `eval/rejudge_agent_eval.py` 加第三个 judge 家族 `claude-haiku-5-5`，`eval/agent_eval_report.py` 计算三 judge 两两一致率并汇总基线/3 seed/消融/引用核验 → `agent_eval_v2_report.json`；三 judge 分歧 4 条人工复核落盘 `agent_eval_v2_manual_spotcheck.json`；
+  - 手工留出集扩到 40 条（`eval/holdout_manual_v2.json`，保留 v1 12 条）；
+  - 测试补 3 个（报告提取/两两一致率、HF_HOME 探测），单元测试 165→168。
+- **结果**：
+  - 3 seed：正样本 hit **70% / 65% / 55%**、faithful 90% / 90% / 93.8%、relevant 均 100%、answered 100% / 100% / 80%（seed13 2 次护栏收束）；easy/hard 拒答正确均 100%；多轮 hit 80% / 90% / 90%、faithful 100% / 88.9% / 88.9%；errors/占位引用 0；
+  - 三 judge 两两一致率 faithful 96.7% / 98.3% / 95.0%，relevant 98.3~100%，context/refusal_appropriate/refused 100%；Claude 最严（answerable faithful 85% / relevant 95%），自评 deepseek 最松（100% / 100%）；人工复核：pos-7（1/MRR 反推名次）、pos-17（自行推导四象限）自评偏松，pos-4 Claude 判 relevant=False 过严，pos-15 borderline；
+  - 40 条手工留出集：Rerank+门控 source strict/chunk any **97.5%（39/40，CI 87.1~99.6%）**；混合检索 95.0% / 92.5%、普通相似度 95.0% / 92.5%、MMR 85.0% / 80.0%、随机基线 4.7% / 1.6%；
+  - 引用语义核验 84/86=97.7% 正式纳入综合报告。
+- **收获**：n=60（各组 10~20）下 seed 间 hit 波动 15pp、answered 20pp，**单次单 seed 不可过度解读，应按范围报告**；多 judge 一致率高不等于真值，**分歧样本人工复核才是校准信号**（自评最宽松）；手工留出集能扩但只测检索、CI 仍宽、仍是同 docs 语料；**综合报告脚本避免手抄数字**，改评估后一条命令重生成。
+
+### 故事 54：Docker/MySQL/Redis 真实全栈联调——从 `compose config -q` 到真实对话落库
+
+- **问题**：此前只验证过 `docker compose config -q`（本机 Docker daemon 未启动）；没有实测过镜像自包含、运行态 uid、探针、真实 LLM+MCP 全链路、MySQL/Redis 副作用与 checkpointer 重启持久化。
+- **分析与踩坑**：
+  - Windows 上 Docker Desktop daemon 不随终端自动启动（`dockerDesktopLinuxEngine` 管道不存在）；PowerShell `Start-Process "Docker Desktop.exe"` 后约 12s 引擎就绪；
+  - 默认 Dockerfile APT 源 `deb.debian.org` 在国内网络下载 `build-essential` 超过 10 分钟仍未完成（单包几十 KB/s）；Docker 构建缓存 key 包含构建参数，换 `APT_MIRROR=https://mirrors.tuna.tsinghua.edu.cn` + `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple` 后命中之前成功构建的缓存层，导出约 1.3s；
+  - 非 root 镜像 `HOME=/home/app`，且 MCP 是 stdio 子进程、默认只继承安全环境变量（`HF_HOME` 可能丢失）；原 `_resolve_hf_home` 只查 `/root/.cache/huggingface` 且只判断 `exists`，**空的挂载目录会被误判为可用缓存** → 改为 `_safe_has_entries`（存在且非空）+ 依次探测 `Path.home()/.cache/huggingface`、`/home/app/.cache/huggingface`、`/root/.cache/huggingface`，最后回落仓库 `hf_cache`；
+  - `.dockerignore` 排除 `hf_cache/`、`data/`、`eval/output/`、`tests/`、`monitoring/`、`scripts/`、`*.log`，同时用 `!docs/**/*.md` 保证语料进入镜像（镜像内确认 `/app/docs` 有 5 个子目录）；
+  - compose 端口支持 `MYSQL_HOST_PORT` / `REDIS_HOST_PORT` / `API_HOST_PORT` 覆盖；`scripts/docker_smoke.py` 增加 `--chat-smoke`（真实 `/chat`、`/chat/stream` 校验 `text/event-stream` + `token`/`done` + 无 `error`、`/feedback`、`/history` ≥4 条、`/metrics` 指标）、`--apt-mirror/--pip-index`、端口参数。
+- **实测结果（2026-12-21，Docker Desktop 29.5.3 Linux engine）**：
+  - 镜像 `rag-agent:smoke`：构建成功，`id` = `uid=10001(app)`，HEALTHCHECK 配置存在，DISK USAGE 2.49 GB / CONTENT 533 MB；
+  - compose 三容器 `agent-mysql` / `agent-redis` / `agent-api` 全部 healthy；运行中 `id -u`=10001；
+  - `/readyz` = `{"status":"ready","checks":{"agent":true,"mysql":true,"redis":true}}`，`/healthz` `/metrics` `/demo` 200；
+  - `/chat`（MMR 是什么？）200，冷启动 14.1s（含首次 reranker 加载）；`/chat/stream` 同 thread 第二轮 SSE `token`+`done`、无 `error`，4.61s，日志可见 query rewrite；`/feedback` ok；
+  - MySQL `conversations` 该 thread 4 条（2 轮）+ `feedback` 1 条；Redis 出现 `rate:<principal16>` 限流 key；`data/checkpoints.db` 出现 `ddd26fba85a3c49a:docker-smoke`（14 条 checkpoint 行）；
+  - `docker compose restart agent-api` 后仍 healthy、`/history` 仍 4 条；`/metrics` 有 json/stream/feedback 计数；`docker compose down` 清理干净；
+  - 收尾门禁：ruff 通过、mypy 15 模块、pytest **168 单元 + 4 集成 = 172**。
+- **边界**：监控 overlay 只验证 `compose config -q` 未起容器；GitHub 托管 runner 的手动 `Docker Smoke` workflow 未实跑；冷启动耗时含模型首次加载。
+- **收获**：**`config -q` 通过 ≠ 跑通**，全栈冒烟要验证副作用（MySQL 行、Redis key、checkpoint 文件、重启恢复）和协议事件而不只是 HTTP 200；Docker 构建缓存随 `ARG` 取值变化，镜像源要做成可选 build arg；非 root 容器的 `HOME`/`HF_HOME` 与 stdio 子进程环境变量继承要显式兜底；缓存探测要校验非空目录；**把全链路验证脚本化（`--chat-smoke`）才能在 README 里诚实写"已实测"**。
+
 ---
 
 ## 总结
@@ -2824,5 +2859,7 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **第三方网关适配** | **OpenCode Go 是 OpenAI 兼容但要求自定义 UA + x-opencode-session；httpx event hook + ContextVar 按租户线程注入；openai 3.19 用 httpx2 客户端** |
 | **环境变量优先级 / reasoning 模型** | **系统环境变量会覆盖 `.env`，新提供方用独立 `OPENCODE_API_KEY` 优先；reasoning 模型会给辅助 prompt 生成 reasoning_content 吃光 max_tokens，需按网关关闭 reasoning** |
 | **工具循环护栏与步数预算** | **middleware 钩子=图节点，会挤占 recursion_limit；用 wrap_model_call 不新增节点；护栏轮次、recursion_limit=12、Settings 4×轮次+4≤limit 校验与 API GraphRecursion 降级配套** |
+| **评估可信度三补丁** | **多 seed 报告范围（hit 55~70%、answered 80~100%）；多 judge 家族一致率高≠真值，分歧靠人工复核；手工留出集扩到 40 条仍只测检索；用报告脚本汇总防手抄数字** |
+| **Docker 全栈实测** | **`config -q` 通过≠跑通：要验证 uid/HEALTHCHECK/探针/MySQL 行/Redis key/checkpointer/重启；构建缓存随 ARG 取值变化；非 root HOME 与 stdio 子进程 HF_HOME 要兜底；空目录不等于可用缓存** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**

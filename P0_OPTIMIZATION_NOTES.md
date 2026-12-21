@@ -6,13 +6,14 @@
 > P6 配置/部署安全硬化 + 可观测性 + 引用校验与反馈回流、
 > P7 可观测性闭环（Prometheus/Grafana/Jaeger + OTel）+ 工程门禁（mypy + Docker Smoke）、
 > P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）、
-> P9 全量 Agent 评估与评估可信度（60 条基线+消融、独立 judge 对照、引用语义核验、手工留出集、人工抽检、反馈并入脚本）。
+> P9 全量 Agent 评估与评估可信度（60 条基线+消融、独立 judge 对照、引用语义核验、手工留出集、人工抽检、反馈并入脚本）；
+> P9.1–P9.3 工具轮次护栏、多 seed/三 judge/40 条手工留出集与综合报告；2026-12-21 完成真实 Docker/MySQL/Redis 全栈联调（第十八章）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 165 个、集成测试 4 个，共 169 个全部通过：
+> 全部完成后：单元测试 168 个、集成测试 4 个，共 172 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 165 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 165 deselected
+pytest -m "not integration" -q   # 168 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 168 deselected
 ruff check .                     # All checks passed!
 mypy                             # Success: no issues found in 15 source files
 ```
@@ -1904,6 +1905,7 @@ ruff check .                               # All checks passed!
      `docker compose -f ... config -q`（base + monitoring）、非 root 下 `import rag_api.api_agent` 检查。
    - 本地验证：`docker compose config -q` 两份配置通过；**本机 Docker Desktop daemon 未启动**，镜像实际构建/
      全栈启动未完成（日志提示 `dockerDesktopLinuxEngine` 管道不存在），需在有可用 Docker daemon 的环境执行。
+     （历史记录；2026-12-21 已在 Docker Desktop Linux engine 实测通过，见第十八章。）
 
 **知识点**：类型检查应按模块渐进迁移，先用 `files`/宽松选项建立门禁再扩大；mypy 命名空间包需要
 `explicit_package_bases`；`workflow_dispatch` 适合重成本镜像冒烟（避免每次 push 拉取数 GB 依赖）；
@@ -1962,8 +1964,7 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
 2. **MCP 独立 HTTP 服务**：与 API 拆分，补超时/重试/熔断，并把 MCP 侧检索/rerank 指标与 span 接入主监控。
 3. **Checkpointer 扩展与清理**：Postgres checkpointer 支持多 worker；过期 checkpoint/thread 清理。
-4. **工程门禁补全**：全量传递依赖哈希 lock；mypy 已扩到全部 15 个运行时模块（P8 / OpenCode Go 适配新增 `rag_core/llm.py`），脚本 / `eval/` / 测试仍待覆盖；Docker Smoke 全栈冒烟
-   在有 Docker daemon 的 CI runner 上跑通并作为发布前 gate。
+4. **工程门禁补全**：全量传递依赖哈希 lock；mypy 已扩到全部 15 个运行时模块（P8 / OpenCode Go 适配新增 `rag_core/llm.py`），脚本 / `eval/` / 测试仍待覆盖；Docker Smoke 本地全栈已于 2026-12-21 跑通（第十八章），仍待在 GitHub 托管 runner 上跑通并作为发布前 gate。
 5. **检索质量路线**：父子文档检索、chunk 参数；残余 hard 负样本的回答层充分性阈值/样本校准（当前 prompt 未完全标定）。
 6. **评估可信度**：独立 judge 模型对照、人工标注留出集、多轮评估集扩充（当前 40 条同模型生成）。
 7. **产品闭环**：反馈 JSONL 人工复核后自动并入评估集；引用语义核验（引用是否真的支撑结论）；前端 Playwright 冒烟。
@@ -2216,3 +2217,63 @@ python -m pytest -m integration -q    # 4 passed, 147 deselected
 - 评估产物：`e2e_v2*`、`multiturn_v2*`、`agent_eval_v2*`、`agent_eval_v2_seed7*`、`agent_eval_v2_sufficiency*`、`agent_eval_v2_norewrite*` 及对 v2 的 `self_judge`/`citations`；旧 v1 / `e2e_summary.json` / `multiturn_v1*` 保留历史
 - 测试：`tests/test_tool_guard.py`（11）、`tests/test_eval_rejudge.py`（5）、`tests/test_feedback_merge.py`（1）、`tests/test_observability.py`（+1 占位引用）、`tests/test_llm.py`（12）；单元测试 154→165
 - 验证：`ruff check .`、`mypy`（15 模块）、`pytest -m "not integration"`（165 passed）、`pytest -m integration`（4 passed）；本轮未改 `docs/` 语料/索引。
+
+---
+
+## 十八、P9.3 评估可信度补强 + Docker/MySQL/Redis 全栈联调实测（2026-12-21）
+
+**背景**：P9.2 之后补齐评估可信度（第三 judge 模型家族、seed13、40 条手工留出集、综合报告），并把此前唯一的外部阻塞——"本机 Docker daemon 未启动，镜像/全栈未实测"——真正跑通。
+
+### 18.1 P9.3：评估可信度补强
+
+- **多 seed 复核**：v2 60 条在 seed=42（基线）/ 7 / 13 上重跑（`agent_eval_v2_seed13_summary.json`）：正样本 retrieval_hit **70% / 65% / 55%**、faithful 90% / 90% / 93.8%（15/16）、relevant 均 100%、answered 100% / 100% / 80%（seed13 refused 20%，护栏触发 2 次收束调用）；easy/hard 拒答正确均 100%（hard empty 65% / 65% / 55%）；多轮 hit 80% / 90% / 90%、faithful 100% / 88.9% / 88.9%、relevant 均 100%；errors 与占位引用均 0。n=60（各组 10~20）下波动明显（hit 15pp、answered 20pp）→ 报告必须给 seed 范围，不能只报单次。
+- **三 judge 模型家族对照**（`eval/rejudge_agent_eval.py` 用 `claude-haiku-5-5` 重评 v2 60 条 → `agent_eval_v2_claude_judge_summary.json`）：两两一致率 gpt↔deepseek faithful 96.7%、gpt↔claude faithful 98.3% / relevant 98.3%、deepseek↔claude faithful 95.0% / relevant 98.3%；context_sufficient/refusal_appropriate 全配对 100%。Claude 最严格（answerable faithful 85% / relevant 95%），自评 deepseek 最宽松（100% / 100%），gpt-6-luna 居中（90% / 100%）。人工复核 4 条分歧（`agent_eval_v2_manual_spotcheck.json`）：pos-7（1/MRR 反推名次）与 pos-17（自行推导四象限）自评偏松、gpt/claude 判不忠实合理；pos-4 Claude 判 relevant=False 过严；pos-15 属 borderline 口径混合。三模型仍同属 OpenCode Go 网关/账号，非外部 API/人工标注。
+- **手工留出集扩展**：`eval/holdout_manual_v2.json` 从 12 条扩到 **40 条**（覆盖更多 docs 主题，仍手工编写、不与 v3 共享生成流程）：`eval/output/retrieval_holdout_v2.json` 显示 Rerank+门控 source strict / chunk any **97.5%（39/40，CI 87.1~99.6%）**；混合检索 95.0% / 92.5%、普通相似度 95.0% / 92.5%、MMR 85.0% / 80.0%、随机基线 4.7% / 1.6%。只评检索，n=40 的 CI 仍不窄且同 docs 语料。
+- **综合报告脚本**：`eval/agent_eval_report.py` 汇总基线、3 seed、v2 消融、三 judge 两两一致率与引用语义核验 → `eval/output/agent_eval_v2_report.json`（引用语义核验 84/86=97.7% 正式纳入常规报告）。
+- **测试**：`tests/test_eval_rejudge.py` 新增 `extract_run`/`pairwise_agreement` 测试（+1）；`tests/test_hf_home.py` 新增用户 HOME 缓存探测/空目录回退测试（+2）；单元测试 165→168。
+
+### 18.2 Docker/MySQL/Redis 全栈联调
+
+**问题**：
+1. Windows 本机 Docker Desktop daemon 未随终端启动（`dockerDesktopLinuxEngine` 管道不存在），此前只做过 `compose config -q`；
+2. 默认 Dockerfile APT 源 `deb.debian.org` 在国内网络下载 `build-essential` 超过 10 分钟仍未完成（600s 超时中止），且构建层缓存与 `ARG APT_MIRROR`/`PIP_INDEX_URL` 取值绑定，换源会重建 builder 层；
+3. 容器内 MCP 是 stdio 子进程，默认只继承安全环境变量，`HF_HOME` 可能丢失；非 root 镜像 `HOME=/home/app`，此前 `_resolve_hf_home` 只探测 `/root/.cache/huggingface`，且仅判断目录存在——空挂载目录会误判为可用缓存；
+4. 真实全栈需要覆盖的不只是探针：进程 uid、HEALTHCHECK、MySQL 写入、Redis 限流 key、checkpointer 卷持久化、真实 LLM + MCP 工具调用、SSE 协议与容器重启后的状态恢复。
+
+**改动**：
+- `Dockerfile`：builder 增加可选 `ARG APT_MIRROR=http://deb.debian.org`（非默认时 `sed` 替换 debian.sources）与 `ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/`；默认行为保持官方/阿里云源；
+- `docker-compose.yml` / `docker-compose.db.yml`：宿主机端口可覆盖（`MYSQL_HOST_PORT` / `REDIS_HOST_PORT` / `API_HOST_PORT`，默认 3306/6379/8000）；compose build args 读 `DOCKER_APT_MIRROR` / `DOCKER_PIP_INDEX`；`.env.example` 补注释说明；
+- `.dockerignore`：`!docs/**/*.md` 保留语料，排除 `hf_cache/`、`data/`、缓存目录、`eval/output/`、`tests/`、`monitoring/`、`scripts/`、`*.log`，缩小构建上下文；
+- `rag_core/search.py`：新增 `_safe_has_entries`（目录存在且非空）；`_resolve_hf_home` 在无 `HF_HOME` 时依次探测 `Path.home()/.cache/huggingface`、`/home/app/.cache/huggingface`、`/root/.cache/huggingface`（均要求非空），最后回落仓库 `hf_cache`；
+- `scripts/docker_smoke.py`：支持 `--http-port/--mysql-port/--redis-port`、`--apt-mirror/--pip-index`、`--chat-smoke`（需 `--api-key` 或环境变量 `API_KEY`，真实调用 `/chat`、`/chat/stream`（校验 `text/event-stream`、`token`+`done`、无 `error`）、`/feedback`、`/history` ≥4 条、`/metrics` 业务指标）；`--keep` 保留容器以便排查；
+- 测试：`tests/test_hf_home.py`（+2）、`tests/test_eval_rejudge.py`（+1）。
+
+**实测记录（2026-12-21，Docker Desktop 29.5.3 / Linux engine，20 CPU / 11.54 GiB）**：
+- 启动 Docker Desktop 后约 12s 引擎就绪；用清华 APT/PyPI 镜像参数构建 `rag-agent:smoke` 命中缓存（layer CACHED），导出镜像约 1.3s；镜像 `DISK USAGE 2.49 GB / CONTENT 533 MB`；镜像内 `id` = `uid=10001(app) gid=10001(app)`，`/app/docs` 以 5 个子目录打入镜像，HEALTHCHECK 配置存在；
+- `docker compose up -d --no-build mysql redis agent-api`：三容器 healthy；运行中 `docker exec agent-api id -u` = `10001`；
+- `/readyz` = `{"status":"ready","checks":{"agent":true,"mysql":true,"redis":true}}`；`/healthz`、`/metrics`、`/demo` 均 200；
+- `/chat`（"MMR 是什么？"，thread_id=`docker-smoke`）：200，首轮冷启动 14.1s（含 reranker 首次加载），回复 MMR 定义；`/chat/stream` 同 thread 第二轮：`text/event-stream`，出现 `event: token` 与 `event: done`、无 `event: error`，应用日志耗时 4.61s，query rewrite `'MMR 是什么？' → 'MMR（Maximal Marginal Relevance，最大边际相关性）是什么？'`；`/feedback` 200 `{"status":"ok"}`；
+- MySQL：`conversations`/`feedback` 表存在，thread `docker-smoke` 有 4 条消息（2 轮），`feedback` 有 1 条 `rating=up, comment=docker smoke`；Redis 在对话期间出现 `rate:<principal16>` 限流 key；
+- checkpointer：`data/checkpoints.db`（挂载到 `/app/data`）出现 thread key `ddd26fba85a3c49a:docker-smoke`（14 条 checkpoint 行）；`docker compose restart agent-api` 后重新 healthy、`/readyz` 仍 ready、`/history` 仍返回 4 条；
+- `/metrics`：`rag_chat_requests_total{channel="json"} 1`、`{channel="stream"} 1`、`rag_feedback_total{rating="up"} 1`；
+- 资源：`docker stats` agent-api ~1002 MiB（含 embedding/reranker 模型）、mysql ~456 MiB、redis ~9 MiB；`docker compose down` 后容器/网络清理干净，宿主机 `data/checkpoints.db` 保留；
+- 收尾门禁：`ruff check .` 通过、`mypy` 15 个文件通过、`pytest -m "not integration"` **168 passed, 4 deselected**、`pytest -m integration` **4 passed, 168 deselected**。
+
+**知识点**：Docker Desktop on Windows 需手动启动桌面进程（WSL2 引擎）；Docker 构建缓存的 key 包含构建参数，`ARG` 值变化会使对应 `RUN` 层缓存失效；`.dockerignore` 既要排除大目录，又不能误排运行所需语料（可用 `!docs/**/*.md` 反向保留）；开发期 volume 挂载会覆盖镜像内文件，但生产自包含镜像仍需 COPY 进镜像；非 root 容器的 `HOME`/`HF_HOME` 与 MCP stdio 子进程环境变量继承要显式兜底；模型缓存探测应校验目录非空而不是仅 `exists`；compose `container_name` + 端口变量覆盖便于多环境并行冒烟；checkpointer 挂宿主机目录才能跨 `down`/重启保留；全链路冒烟要同时断言进程身份、探针、数据库/缓存副作用与协议事件。
+
+**边界**：监控 overlay（Prometheus/Grafana/Jaeger）本次只验证 `compose config -q`，未实际启动三件套；`.github/workflows/docker-smoke.yml` 仅在本地脚本等价流程验证，尚未在 GitHub 托管 runner 上手动触发；MCP 子进程指标/trace 仍未汇入主进程；冷启动 14.1s 含首次 reranker 加载，热请求约 4.6s，与服务器算力/网络有关不宜直接当性能指标。
+
+### 18.3 本轮修改清单与验证
+
+- 新增/修改文件：`eval/agent_eval_report.py`、`eval/holdout_manual_v2.json`、`eval/output/{agent_eval_v2_report.json,agent_eval_v2_claude_judge.jsonl,agent_eval_v2_claude_judge_summary.json,agent_eval_v2_manual_spotcheck.json,agent_eval_v2_seed13.jsonl,agent_eval_v2_seed13_summary.json,retrieval_holdout_v2.json,retrieval_holdout_v2.jsonl}`、`Dockerfile`、`docker-compose.yml`、`docker-compose.db.yml`、`.dockerignore`、`.env.example`、`rag_core/search.py`、`scripts/docker_smoke.py`、`tests/test_hf_home.py`、`tests/test_eval_rejudge.py`
+- 文档：`README.md`、`PROJECT_NOTES.md`、`P0_OPTIMIZATION_NOTES.md`、`LESSONS_LEARNED.md`（`CLAUDE.md` / `INTERVIEW_DRILL.md` 本地同步，不入库）
+- 验证命令与结果：
+
+```bash
+ruff check .                              # All checks passed!
+mypy                                      # Success: no issues found in 15 source files
+python -m pytest -m "not integration" -q  # 168 passed, 4 deselected
+python -m pytest -m integration -q        # 4 passed, 168 deselected
+python scripts/docker_smoke.py --chat-smoke --keep   # 全栈通过（见 18.2 实测记录）
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q  # OK
+```
