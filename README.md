@@ -379,7 +379,7 @@ RATE_LIMIT_PER_MINUTE=20
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318/v1/traces` | OTLP HTTP 导出地址（monitoring overlay 指向 Jaeger） |
 | `METRICS_TOKEN` | — | 可选；设置后 `/metrics` 需要 `Authorization: Bearer <METRICS_TOKEN>`（Prometheus 抓取需同步配置鉴权） |
 | `PROMETHEUS_MULTIPROC_DIR` | — | 多 worker 指标聚合目录（需在启动 Python 前设置；单 worker 不需要） |
-| `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数（越大越准越慢） |
+| `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数；2026-12-21 扫描：30 使 chunk any +2.2pp（p=0.064）但 rerank 约 1.6×，默认保持 20 |
 | `RAG_FINAL_K` | `5` | 精排后返回条数（漏斗实验：3→5 使 chunk any +9.0pp） |
 | `RAG_MIN_RERANK_SCORE` | `0.45` | 可答性门控：reranker top-1 分数低于此值视为资料不足；`off` 关闭 |
 | `RAG_RERANK_MAX_LENGTH` | `512` | Reranker 输入截断长度（token） |
@@ -467,9 +467,10 @@ pytest                        # 全部
 | 单元（`test_observability.py`） | 指标注册表/Prometheus 文本渲染/线程安全、路由模板标签与 `<unmatched>` 聚合、未捕获异常 500 记录、`METRICS_TOKEN` 鉴权、JSON 结构化日志、`/metrics`、CORS 白名单、Settings 生产校验、引用校验、反馈导出 | 否 |
 | 单元（`test_llm.py`） | OpenCode Go 客户端适配：session id 规范化（非 ASCII/空格哈希）、自定义 `User-Agent` + `x-opencode-session` event hook、ChatOpenAI/AsyncOpenAI 构造、按租户线程设置并重置 session、`OPENCODE_API_KEY` 优先于旧 `DEEPSEEK_API_KEY`、`reasoning_effort` 仅对 OpenCode Go 生效 | 否 |
 | 单元（`test_eval_rejudge.py` / `test_feedback_merge.py`） | 独立 judge 重评一致性统计、三 judge 两两一致率与评估汇总报告提取、引用语义核验解析与汇总、复核反馈转换并并入评估集的校验（approved/金标/去重） | 否 |
+| 单元（`test_retrieval_param_sweep.py` / `test_hf_home.py`） | 检索参数扫描的候选重排/门控/阈值扫描纯函数；HF 缓存目录探测优先级（容器路径→仓库 `hf_cache`→用户 HOME→`/root`）与空目录回退 | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
-当前本地验证：**168 单元 + 4 集成 = 172 passed**（集成测试需本地模型与索引）。
+当前本地验证：**174 单元 + 4 集成 = 178 passed**（集成测试需本地模型与索引）。
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
 - **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（15 个运行时模块）、单元测试（集成测试需下载模型，CI 跳过）
 - **Docker Smoke**：`.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`）构建镜像、校验非 root uid 10001 / HEALTHCHECK / compose（含 monitoring）配置与非 root import；本地 `scripts/docker_smoke.py --chat-smoke` 已实测全栈（2026-12-21）
@@ -512,6 +513,24 @@ pytest                        # 全部
 - 候选 recall@20 = **77.9%**（208/267）；把 `final_k` 从 3 提到 5 是收益/成本最优的一跳（rerank 已给 20 个候选打分，多返回 2 条不增加推理成本，只增加约 2 个 chunk 的上下文）。
 - 107 条 miss 中只有 7 条与已命中 chunk 同节相邻 → 邻居/父文档扩展收益上限低，本轮未采用；51/107 的金标其实已在 Top-20 候选里，被精排截断。
 
+### 检索参数扫描（2026-12-21：recall_k × 混合权重 × 门控阈值）
+
+`eval/retrieval_param_sweep.py` 对候选层（267 条 v3 + 40 条手工留出集 + 45 条负样本）与精排层做参数矩阵；精排复用 `rerank_experiment_v3.json` 已有分数、仅多 worker 补算新增 `(query, chunk)` 对。结果在 `eval/output/retrieval_param_sweep_v3.json`，延迟复测在 `eval/output/retrieval_param_latency_v3.json`：
+
+| 配置 | recall_k | 权重 | 候选召回 | chunk any | source strict | 无门控 chunk any | 正样本接受@0.45 | easy FPR | hard FPR |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| `r20_w70/30`（当前默认） | 20 | 0.7/0.3 | 77.9% | **65.5%** | 74.5% | 68.9% | 90.3% | 0.0% | 10.0% |
+| `r30_w70/30` | 30 | 0.7/0.3 | 83.5% | 67.8% | 76.8% | 70.8% | 91.0% | 0.0% | 10.0% |
+| `r40_w70/30` | 40 | 0.7/0.3 | 86.9% | 67.8% | 77.5% | 71.2% | 91.8% | 0.0% | 15.0% |
+| `r20_w80/20` | 20 | 0.8/0.2 | 77.9% | 65.9% | 74.9% | 69.3% | 90.6% | 0.0% | 10.0% |
+| `r20_w60/40` | 20 | 0.6/0.4 | 76.4% | 62.9% | 74.2% | 66.3% | 90.3% | 0.0% | 10.0% |
+| `r20_w50/50` | 20 | 0.5/0.5 | 76.8% | 64.4% | 76.8% | 67.0% | 90.6% | 0.0% | 10.0% |
+
+- **`recall_k=30`**：候选召回 +5.6pp，chunk any +2.2pp（+6 条，配对 bootstrap 95% CI 0.0%~+4.5%，p=0.064，未达显著），source strict +2.2pp；留出集 40 条仍是 39/40=97.5%（无退化也无提升）；rerank 延迟约 **1.6×**（同 query 交替复测：k=20 7.17s、k=30 11.63s、k=40 14.62s；绝对耗时受当前主机状态影响，相对倍率同轮可比）。
+- **`recall_k=40`**：候选召回继续 +3.4pp，但 v3 chunk any 仍 67.8%（多出的候选不再转化为 top-5 命中），source strict 77.5%；0.45 下 hard FPR 升到 **15.0%（3/20）**，延迟约 2.0× → 不划算。
+- **权重**：0.7/0.3 的 chunk any 最高；0.8/0.2 只 +0.4pp（噪声）；0.6/0.4 显著变差（-2.6pp，p<0.001）；0.5/0.5 以 chunk any -1.1pp 换 source strict +2.2pp（粒度 trade-off，不采用）。
+- **结论**：保持默认 `RAG_RECALL_K=20`、权重 0.7/0.3、门控 0.45；追求质量可设 `RAG_RECALL_K=30`（若切换需重新做阈值标定：目标规则点从 0.46 移到 0.54；0.45 下 hard FPR 仍为 10%）。`recall_k=10` 候选召回仅 68.9%，不建议再降。父子文档 / chunk size 实验尚未做。
+
 > **可复现**：
 > ```bash
 > python eval/eval_retrieval.py \
@@ -524,6 +543,14 @@ pytest                        # 全部
 > python eval/analyze_rerank.py \
 >   --experiment eval/output/rerank_experiment_v3.json \
 >   --threshold 0.45 --output eval/output/rerank_analysis_v3.json
+>
+> # 检索参数扫描（复用 rerank 分数缓存；可加 --skip-rerank 只跑候选层）
+> python eval/retrieval_param_sweep.py --workers 4 \
+>   --score-cache eval/output/retrieval_param_scores_v3.json \
+>   --output eval/output/retrieval_param_sweep_v3.json
+> python eval/retrieval_param_sweep.py --latency-only \
+>   --configs r20_w70/30,r30_w70/30,r40_w70/30 --latency-sample 6 \
+>   --output eval/output/retrieval_param_latency_v3.json
 > ```
 
 ### 端到端评估（80 正 + 20 负）
@@ -853,6 +880,7 @@ python eval/analyze_rerank.py \
 - 语料是项目自述（98 篇笔记/面试题/踩坑故事），测试集也由这些 chunk 生成；v3 的 evidence chunk + 多金标只能修正“同一答案在别的文档”，不能消除“自己考自己”的外部效度问题。
 - source 级和 chunk 级要同时报告：source 任意块命中会高估，单金标会低估；两者都不能单独代表真实能力。
 - 阈值是检索层接受率，不是端到端幻觉率：一级距离阈值（0.96）实测 easy FPR 4%、hard FPR 95%；叠加二级 reranker 分数门控（0.45）后 combined FPR 4.4%、hard FPR 10%，但正样本接受率降到 90.3%，且仍有 2 条 hard 负样本漏网。
+- 检索参数扫描（2026-12-21）显示 `recall_k` 20→30 仅 +2.2pp chunk any（p=0.064，未显著、留出集无变化）且 rerank 约 1.6× 延迟；`recall_k=40` 无额外 chunk 收益、hard FPR 升到 15%、约 2× 延迟；权重调整无正收益 → 默认保持 20 / 0.7/0.3 / 0.45。检索上限仍是 chunk any 65.5%；父子文档、chunk 大小/overlap、query 侧 embedding 前缀尚未实验。
 - 两级门控只 gate 检索，不 gate 生成：返回空时工具说“没有找到”，Agent 仍可能靠先验继续生成；真正拒答需要 graph 分支或回答层充分性检查。
 - 第一级距离阈值只看向量 top-1，且在 BM25/RRF 之前判断；关键词强相关但向量距离大的 query 会被提前拒绝。
 - 可答性阈值是在 267 正 + 45 负的同分布测试集上标定的（负样本量小）；换语料/换 reranker 需要重新标定。

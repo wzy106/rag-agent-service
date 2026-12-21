@@ -7,13 +7,13 @@
 > P7 可观测性闭环（Prometheus/Grafana/Jaeger + OTel）+ 工程门禁（mypy + Docker Smoke）、
 > P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）、
 > P9 全量 Agent 评估与评估可信度（60 条基线+消融、独立 judge 对照、引用语义核验、手工留出集、人工抽检、反馈并入脚本）；
-> P9.1–P9.3 工具轮次护栏、多 seed/三 judge/40 条手工留出集与综合报告；2026-12-21 完成真实 Docker/MySQL/Redis 全栈联调（第十八章）。
+> P9.1–P9.3 工具轮次护栏、多 seed/三 judge/40 条手工留出集与综合报告；2026-12-21 完成真实 Docker/MySQL/Redis 全栈联调（第十八章）与检索参数扫描（第十九章）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 168 个、集成测试 4 个，共 172 个全部通过：
+> 全部完成后：单元测试 174 个、集成测试 4 个，共 178 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 168 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 168 deselected
+pytest -m "not integration" -q   # 174 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 174 deselected
 ruff check .                     # All checks passed!
 mypy                             # Success: no issues found in 15 source files
 ```
@@ -2244,7 +2244,7 @@ python -m pytest -m integration -q    # 4 passed, 147 deselected
 - `Dockerfile`：builder 增加可选 `ARG APT_MIRROR=http://deb.debian.org`（非默认时 `sed` 替换 debian.sources）与 `ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/`；默认行为保持官方/阿里云源；
 - `docker-compose.yml` / `docker-compose.db.yml`：宿主机端口可覆盖（`MYSQL_HOST_PORT` / `REDIS_HOST_PORT` / `API_HOST_PORT`，默认 3306/6379/8000）；compose build args 读 `DOCKER_APT_MIRROR` / `DOCKER_PIP_INDEX`；`.env.example` 补注释说明；
 - `.dockerignore`：`!docs/**/*.md` 保留语料，排除 `hf_cache/`、`data/`、缓存目录、`eval/output/`、`tests/`、`monitoring/`、`scripts/`、`*.log`，缩小构建上下文；
-- `rag_core/search.py`：新增 `_safe_has_entries`（目录存在且非空）；`_resolve_hf_home` 在无 `HF_HOME` 时依次探测 `Path.home()/.cache/huggingface`、`/home/app/.cache/huggingface`、`/root/.cache/huggingface`（均要求非空），最后回落仓库 `hf_cache`；
+- `rag_core/search.py`：新增 `_safe_has_entries`（目录存在且非空）；`_resolve_hf_home` 在无 `HF_HOME` 时依次探测 `/home/app/.cache/huggingface`、仓库 `hf_cache`、`Path.home()/.cache/huggingface`、`/root/.cache/huggingface`（均要求非空），最后回落仓库 `hf_cache`（用户 HOME 缓存可能只有 embedding、没有 reranker，不能排在仓库缓存前面；详见第十八章/第十九章）；
 - `scripts/docker_smoke.py`：支持 `--http-port/--mysql-port/--redis-port`、`--apt-mirror/--pip-index`、`--chat-smoke`（需 `--api-key` 或环境变量 `API_KEY`，真实调用 `/chat`、`/chat/stream`（校验 `text/event-stream`、`token`+`done`、无 `error`）、`/feedback`、`/history` ≥4 条、`/metrics` 业务指标）；`--keep` 保留容器以便排查；
 - 测试：`tests/test_hf_home.py`（+2）、`tests/test_eval_rejudge.py`（+1）。
 
@@ -2276,4 +2276,62 @@ python -m pytest -m "not integration" -q  # 168 passed, 4 deselected
 python -m pytest -m integration -q        # 4 passed, 168 deselected
 python scripts/docker_smoke.py --chat-smoke --keep   # 全栈通过（见 18.2 实测记录）
 docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q  # OK
+```
+
+---
+
+## 十九、检索参数扫描：recall_k × 混合权重 × 门控阈值（2026-12-21）
+
+**问题**：检索主结果停在 P2（chunk any 65.5%、candidate@20 77.9%、hard FPR 10%）。候选@20 比 final@5 高 12.4pp，看起来扩候选可能有收益；但 CPU rerank 耗时随候选数近似线性，且同一批候选会改变 top-1 分数分布，可能同时推高 hard 负样本 FPR。
+
+**方案**：
+- `eval/eval_retrieval.py` 增加 `--recall-k`、`--vector-weight`、`--bm25-weight`、`--min-rerank-score`；输出的 `config` 记录实际生效配置，表头 `candidate@K` 跟随实际 `recall_k`。`eval/rerank_experiment.py` 同步增加 `--recall-k/--vector-weight/--bm25-weight`。
+- 新增 `eval/retrieval_param_sweep.py`：
+  1. 候选层：9 配置（`recall_k` 10/20/30/40/60 × 权重；权重 0.8/0.2、0.7/0.3、0.6/0.4、0.5/0.5、0.3/0.7）× 352 query（267 v3 正 + 40 手工留出集 + 45 负样本），直接调用生产同款 `hybrid_search`；
+  2. 精排层：Reranker 分数只依赖 `(query, chunk)`，复用 `rerank_experiment_v3.json` 已有 5720 对分数，仅对新增 7614 对（326 query）多 worker 补算，共 13334 对；再按 `(-score, chunk_id)` 确定性重排；
+  3. 门控层：在同一批分数上复现 top-1 阈值门控、0~1 阈值扫描和目标规则（正样本接受≥90% 时负样本接受最少）；
+  4. 延迟层：`--latency-only` 对 6 条抽样 query **按 query 交替配置**测 rerank 单 query 延迟（14 线程，口径同 `benchmark_rerank.py`）；
+  5. 支持 `--score-cache` 分数缓存（读取+追加）、逐 query 进度打印、`--skip-rerank` 候选层扫描。
+- 顺带修复回归：上一轮 Docker 改动把 `Path.home()/.cache/huggingface` 排在仓库 `hf_cache` 前面，而本机用户目录只有 embedding 模型、没有 reranker，导致 worker 加载失败；改为 `/home/app/.cache/huggingface` → 仓库 `hf_cache` → `Path.home()/.cache/huggingface` → `/root/.cache/huggingface`，并补优先级测试。
+
+**结果**（`eval/output/retrieval_param_sweep_v3.json`、`eval/output/retrieval_param_latency_v3.json`）：
+
+| 配置 | recall_k | 权重 | 候选召回 | chunk any | source strict | 无门控 chunk any | 正样本接受@0.45 | easy FPR | hard FPR | rerank 相对延迟 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| r20_w70/30（当前默认） | 20 | 0.7/0.3 | 77.9% | 65.5%（175/267） | 74.5%（199/267） | 68.9%（184） | 90.3%（241） | 0.0% | 10.0%（2/20） | 1.00× |
+| r30_w70/30 | 30 | 0.7/0.3 | 83.5% | 67.8%（181/267） | 76.8%（205/267） | 70.8%（189） | 91.0%（243） | 0.0% | 10.0%（2/20） | 1.62× |
+| r40_w70/30 | 40 | 0.7/0.3 | 86.9% | 67.8%（181/267） | 77.5%（207/267） | 71.2%（190） | 91.8%（245） | 0.0% | 15.0%（3/20） | 2.04× |
+| r20_w80/20 | 20 | 0.8/0.2 | 77.9% | 65.9%（176/267） | 74.9%（200/267） | 69.3%（185） | 90.6%（242） | 0.0% | 10.0%（2/20） | — |
+| r20_w60/40 | 20 | 0.6/0.4 | 76.4% | 62.9%（168/267） | 74.2%（198/267） | 66.3%（177） | 90.3%（241） | 0.0% | 10.0%（2/20） | — |
+| r20_w50/50 | 20 | 0.5/0.5 | 76.8% | 64.4%（172/267） | 76.8%（205/267） | 67.0%（179） | 90.6%（242） | 0.0% | 10.0%（2/20） | — |
+
+- 候选层：recall_k 10/20/30/40/60 候选召回 68.9%/77.9%/83.5%/86.9%/91.4%，candidate source strict 80.9%/88.8%/94.0%/95.5%/98.1%。
+- 配对 bootstrap（v3 chunk any，相对基线）：r30 **+2.25pp [0.0, +4.5pp], p=0.064**；r40 +2.25pp [-0.4, +4.9pp], p=0.130；w80/20 +0.37pp（p=0.857）；w60/40 **-2.62pp（p<0.001）**；w50/50 -1.12pp（p=0.407，source strict +2.25pp, p=0.113）。
+- 手工留出集 40 条：所有配置均 39/40=97.5%（候选召回 100%，正样本接受 100%）——无退化，但也无法区分收益（天花板效应）。
+- 门控阈值：固定 0.45 下 r30 hard FPR 仍 2/20、正样本接受 91.0%；r40 hard FPR 升到 3/20（15%）。目标规则最优点：基线 0.46、r30 0.54、r40 0.56（均为 241 正/2 负）；r30 在 0.45 已接受 243 正/2 负，无需提高阈值。
+- 延迟（同轮交替复测，6 query × 14 线程）：k20 mean 7.17s（median 7.85s）→ k30 11.63s（1.62×）→ k40 14.62s（2.04×）。本机当前绝对耗时比 2026-12-16 基准 1.447s/query 慢约 5×（主机负载/状态差异），因此只采信同轮相对倍率；首轮内联测量的 r40 5.31s < r30 13.16s 是主机漂移，已丢弃并用交替复测结果替换。
+- 基线校验：模拟基线精确复现 `retrieval_v3.json`（chunk any 175/267、source strict 199/267、candidate 208/267、接受 241/267、hard FPR 2/20）；基线候选列表 5/312 条不一致，均为两处内容相同的重复 chunk 在尾部换了一个副本（`dedupe_content` 保留其一），gold 命中不变。
+- 运行成本：当前主机 4 workers × 5 线程补算 7614 对耗时约 1885s；复用 5720 对基线分数节省约四成。
+
+**决策**：**保持默认 `RAG_RECALL_K=20`、权重 0.7/0.3、门控阈值 0.45**。`recall_k=30` 的 +2.2pp 收益未达统计显著、留出集无变化，却付出约 1.6× rerank 延迟；`recall_k=40` 没有额外 top-5 chunk 命中、hard FPR 升到 15%、约 2× 延迟；权重调整没有正收益。质量优先场景可显式设 `RAG_RECALL_K=30`（并重新做阈值标定）；`recall_k=10` 候选召回降到 68.9%，不建议。
+
+**知识点**：检索调参要看「候选召回上限 → 精排转化 → 门控误放行 → 延迟」四段漏斗，不能只看单一指标；同一 `(query, chunk)` 的 reranker 分数与配置无关，可以跨配置缓存复用；相同候选集下按 threshold 做等接受率比较，避免“多放行正样本”冒充排序提升；配对 bootstrap 区分显著收益与随机波动；CPU 延迟测量必须同轮交替配置，否则主机降频/后台负载会把结论带偏（这次 r40 反而测得更快）；测试集/留出集都有天花板时，负结果同样是结论。
+
+**边界**：留出集正样本 40 条且几乎全在候选池中，无法区分 20/30/40；只测了 `recall_k`/RRF 权重/阈值，未做父子文档、chunk 大小/overlap 与 query 侧 embedding 指令前缀；本机单机 CPU 延迟波动大；本轮 sweep 未保存分数缓存（脚本现已补 `--score-cache` 与逐 query 进度）。
+
+### 19.1 修改清单与验证
+
+- 新增：`eval/retrieval_param_sweep.py`、`tests/test_retrieval_param_sweep.py`、`eval/output/retrieval_param_sweep_v3.json`、`eval/output/retrieval_param_latency_v3.json`
+- 修改：`eval/eval_retrieval.py`（CLI 参数 + 动态 candidate@K 表头）、`eval/rerank_experiment.py`（CLI 参数）、`rag_core/search.py`（RECALL_K 注释 + `_hf_home_candidates` 优先级修复）、`tests/test_hf_home.py`（+1 优先级测试）
+- 验证：
+
+```bash
+ruff check .                              # All checks passed!
+mypy                                      # Success: no issues found in 15 source files
+python -m pytest -m "not integration" -q  # 174 passed, 4 deselected
+python -m pytest -m integration -q        # 4 passed, 174 deselected
+python eval/retrieval_param_sweep.py --skip-rerank          # 候选层
+python eval/retrieval_param_sweep.py --latency-only \
+  --configs r20_w70/30,r30_w70/30,r40_w70/30 --latency-sample 6 \
+  --output eval/output/retrieval_param_latency_v3.json      # 延迟交替复测
 ```

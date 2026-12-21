@@ -4,7 +4,7 @@
 > 每个故事按"问题 → 分析 → 方案 → 收获"结构。
 > **文档定位**：踩坑故事库 + 面试主线话术（回答"你是怎么一步步改好的"）。
 > 配套：`PROJECT_NOTES.md`（全景手册/当前口径）、`P0_OPTIMIZATION_NOTES.md`（P0–P9 工程迭代日志，最新事实依据）、`INTERVIEW_DRILL.md`（闭卷自测）。
-> 最后更新：2026-12-21（对齐 P0–P9.3 + Docker/MySQL/Redis 全栈实测；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路×3 seed + 三 judge + 40 条手工留出集 + 引用语义核验）。
+> 最后更新：2026-12-21（对齐 P0–P9.3 + Docker/MySQL/Redis 全栈实测 + 检索参数扫描；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路×3 seed + 三 judge + 40 条手工留出集 + 引用语义核验）。
 
 ## 2026-12-18 最新状态（先看这里）
 
@@ -13,7 +13,7 @@
 **当前评估口径（v3）**
 
 1. **索引/测试集**：98 篇 → **617 chunk**；v3 **267 条**（89 篇，evidence chunk + 近重复多金标，3-gram Jaccard ≥ 0.8）。
-2. **检索（final_k=5、两级门控 0.96/0.45）**：source strict **74.5%** / source relaxed 74.9% / chunk any **65.5%** / chunk all 61.0% / candidate@20 **77.9%**；随机基线 source strict 5.3% / chunk any 0.9%。**source 比 chunk 高 9.0pp**，只报 source 会高估。
+2. **检索（final_k=5、两级门控 0.96/0.45）**：source strict **74.5%** / source relaxed 74.9% / chunk any **65.5%** / chunk all 61.0% / candidate@20 **77.9%**；随机基线 source strict 5.3% / chunk any 0.9%。**source 比 chunk 高 9.0pp**，只报 source 会高估。2026-12-21 参数扫描：`recall_k=30` 仅 +2.2pp chunk any（p=0.064 不显著、留出集 97.5% 无变化）且 rerank 约 1.6×；`recall_k=40` 无额外 chunk 收益、hard FPR 15%、约 2×；权重 0.7/0.3 最优 → 默认保持 20（详见故事 55）。
 3. **两级门控**：第一级距离 0.96：easy FPR 4.0%、hard FPR **95.0%**（拦不住近域负样本）；第二级 reranker 分数 0.45：正样本接受 90.3%，easy FPR 0.0%、hard FPR **10.0%**、combined 4.4%。阈值是检索层接受率，不是"幻觉率"。
 4. **端到端（80 正 + 20 负，v2 新口径）**：63 作答 / 17 拒答（12 空检索）；faithfulness **98.4%**（62/63，CI 91.5~99.7%）、relevance **96.8%**（61/63）、负样本拒答 100%（20/20，19/20 空检索）；2×2：42 hit+faithful / 1 hit+unfaithful / 20 miss+faithful。旧 v1（`deepseek-chat` 回答+judge）60/20、100% 是历史上界，不再混用。
 5. **多轮改写（40 条，v2 新口径）**：raw 37.5% → 改写 85.0%（chunk any，配对 +47.5%，p<0.001）；与 v1 一致。
@@ -32,7 +32,7 @@
 - **P6 硬化 + 可观测性**：pydantic-settings；CORS 白名单；非 root uid 10001 + HEALTHCHECK + DB/Redis 绑 127.0.0.1；requirements.lock（CPU torch）；JSON 日志 + `/metrics`；反馈 bad case 导出。
 - **P7 观测闭环 + 门禁**：`prometheus_client` + 多进程聚合；Prometheus 告警/Grafana 仪表盘/Jaeger overlay；可选 OTel（默认关，`X-Trace-ID`）；CI mypy；Docker Smoke 脚本 + 手动 workflow。
 - **仓库清理**：删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 只留生产 `mcp_rag_server.py`；`docs/` 语料冻结不动。
-- **当前门禁**：168 单元 + 4 集成 = 172；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 本地全栈已于 2026-12-21 实测通过（镜像/三容器 healthy/真实对话+SSE+MySQL/Redis/checkpointer/重启持久化，见故事 54），GitHub 托管 runner 上的手动 workflow 未实跑。
+- **当前门禁**：174 单元 + 4 集成 = 178；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 本地全栈已于 2026-12-21 实测通过（镜像/三容器 healthy/真实对话+SSE+MySQL/Redis/checkpointer/重启持久化，见故事 54），GitHub 托管 runner 上的手动 workflow 未实跑。
 
 **历史故事 → 当前状态对照**（防止被旧数字误导）
 
@@ -45,7 +45,7 @@
 | 故事 13 / 16 / 17 记忆 | AsyncSqliteSaver + MySQL 展示层 | 另加 `SummarizationMiddleware`（20 触发 / 保留 10）+ 租户命名空间 |
 | 故事 32 安全 | 多 key 租户隔离 + thread_id 必填 | 另加生产 fail-closed key、输入边界、pydantic-settings、CORS 白名单 |
 | 故事 34 限流 | 同步 `incr + expire` | P0 改 `redis.asyncio` + Lua 原子脚本（防永久无 TTL），429 Retry-After |
-| 故事 35 测试/CI | 23 个用例、无 lint | 168 单元 + 4 集成；ruff + mypy + CI；Docker Smoke 本地全栈已实测 |
+| 故事 35 测试/CI | 23 个用例、无 lint | 174 单元 + 4 集成；ruff + mypy + CI；Docker Smoke 本地全栈已实测 |
 | 故事 28/33 Docker | 2.42GB、volume 开发 | 非 root uid 10001 + HEALTHCHECK + DB/Redis 127.0.0.1 + requirements.lock + monitoring overlay；2026-12-21 全栈实测（镜像 2.49GB / CONTENT 533MB） |
 
 ## 快速索引
@@ -2805,6 +2805,23 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 - **边界**：监控 overlay 只验证 `compose config -q` 未起容器；GitHub 托管 runner 的手动 `Docker Smoke` workflow 未实跑；冷启动耗时含模型首次加载。
 - **收获**：**`config -q` 通过 ≠ 跑通**，全栈冒烟要验证副作用（MySQL 行、Redis key、checkpoint 文件、重启恢复）和协议事件而不只是 HTTP 200；Docker 构建缓存随 `ARG` 取值变化，镜像源要做成可选 build arg；非 root 容器的 `HOME`/`HF_HOME` 与 stdio 子进程环境变量继承要显式兜底；缓存探测要校验非空目录；**把全链路验证脚本化（`--chat-smoke`）才能在 README 里诚实写"已实测"**。
 
+### 故事 55：检索参数扫描——+2.2pp 的收益值不值 1.6× 延迟？
+
+- **问题**：检索停在 P2 的 chunk any 65.5% / candidate@20 77.9% / hard FPR 10%；想系统测 `recall_k`、混合权重、rerank 阈值，但 CPU rerank 随候选数线性变慢，且更多候选可能抬高 hard 负样本分数。
+- **方案**：
+  - `eval/eval_retrieval.py` / `rerank_experiment.py` 参数化 `--recall-k/--vector-weight/--bm25-weight/--min-rerank-score`；
+  - 新增 `eval/retrieval_param_sweep.py`：候选层 9 配置 × 352 query（267 v3 + 40 手工留出集 + 45 负样本）；精排层复用 `rerank_experiment_v3.json` 的 5720 对 `(query, chunk)` 分数、仅补算新增 7614 对（共 13334 对）；门控层在同一批分数上做阈值扫描；延迟用 `--latency-only` 按 query 交替配置复测。
+- **结果**：
+  - `recall_k` 20→30：候选召回 77.9%→83.5%，chunk any 65.5%→67.8%（+2.2pp，配对 bootstrap 95% CI 0.0~+4.5pp，p=0.064，未达显著），source strict 74.5%→76.8%，hard FPR 仍 10%（2/20），rerank 延迟 **1.62×**；留出集 39/40=97.5% 完全不变（无非显著收益，也无回归）。
+  - `recall_k=40`：候选召回 86.9%，但 chunk any 仍是 67.8%（多出的候选不转化为 top-5 命中），hard FPR 升到 15%（3/20），延迟 **2.04×** → 不采用。
+  - 权重：0.7/0.3 chunk any 最高；0.8/0.2 +0.4pp（p=0.857）；0.6/0.4 -2.6pp（p<0.001）；0.5/0.5 chunk any -1.1pp 但 source strict +2.2pp（粒度 trade-off）。
+  - 结论：**保持默认 20 / 0.7/0.3 / 0.45**；质量优先可显式 `RAG_RECALL_K=30`（若切换需重新标定阈值，目标规则点 0.46→0.54；0.45 下 hard FPR 仍 10%）。
+- **过程中的坑**：
+  - 第一次跑 worker 加载 reranker 失败——Docker 那轮把 `~/.cache/huggingface` 排在仓库 `hf_cache` 前，而用户目录只有 embedding；修优先级为容器挂载→仓库→用户目录→`/root` 并补单测；
+  - 内联延迟测量受主机状态漂移影响（r40 反而比 r30 快）→ 改为按 query 交替配置复测：k20 7.17s / k30 11.63s / k40 14.62s（绝对值比旧基准 1.447s 慢约 5×，只信同轮相对倍率）；
+  - 4 workers × 5 线程补算 7614 对在本机耗时约 1885s；已给脚本加 `--score-cache`、逐 query 进度、`--skip-rerank` 与 `--latency-only`，下次可复用分数。
+- **收获**：**检索调参看四段漏斗**（候选召回→精排转化→门控误放行→延迟），候选召回涨不一定带来最终命中；相同 `(query, chunk)` 的 reranker 分数可跨配置缓存复用；比较阈值要达到「等正样本接受率」才算公平；**+2.2pp 不显著 + 1.6× 延迟 = 保持默认**，负结果写清楚比硬改默认更有说服力；CPU 延迟测量必须交替配置防漂移，长任务要落盘缓存而不是只靠终端。
+
 ---
 
 ## 总结
@@ -2861,5 +2878,6 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **工具循环护栏与步数预算** | **middleware 钩子=图节点，会挤占 recursion_limit；用 wrap_model_call 不新增节点；护栏轮次、recursion_limit=12、Settings 4×轮次+4≤limit 校验与 API GraphRecursion 降级配套** |
 | **评估可信度三补丁** | **多 seed 报告范围（hit 55~70%、answered 80~100%）；多 judge 家族一致率高≠真值，分歧靠人工复核；手工留出集扩到 40 条仍只测检索；用报告脚本汇总防手抄数字** |
 | **Docker 全栈实测** | **`config -q` 通过≠跑通：要验证 uid/HEALTHCHECK/探针/MySQL 行/Redis key/checkpointer/重启；构建缓存随 ARG 取值变化；非 root HOME 与 stdio 子进程 HF_HOME 要兜底；空目录不等于可用缓存** |
+| **检索参数扫描 / 负结果** | **候选召回涨 ≠ 最终命中涨；reranker 分数可按 (query,chunk) 跨配置复用；阈值比较要等接受率；+2.2pp 不显著且 1.6× 延迟就保持默认；CPU 延迟测量要交替配置防主机漂移** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**

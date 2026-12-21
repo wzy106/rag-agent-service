@@ -34,7 +34,7 @@
 | 多轮改写（40 条，v2 新口径） | 直接检索 raw 命中 37.5%（15/40）→ 改写后 **85.0%**（34/40）；配对差 +47.5%（95% CI +32.5~+62.5，p<0.001）；与 v1 一致 | `eval/output/multiturn_v2_summary.json`（旧 v1 保留） |
 | 三 judge / 手工留出集 | 三模型家族（gpt-6-luna / deepseek-v4.1-flash / claude-haiku-5-5）两两 faithful 一致 96.7% / 98.3% / 95.0%、relevant 98.3~100%、context/refusal_appropriate/refused 100%（Claude 最严：answerable faithful 85%）；手工留出集扩到 **40 条**：Rerank+门控 source strict/chunk any **97.5%**（39/40，CI 87.1~99.6%） | `agent_eval_v2_claude_judge_summary.json` / `holdout_manual_v2.json` / `retrieval_holdout_v2.json` / `agent_eval_v2_report.json` |
 | Reranker 延迟基准 | torch 14 线程/512：**1.447s/query**（6×20）；ONNX FP32 0.80x、INT8 0.98x 且分数漂移 → 保持 torch 默认 | `eval/output/rerank_benchmark_v1.json` |
-| 测试 / 门禁 | **168 单元 + 4 集成 = 172**；`ruff` + `mypy`（15 个运行时模块）+ CI；Docker 全栈冒烟已实测 | 单元测试分钟级，集成需本地模型 |
+| 测试 / 门禁 | **174 单元 + 4 集成 = 178**；`ruff` + `mypy`（15 个运行时模块）+ CI；Docker 全栈冒烟已实测 | 单元测试分钟级，集成需本地模型 |
 
 > **历史数字说明**：旧笔记里的 57.0% / 60.6% / 59.9% / 249 条 / 583 chunk / "高估 8~14 点" / "幻觉率 1%" 都是历史迭代口径（k=3、无门控、v2 测试集），保留在 `LESSONS_LEARNED.md` 的故事里作为演进记录；**对外报数以本表和 `eval/output/*.json` 为准**。
 
@@ -47,7 +47,7 @@
 5. **评估外部效度**：语料/测试集/多轮集来自项目自身笔记 + LLM 生成；已补人工留出集 40 条与三模型家族 judge 对照，但三者同属 OpenCode Go 网关/账号、留出集仍同 docs 语料，外部 API/人工标注仍未做；多轮集仅 40 条；`eval_agent` 未进 CI。
 6. **工程门禁缺口**：mypy 已覆盖 15 个运行时模块（`api_agent.py` / `settings.py` / 全部 `rag_core/*.py` / `mcp_rag_server.py`），但 `eval/`、`scripts/`、`tests/` 尚未纳入；`requirements.lock` 只锁直接依赖，传递依赖未全量哈希锁定。
 7. **产品/安全收尾**：引用校验只检查来源存在/未被引用，未做语义支撑核验；`/metrics` 可选 `METRICS_TOKEN`（默认未设置=开放，生产需开启并同步 Prometheus 抓取鉴权）、`/demo` 仍公开需隔离；Grafana 默认密码需改；反馈到评估集仍是手动导出；前端无浏览器 E2E。
-8. **检索上限**：带门控最终 chunk 命中约 65%（候选@20 约 78%）；CPU reranker 冷查询约 1.4~7s；父子文档/chunk 参数/`recall_k=30` 未实验；不要盲目上 ONNX/INT8（实测无收益或漂移）。
+8. **检索上限**：带门控最终 chunk 命中 65.5%（候选@20 77.9%）；2026-12-21 参数扫描已测 `recall_k=10/20/30/40/60` 与权重 0.7/0.3 附近：`recall_k=30` 仅 +2.2pp chunk any（p=0.064，不显著、留出集 97.5% 无变化）且 rerank 约 1.6×；`recall_k=40` 无额外 chunk 收益、hard FPR 15%、约 2×；权重 0.7/0.3 仍最优 → 默认保持 20。父子文档/chunk 大小/query 侧 embedding 前缀尚未实验；CPU reranker 冷查询约 1.4~7s（本机当前实测波动更大）；不要盲目上 ONNX/INT8（实测无收益或漂移）。
 
 ---
 
@@ -187,7 +187,7 @@ MCP Server（mcp_test/mcp_rag_server.py）
 - **认证 ≠ 授权**：`verify_key` 只做认证并返回 principal；各接口按 principal 做数据隔离；生产环境禁止默认 key（fail-closed），支持 `API_KEYS` 多租户。
 - **配置与部署硬化**：pydantic-settings 统一配置/启动校验；CORS 白名单（生产禁止 `*`）；非 root 容器 uid 10001；HEALTHCHECK；DB/Redis 只绑 127.0.0.1；`depends_on: service_healthy`；requirements.lock 直接依赖锁定（含 `torch==2.14.1+cpu`）。
 - **可观测性**：单行 JSON 日志；Prometheus `/metrics`（HTTP 计数/延迟直方图、限流、改写、充分性、引用、反馈、空检索/拒答等业务指标；path 用路由模板，未知路径聚合 `<unmatched>`；注册表线程安全；可选 `METRICS_TOKEN` 鉴权）；多 worker 用 `PROMETHEUS_MULTIPROC_DIR` + MultiProcessCollector；`monitoring/`（抓取/告警/Grafana 仪表盘）+ `docker-compose.monitoring.yml`（Prometheus/Grafana/Jaeger）；可选 OTel（默认关闭）。
-- **门禁**：pytest 168 单元 + 4 集成；ruff；mypy（15 个运行时模块）；GitHub Actions CI；`scripts/docker_smoke.py`（本地 `--chat-smoke` 全链路已实测）+ 手动 Docker Smoke workflow。
+- **门禁**：pytest 174 单元 + 4 集成；ruff；mypy（15 个运行时模块）；GitHub Actions CI；`scripts/docker_smoke.py`（本地 `--chat-smoke` 全链路已实测）+ 手动 Docker Smoke workflow。
 - **仓库清理**：已删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 仅保留 `mcp_rag_server.py`；`docs/` 语料不动。
 
 ---
@@ -313,6 +313,27 @@ MCP Server（mcp_test/mcp_rag_server.py）
 
 - 候选 recall@20 = 77.9%（208/267）；`final_k` 3→5 是收益/成本最优一跳：rerank 已对 20 个候选打分，多返回 2 条几乎不增加推理成本，只多约 2 个 chunk 上下文。
 - 107 条 miss 中只有 7 条与已命中 chunk 同节相邻 → 邻居/父文档扩展收益上限低，本轮未采用。
+
+### 6.3.1 检索参数扫描（recall_k × 混合权重 × 门控阈值，2026-12-21）
+
+`eval/retrieval_param_sweep.py`（结果 `eval/output/retrieval_param_sweep_v3.json`、延迟 `eval/output/retrieval_param_latency_v3.json`）：先做候选层扫描（9 配置 × 352 query：267 v3 正 + 40 留出集 + 45 负），再用复用 `rerank_experiment_v3.json` 已有 5720 对分数 + 补算 7614 对新增 (query, chunk) 的方式做精排/门控矩阵。
+
+| 配置 | recall_k | 权重 | 候选召回 | chunk any | source strict | 无门控 chunk any | 正样本接受@0.45 | easy FPR | hard FPR | rerank 相对延迟 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| r20_w70/30（默认） | 20 | 0.7/0.3 | 77.9% | 65.5% | 74.5% | 68.9% | 90.3% | 0.0% | 10.0% | 1.00× |
+| r30_w70/30 | 30 | 0.7/0.3 | 83.5% | 67.8% | 76.8% | 70.8% | 91.0% | 0.0% | 10.0% | 1.62× |
+| r40_w70/30 | 40 | 0.7/0.3 | 86.9% | 67.8% | 77.5% | 71.2% | 91.8% | 0.0% | 15.0% | 2.04× |
+| r20_w80/20 | 20 | 0.8/0.2 | 77.9% | 65.9% | 74.9% | 69.3% | 90.6% | 0.0% | 10.0% | — |
+| r20_w60/40 | 20 | 0.6/0.4 | 76.4% | 62.9% | 74.2% | 66.3% | 90.3% | 0.0% | 10.0% | — |
+| r20_w50/50 | 20 | 0.5/0.5 | 76.8% | 64.4% | 76.8% | 67.0% | 90.6% | 0.0% | 10.0% | — |
+
+- 候选层：recall_k 10/20/30/40/60 候选召回 68.9%/77.9%/83.5%/86.9%/91.4%；权重 0.7/0.3 候选召回最高（0.8/0.2 同召回但 source 更低；0.5/0.5 source strict 91.4% 最高但 chunk 召回 76.8%）。
+- `recall_k=30`：v3 chunk any +2.2pp（175→181，配对 bootstrap 95% CI 0.0~+4.5pp，p=0.064，未达 0.05 显著）；source strict +2.2pp（p=0.140）；留出集 39/40=97.5% 与基线完全相同。门控 0.45 下 hard FPR 仍 2/20；目标规则最优点 0.54（241 正/2 负）但 0.45 已接受 243 正/2 负，无需降阈值。
+- `recall_k=40`：相对 r30 候选召回 +3.4pp 但没有转化为更多 top-5 命中（chunk any 同为 67.8%）；source strict 77.5%；0.45 下 hard FPR 升到 15%（3/20）；延迟约 2× → 不采用。
+- 权重：0.8/0.2 仅 +0.4pp（p=0.857）；0.6/0.4 显著变差 -2.6pp（p<0.001）；0.5/0.5 chunk any -1.1pp 但 source strict +2.2pp（p=0.113，粒度 trade-off）。
+- 延迟：同 query 交替复测 6 条（14 线程）：k20 7.17s / k30 11.63s（1.62×）/ k40 14.62s（2.04×）；本机当前绝对延迟比 2026-12-16 基准 1.447s/query 慢约 5×（主机负载/状态差异），故只采信同轮相对倍率；首轮内联测到的 r40 5.31s < r30 13.16s 属主机漂移，已丢弃并用交替复测结果替换。
+- 结论：**默认保持 `RAG_RECALL_K=20`、0.7/0.3、门控 0.45**；质量优先可设 `RAG_RECALL_K=30`（+5.6pp 候选召回 / +2.2pp chunk any，约 1.6× rerank 延迟，未达统计显著）。父子文档 / chunk 参数 / query 侧 bge 前缀未做。
+- 顺带修复：HF 缓存探测优先级回归（`~/.cache/huggingface` 只有 embedding 导致 reranker 加载失败）；增量扫描脚本现在支持 `--score-cache` 分数缓存、逐 query 进度与 `--latency-only` 交替延迟复测。
 
 ### 6.4 两级可答性门控标定
 
@@ -580,7 +601,7 @@ CMD ["uvicorn", "rag_api.api_agent:app", "--host", "0.0.0.0", "--port", "8000"]
 ### 9.3 部署排障与已知阻塞
 
 - 镜像：3.51 GB → 历史口径 2.42 GB；2026-12-21 实测 `rag-agent:smoke` DISK USAGE **2.49 GB** / CONTENT SIZE **533 MB**（多阶段去编译器 + CPU 版 torch 下载量 5 GB→600 MB + 模型下载移出构建期走 volume）。
-- 历史踩坑：C 盘满导致 `unpigz corrupted`；Docker 数据迁 D 盘；compose 变量插值 `MYSQL_ROOT_PASSWORD` 与 API 的 `MYSQL_PASSWORD` 一致；Windows wheel 不能给 Linux 容器用；HF 缓存路径三级探测（`rag_core/search.py` 依次探测 `$HF_HOME` → `Path.home()/.cache/huggingface` → `/home/app/.cache/huggingface` → `/root/.cache/huggingface`，均要求非空目录，兼容 MCP stdio 子进程丢失 HF_HOME）；checkpoints 必须挂目录而不是文件。
+- 历史踩坑：C 盘满导致 `unpigz corrupted`；Docker 数据迁 D 盘；compose 变量插值 `MYSQL_ROOT_PASSWORD` 与 API 的 `MYSQL_PASSWORD` 一致；Windows wheel 不能给 Linux 容器用；HF 缓存路径探测（`rag_core/search.py`：显式 `$HF_HOME` → `/home/app/.cache/huggingface`（容器挂载）→ 仓库 `hf_cache` → 用户 `~/.cache/huggingface` → `/root/.cache/huggingface`，候选均要求非空；**2026-12-21 修正**：用户 HOME 缓存可能只有 embedding 没有 reranker，不能排在仓库缓存前面）；checkpoints 必须挂目录而不是文件。
 - 构建镜像源：Dockerfile 支持 `--build-arg APT_MIRROR=... PIP_INDEX_URL=...`（compose 读 `.env` 的 `DOCKER_APT_MIRROR` / `DOCKER_PIP_INDEX`；`docker_smoke.py` 用 `--apt-mirror` / `--pip-index`）；本机默认 `deb.debian.org` 下载 build-essential 超过 10 分钟，切清华镜像后命中缓存完成。
 - 当前验证状态（2026-12-21 **已实测**）：本地 Docker Desktop Linux engine 执行 `python scripts/docker_smoke.py --chat-smoke --keep` 通过——镜像构建、默认用户 uid 10001、HEALTHCHECK、compose 三容器 healthy、`/readyz` = `{"status":"ready","checks":{"agent":true,"mysql":true,"redis":true}}`、`/healthz` `/metrics` `/demo` 200；真实 `/chat`（冷启动 14.1s，含首次 reranker 加载）与 `/chat/stream`（SSE `token`+`done`，4.6s）、`/history` 4 条、`/feedback` 入库、MySQL conversations/feedback 可查、Redis 出现 `rate:<principal>` 限流 key、checkpointer key `ddd26fba85a3c49a:docker-smoke` 落入 `data/checkpoints.db`（14 条 checkpoint）；`docker compose restart agent-api` 后恢复 healthy 且 `/history` 仍 4 条；`docker compose down` 清理干净。运行期 `docker stats`：agent-api ~1002 MiB、mysql ~456 MiB、redis ~9 MiB。未验证：监控 overlay 只过 `compose config`，GitHub 托管 runner 上的手动 `Docker Smoke` workflow 未实跑。
 
@@ -590,7 +611,7 @@ CMD ["uvicorn", "rag_api.api_agent:app", "--host", "0.0.0.0", "--port", "8000"]
 
 | 项 | 当前状态 |
 |---|---|
-| 测试 | pytest：168 单元 + 4 集成 = 172；单元用假 Agent/MySQL 池/Redis，分钟级；集成需 hf_cache 模型与 faiss_index |
+| 测试 | pytest：174 单元 + 4 集成 = 178；单元用假 Agent/MySQL 池/Redis，分钟级；集成需 hf_cache 模型与 faiss_index |
 | Lint / 类型 | `ruff check .` 全过；`mypy` 覆盖 15 个运行时模块（`rag_api/api_agent.py`、`rag_api/settings.py`、全部 `rag_core/*.py` 含新增 `llm.py`、`mcp_test/mcp_rag_server.py`）；脚本/`eval/`/测试未覆盖 |
 | CI | `.github/workflows/ci.yml`：push/PR 跑 ruff + mypy + 单元测试（集成跳过） |
 | Docker Smoke | `scripts/docker_smoke.py`（build → id=10001 → HEALTHCHECK → compose 全栈健康/探针 → 可选 `--chat-smoke` `/chat`/SSE/`/history`/`/feedback` → 清理）+ 手动 workflow；2026-12-21 本地 `--chat-smoke` 全链路实测通过 |
@@ -759,7 +780,7 @@ MCP 每次工具调用 35~44s。读 `langchain_mcp_adapters` 源码发现 `clien
 
 #### 31. 测试与 CI 体系？可测试性问题？
 
-单元测试 168 个：FastAPI 假 Agent/假 MySQL 池/假 Redis，覆盖鉴权、租户隔离、校验、限流、SSE 协议、引用、middleware 拒答、query rewrite、settings/CORS、指标/日志（含线程安全、路由模板、500 记录、METRICS_TOKEN）、tracing（InMemorySpanExporter）、OpenCode Go 网关头/session/ChatOpenAI+AsyncOpenAI 构造、MCP 单飞重连/回收/ping、MySQL 建表重试、chunk_id/manifest/索引一致性/索引自愈/POSIX 排序、HF_HOME 探测、三 judge 一致率/评估报告提取；集成 4 个需要本地模型/索引并打 `integration` marker，CI 跳过。CI：ruff + mypy（15 个运行时模块）+ pytest 单元；Docker Smoke 手动 workflow；本地 `scripts/docker_smoke.py --chat-smoke` 已实测全栈。早期发现 `eval/`/`scripts/` import 即执行无法测试 → 拆 `main()`/纯函数，可测试性是设计出来的；降级测试用阈值 `-1.0` 确定性触发。
+单元测试 174 个：FastAPI 假 Agent/假 MySQL 池/假 Redis，覆盖鉴权、租户隔离、校验、限流、SSE 协议、引用、middleware 拒答、query rewrite、settings/CORS、指标/日志（含线程安全、路由模板、500 记录、METRICS_TOKEN）、tracing（InMemorySpanExporter）、OpenCode Go 网关头/session/ChatOpenAI+AsyncOpenAI 构造、MCP 单飞重连/回收/ping、MySQL 建表重试、chunk_id/manifest/索引一致性/索引自愈/POSIX 排序、HF_HOME 探测优先级、检索参数扫描纯函数、三 judge 一致率/评估报告提取；集成 4 个需要本地模型/索引并打 `integration` marker，CI 跳过。CI：ruff + mypy（15 个运行时模块）+ pytest 单元；Docker Smoke 手动 workflow；本地 `scripts/docker_smoke.py --chat-smoke` 已实测全栈。早期发现 `eval/`/`scripts/` import 即执行无法测试 → 拆 `main()`/纯函数，可测试性是设计出来的；降级测试用阈值 `-1.0` 确定性触发。
 
 #### 32. 可观测性怎么做的？
 
@@ -790,7 +811,7 @@ MCP 每次工具调用 35~44s。读 `langchain_mcp_adapters` 源码发现 `clien
 | 存储 | AsyncSqliteSaver `./data/checkpoints.db`；MySQL conversations/feedback（aiomysql pool=5）；Redis 限流 |
 | 接口 | GET `/` `/healthz` `/readyz` `/metrics` `/demo` `/history`；POST `/chat` `/chat/stream` `/feedback` |
 | SSE | 具名事件 `token/tool/citations/error/done`；`citations` items cited + invalid_refs |
-| 测试 / 门禁 | 168 单元 + 4 集成 = 172；ruff；mypy 15 个运行时模块；CI；Docker 全栈 `--chat-smoke` 已实测（2026-12-21），GitHub workflow 未实跑 |
+| 测试 / 门禁 | 174 单元 + 4 集成 = 178；ruff；mypy 15 个运行时模块；CI；Docker 全栈 `--chat-smoke` 已实测（2026-12-21），GitHub workflow 未实跑 |
 | 镜像 | 2.49 GB（CONTENT 533 MB）；非 root uid 10001；HEALTHCHECK；DB/Redis 绑 127.0.0.1 |
 | 观测 | JSON 日志；`/metrics` prometheus_client（低基数路由模板、线程安全、可选 `METRICS_TOKEN`、multiproc 支持）；Prometheus/Grafana/Jaeger overlay；OTel 默认关 |
 | 笔记同步提交 | `b103dd0`（后续修订见 `git log`；仓库清理 `58acf52` / 文档同步 `563ac0e`；本地 CLAUDE/INTERVIEW_DRILL 不入库） |
@@ -952,6 +973,7 @@ python scripts/docker_smoke.py --chat-smoke --keep   # 真实全栈（需 .env �
 - **2026-12-20 OpenCode Go 适配（真实 key 已验证）**：新增 `rag_core/llm.py` 统一构造 ChatOpenAI/AsyncOpenAI，httpx event hook 注入自定义 UA + `x-opencode-session`，`/chat` `/chat/stream` 按 `principal:thread_id` 设置 ContextVar；`.env`/`.env.example` 切到 `https://opencode.ai/inference/go/openai/v1` + `deepseek-v4.1-flash`；发现旧 HKCU 环境变量 `DEEPSEEK_API_KEY` 优先级高于 `.env`，新增 `OPENCODE_API_KEY` 独立变量优先（`Settings.llm_api_key`、`resolve_llm_api_key()`）；发现 `deepseek-v4.1-flash` 默认 reasoning 会占满 judge 600 token 并让 Agent 触碰 recursion limit，OpenCode Go 下辅助任务固定 `reasoning_effort=none`、主 Agent 默认 `OPENCODE_REASONING_EFFORT=none`（可配 low/high/max）；真实 key 冒烟通过（ChatOpenAI 非流式/流式、tools function calling、AsyncOpenAI、judge/改写/充分性、`eval_agent` 1 条全链工具调用+judge 正常）；新增 12 个测试（单测 147，mypy 15 模块）。
 - **2026-12-20 P8 加固**：指标低基数路由模板 + 未捕获异常记 500 + 可选 `METRICS_TOKEN`；MCP 并发单飞重连/打开失败回收/`send_ping` 就绪探活；MySQL 展示层启动非致命 + 延迟重试建表；索引损坏自愈 + POSIX 路径排序；充分性 JSON 解析稳健化；前端反馈面板 `[hidden]` 失效修复；系统提示补充资料非指令；mypy 扩至 15 个运行时模块（147 单元 + 4 集成）。
 - **2026-12-21 P9.3 + Docker/MySQL/Redis 全栈实测**：评估可信度补强（seed13；三 judge 家族 claude-haiku-5-5，两两 faithful 一致 96.7%/98.3%/95.0%；40 条手工留出集 Rerank+门控 97.5%；`eval/agent_eval_report.py` 生成 `agent_eval_v2_report.json`）；本地 Docker Desktop 跑通 `scripts/docker_smoke.py --chat-smoke`（镜像 2.49GB / CONTENT 533MB、uid 10001、HEALTHCHECK、三容器 healthy、真实 `/chat` + SSE `/chat/stream` + MySQL 历史 4 条/反馈 1 条 + Redis 限流 key + checkpointer `data/checkpoints.db` + 重启恢复）；`rag_core/search.py` HF_HOME 候选非空探测；Dockerfile 镜像源 build args / compose 端口覆盖；168 单元 + 4 集成 = 172。
+- **2026-12-21 检索参数扫描（负结果/取舍）**：`eval/retrieval_param_sweep.py` 扫描 recall_k 10~60 × 权重 0.7/0.3 附近 × 门控 0.45，结果 `eval/output/retrieval_param_sweep_v3.json` + `retrieval_param_latency_v3.json`；`recall_k=30` 仅 +2.2pp chunk any（p=0.064，留出集无变化）且 rerank 1.62×；`recall_k=40` 无额外 chunk 收益、hard FPR 15%、2.04×；0.7/0.3 权重最优（0.6/0.4 -2.6pp）→ 保持默认 20/0.45（30 作为质量优先可选）；修复 HF_HOME 候选优先级回归，`eval_retrieval.py`/`rerank_experiment.py` 增加参数 CLI，测试 168→174。
 - **GitHub**：https://github.com/wzy106/rag-agent-service
 
 ### 15.3 剩余路线（与 `P0_OPTIMIZATION_NOTES.md` 第十四章一致）
@@ -960,7 +982,7 @@ python scripts/docker_smoke.py --chat-smoke --keep   # 真实全栈（需 .env �
 2. MCP 独立 HTTP 服务，补超时/重试/熔断，并接入主进程监控/trace。
 3. Postgres checkpointer 支持多 worker；过期 thread/checkpoint 清理。
 4. 工程门禁补全：全量传递依赖哈希 lock；mypy 已扩到全部 15 个运行时模块（P8），脚本/eval/测试待补；Docker Smoke 本地全栈（2026-12-21）已跑通，仍待 GitHub 托管 runner 实跑。
-5. 检索质量：父子文档/chunk 参数/`recall_k=30`；残余 hard 负样本校准。
+5. 检索质量：父子文档/chunk 大小/query 侧 embedding 前缀；残余 hard 负样本校准（recall_k/权重扫描已完成，保持默认 20/0.7/0.3）。
 6. 评估可信度：独立 judge、人工留出集、多轮集扩充。
 7. 产品闭环：反馈 JSONL 人工复核后自动并入评估集；引用语义核验；前端 Playwright 冒烟。
 8. 安全/部署：密钥管理/TLS/反代、Grafana 默认密码、告警阈值调优。
