@@ -1,0 +1,40 @@
+{
+  "config": {
+    "test_set": "eval/test_set_v3_gold.json",
+    "sample_queries": 6,
+    "latency_threads": 14,
+    "latency_repeat": 1,
+    "configs": [
+      "r20_w70/30",
+      "r30_w70/30",
+      "r40_w70/30"
+    ],
+    "method": "per-query interleaved configs to reduce host load drift"
+  },
+  "latency": {
+    "r20_w70/30": {
+      "sample_calls": 6,
+      "candidates_mean": 20.0,
+      "rerank_mean_s": 7.165562316666183,
+      "rerank_median_s": 7.854254599995329,
+      "rerank_p95_s": 8.29585170000064,
+      "relative_to_base": 1.0
+    },
+    "r30_w70/30": {
+      "sample_calls": 6,
+      "candidates_mean": 30.0,
+      "rerank_mean_s": 11.627213883333752,
+      "rerank_median_s": 11.0096784999987,
+      "rerank_p95_s": 12.104995300003793,
+      "relative_to_base": 1.622651980332421
+    },
+    "r40_w70/30": {
+      "sample_calls": 6,
+      "candidates_mean": 40.0,
+      "rerank_mean_s": 14.62178886666637,
+      "rerank_median_s": 14.097624999994878,
+      "rerank_p95_s": 15.392464199998358,
+      "relative_to_base": 2.040564050731644
+    }
+  }
+}

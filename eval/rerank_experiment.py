@@ -28,10 +28,12 @@ _BM25 = None
 _ALL_DOCS = None
 _RERANKER = None
 _RECALL_K = None
+_VECTOR_WEIGHT = 0.7
+_BM25_WEIGHT = 0.3
 
 
-def _init_worker(num_threads: int):
-    global _EMB, _VS, _BM25, _ALL_DOCS, _RERANKER, _RECALL_K
+def _init_worker(num_threads: int, recall_k: int, vector_weight: float, bm25_weight: float):
+    global _EMB, _VS, _BM25, _ALL_DOCS, _RERANKER, _RECALL_K, _VECTOR_WEIGHT, _BM25_WEIGHT
     os.environ.setdefault("OMP_NUM_THREADS", str(num_threads))
     import torch
 
@@ -40,7 +42,6 @@ def _init_worker(num_threads: int):
     from rag_core.search import (
         DEFAULT_MODEL,
         LocalEmbeddings,
-        RECALL_K,
         _get_reranker,
         build_bm25,
         load_vectorstore,
@@ -50,7 +51,9 @@ def _init_worker(num_threads: int):
     _VS = load_vectorstore(embedding=_EMB)
     _BM25, _ALL_DOCS = build_bm25(_VS)
     _RERANKER = _get_reranker()
-    _RECALL_K = RECALL_K
+    _RECALL_K = recall_k
+    _VECTOR_WEIGHT = vector_weight
+    _BM25_WEIGHT = bm25_weight
 
 
 def _process_batch(tasks: list[dict]) -> list[dict]:
@@ -62,7 +65,13 @@ def _process_batch(tasks: list[dict]) -> list[dict]:
         vec = _VS.similarity_search_with_score(query, k=1)
         best_distance = float(vec[0][1]) if vec else None
         candidates = hybrid_search(
-            query, _VS, _BM25, _ALL_DOCS, k=_RECALL_K
+            query,
+            _VS,
+            _BM25,
+            _ALL_DOCS,
+            k=_RECALL_K,
+            vector_weight=_VECTOR_WEIGHT,
+            bm25_weight=_BM25_WEIGHT,
         )
         candidate_ids = [d.metadata.get("chunk_id") for d in candidates]
         ranked = []
@@ -127,10 +136,19 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--threads", type=int, default=0, help="每 worker 线程数，0=自动")
     parser.add_argument("--limit", type=int, default=0, help="只跑前 N 条正样本（调试）")
+    parser.add_argument("--recall-k", type=int, default=None, help="粗排候选数（默认 RAG_RECALL_K 或 20）")
+    parser.add_argument("--vector-weight", type=float, default=0.7, help="RRF 向量权重")
+    parser.add_argument("--bm25-weight", type=float, default=0.3, help="RRF BM25 权重")
     parser.add_argument("--output", default="eval/output/rerank_experiment_v3.json")
     args = parser.parse_args()
 
     from rag_core.search import RECALL_K
+
+    recall_k = RECALL_K if args.recall_k is None else args.recall_k
+    if recall_k < 1:
+        parser.error("--recall-k 必须 >= 1")
+    if args.vector_weight < 0 or args.bm25_weight < 0 or args.vector_weight + args.bm25_weight <= 0:
+        parser.error("--vector-weight / --bm25-weight 必须非负且不能同时为 0")
 
     test_set = json.loads(Path(args.test_set).read_text(encoding="utf-8"))
     if args.limit:
@@ -141,7 +159,8 @@ def main() -> int:
     workers = max(1, min(args.workers, total))
     threads = args.threads or max(1, (os.cpu_count() or 4) // workers)
     print(
-        f"tasks={total} positives={len(test_set)} workers={workers} threads/worker={threads}",
+        f"tasks={total} positives={len(test_set)} workers={workers} threads/worker={threads} "
+        f"recall_k={recall_k} weights={args.vector_weight}/{args.bm25_weight}",
         flush=True,
     )
 
@@ -153,7 +172,7 @@ def main() -> int:
         max_workers=workers,
         mp_context=multiprocessing.get_context("spawn"),
         initializer=_init_worker,
-        initargs=(threads,),
+        initargs=(threads, recall_k, args.vector_weight, args.bm25_weight),
     ) as pool:
         futures = {pool.submit(_process_batch, chunk): idx for idx, chunk in enumerate(chunks)}
         for future in as_completed(futures):
@@ -174,7 +193,9 @@ def main() -> int:
             "negatives_n": total - len(test_set),
             "workers": workers,
             "threads_per_worker": threads,
-            "recall_k": RECALL_K,
+            "recall_k": recall_k,
+            "vector_weight": args.vector_weight,
+            "bm25_weight": args.bm25_weight,
             "elapsed_sec": round(time.time() - started, 1),
         },
         "items": results,

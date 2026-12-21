@@ -25,7 +25,6 @@ if str(_PROJECT_ROOT) not in sys.path:
 from rag_core.search import (
     DEFAULT_MODEL,
     ENABLE_RERANK,
-    FINAL_K,
     MIN_RERANK_SCORE,
     LocalEmbeddings,
     RECALL_K,
@@ -181,9 +180,9 @@ def _fmtf(value, digits=3):
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
-def print_table(results, k=3):
+def print_table(results, k=3, recall_k=RECALL_K):
     print()
-    print(f"| 策略 | source strict | source relaxed | chunk any | chunk all | candidate@20 | precision | MRR | nDCG@{k} | diversity |")
+    print(f"| 策略 | source strict | source relaxed | chunk any | chunk all | candidate@{recall_k} | precision | MRR | nDCG@{k} | diversity |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for name, s in results.items():
         print(
@@ -203,17 +202,39 @@ def main() -> int:
     parser.add_argument("--json", default="eval/output/retrieval_v3.json")
     parser.add_argument("--jsonl", default="")
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--recall-k", type=int, default=RECALL_K, help="粗排候选数（默认 RAG_RECALL_K 或 20）")
+    parser.add_argument("--vector-weight", type=float, default=0.7, help="RRF 向量权重")
+    parser.add_argument("--bm25-weight", type=float, default=0.3, help="RRF BM25 权重")
+    parser.add_argument(
+        "--min-rerank-score",
+        type=float,
+        default=None,
+        help="覆盖 reranker 门控阈值（默认读 RAG_MIN_RERANK_SCORE / 0.45）",
+    )
     parser.add_argument(
         "--strategies",
         default="similarity,mmr,diverse,hybrid,hybrid_rerank",
         help="comma separated subset",
     )
     args = parser.parse_args()
+    if args.recall_k < 1:
+        parser.error("--recall-k 必须 >= 1")
+    if args.vector_weight < 0 or args.bm25_weight < 0 or args.vector_weight + args.bm25_weight <= 0:
+        parser.error("--vector-weight / --bm25-weight 必须非负且不能同时为 0")
+    hybrid_kwargs = {
+        "vector_weight": args.vector_weight,
+        "bm25_weight": args.bm25_weight,
+    }
+    min_rerank_score = MIN_RERANK_SCORE if args.min_rerank_score is None else args.min_rerank_score
 
     test_set = load_test_set(Path(args.test_set))
     if args.limit:
         test_set = test_set[: args.limit]
-    print(f"测试集：{len(test_set)} 条")
+    print(
+        f"测试集：{len(test_set)} 条；配置：recall_k={args.recall_k}, "
+        f"vector_weight={args.vector_weight}, bm25_weight={args.bm25_weight}, "
+        f"min_rerank_score={min_rerank_score}"
+    )
 
     print("加载 embedding 和 FAISS 索引...")
     embedding = LocalEmbeddings(DEFAULT_MODEL)
@@ -231,13 +252,20 @@ def main() -> int:
         return diverse_by_source(q, vectorstore, k=k), None
 
     def search_hybrid(q, k):
-        return hybrid_search(q, vectorstore, bm25, all_docs, k=k), None
+        return hybrid_search(q, vectorstore, bm25, all_docs, k=k, **hybrid_kwargs), None
 
     def search_hybrid_rerank(q, k):
         final = hybrid_search_with_rerank(
-            q, vectorstore=vectorstore, bm25=bm25, all_docs=all_docs, final_k=k
+            q,
+            vectorstore=vectorstore,
+            bm25=bm25,
+            all_docs=all_docs,
+            recall_k=args.recall_k,
+            final_k=k,
+            min_rerank_score=min_rerank_score,
+            **hybrid_kwargs,
         )
-        candidates = hybrid_search(q, vectorstore, bm25, all_docs, k=RECALL_K)
+        candidates = hybrid_search(q, vectorstore, bm25, all_docs, k=args.recall_k, **hybrid_kwargs)
         return final, candidates
 
     factories = {
@@ -274,7 +302,7 @@ def main() -> int:
           f"source relaxed={baselines['source_relaxed']:.1%} "
           f"chunk any={baselines['chunk_any']:.1%}")
 
-    print_table(results, args.k)
+    print_table(results, args.k, args.recall_k)
 
     # 配对 bootstrap：Rerank vs Hybrid、Rerank vs Similarity
     comparisons = {}
@@ -301,10 +329,12 @@ def main() -> int:
         "config": {
             "test_set": args.test_set,
             "k": args.k,
-            "recall_k": RECALL_K,
-            "final_k": FINAL_K,
+            "recall_k": args.recall_k,
+            "final_k": args.k,
+            "vector_weight": args.vector_weight,
+            "bm25_weight": args.bm25_weight,
             "enable_rerank": ENABLE_RERANK,
-            "min_rerank_score": MIN_RERANK_SCORE,
+            "min_rerank_score": min_rerank_score,
             "chunks": len(all_docs),
             "test_items": len(test_set),
             "bootstrap": args.bootstrap,
