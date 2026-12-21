@@ -380,6 +380,7 @@ RATE_LIMIT_PER_MINUTE=20
 | `METRICS_TOKEN` | — | 可选；设置后 `/metrics` 需要 `Authorization: Bearer <METRICS_TOKEN>`（Prometheus 抓取需同步配置鉴权） |
 | `PROMETHEUS_MULTIPROC_DIR` | — | 多 worker 指标聚合目录（需在启动 Python 前设置；单 worker 不需要） |
 | `RAG_RECALL_K` | `20` | 混合检索粗排召回候选数；2026-12-21 扫描：30 使 chunk any +2.2pp（p=0.064）但 rerank 约 1.6×，默认保持 20 |
+| `RAG_QUERY_PREFIX` | 空 | Query 侧 embedding 指令前缀；2026-12-21 实测 BGE 中文官方前缀使候选召回 -1.1pp、正样本空检索 0.4%→3.0%，保持空 |
 | `RAG_FINAL_K` | `5` | 精排后返回条数（漏斗实验：3→5 使 chunk any +9.0pp） |
 | `RAG_MIN_RERANK_SCORE` | `0.45` | 可答性门控：reranker top-1 分数低于此值视为资料不足；`off` 关闭 |
 | `RAG_RERANK_MAX_LENGTH` | `512` | Reranker 输入截断长度（token） |
@@ -458,7 +459,7 @@ pytest                        # 全部
 | 单元（`test_auth.py` / `test_api_units.py`） | 鉴权、租户隔离、`/history` 越权、`thread_id` 校验、错误映射、限流（含 fail-open/Retry-After）、生产默认密钥 fail-closed、MySQL 池建表/关闭 | 否 |
 | 单元（`test_chunking.py` / `test_eval_metrics.py` / `test_hybrid_search_units.py`） | chunk_id/section_path、重复内容不塌缩、召回/MRR/nDCG/CI | 否 |
 | 单元（`test_index_consistency.py` / `test_manifest.py`） | 提交的 FAISS 索引与 docs chunk_id 集合一致；manifest 指纹/模型校验与当前 docs 一致；POSIX 路径排序；manifest 新鲜但索引文件损坏时自动重建 | 否 |
-| 单元（`test_search_cache.py`） | 检索缓存命中/LRU、Reranker 并发单例加载、Rerank 并发上限、可答性门控接收/拦截与阈值解析 | 否 |
+| 单元（`test_search_cache.py`） | 检索缓存命中/LRU、Reranker 并发单例加载、Rerank 并发上限、可答性门控接收/拦截与阈值解析、Query 侧 embedding 前缀只加 query 不加文档 | 否 |
 | 单元（`test_stream.py` / `test_health.py`） | SSE 事件协议（token/tool/citations/error/done）、渐进产出、输入校验、MySQL 合并写入、引用解析、`/feedback`、MCP session 重建/并发单飞重连/加载失败回收/ping、MySQL 建表失败重试、演示页反馈面板隐藏规则、健康/就绪探针、请求 ID | 否 |
 | 单元（`test_tool_guard.py`） | wrap_model_call 工具轮次护栏（轮次计数/历史轮隔离/最终回答放行）、越限后 tools=[] 收束调用基于已有资料回答、收束失败/仍调工具回退固定文本、真实 `create_agent` 循环模型同步/异步收束、完整中间件栈 2 轮在 limit=12 通过、Settings `4×轮次+4 ≤ RECURSION_LIMIT` 校验、`GraphRecursionError` 映射与 `/chat` `/chat/stream` 降级 | 否 |
 | 单元（`test_query_rewrite.py` / `test_query_rewrite_api.py`） | 历史格式化/改写消息构造/输出清洗；多轮改写生效、首轮跳过、失败回退、流式使用改写、DB 存原话 | 否 |
@@ -470,7 +471,7 @@ pytest                        # 全部
 | 单元（`test_retrieval_param_sweep.py` / `test_hf_home.py`） | 检索参数扫描的候选重排/门控/阈值扫描纯函数；HF 缓存目录探测优先级（容器路径→仓库 `hf_cache`→用户 HOME→`/root`）与空目录回退 | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
-当前本地验证：**174 单元 + 4 集成 = 178 passed**（集成测试需本地模型与索引）。
+当前本地验证：**175 单元 + 4 集成 = 179 passed**（集成测试需本地模型与索引）。
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
 - **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（15 个运行时模块）、单元测试（集成测试需下载模型，CI 跳过）
 - **Docker Smoke**：`.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`）构建镜像、校验非 root uid 10001 / HEALTHCHECK / compose（含 monitoring）配置与非 root import；本地 `scripts/docker_smoke.py --chat-smoke` 已实测全栈（2026-12-21）
@@ -531,6 +532,18 @@ pytest                        # 全部
 - **权重**：0.7/0.3 的 chunk any 最高；0.8/0.2 只 +0.4pp（噪声）；0.6/0.4 显著变差（-2.6pp，p<0.001）；0.5/0.5 以 chunk any -1.1pp 换 source strict +2.2pp（粒度 trade-off，不采用）。
 - **结论**：保持默认 `RAG_RECALL_K=20`、权重 0.7/0.3、门控 0.45；追求质量可设 `RAG_RECALL_K=30`（若切换需重新做阈值标定：目标规则点从 0.46 移到 0.54；0.45 下 hard FPR 仍为 10%）。`recall_k=10` 候选召回仅 68.9%，不建议再降。父子文档 / chunk size 实验尚未做。
 
+### Query 侧 BGE 指令前缀实验（2026-12-21，负结果）
+
+`eval/query_prefix_experiment.py`（结果 `eval/output/query_prefix_v3.json`，`recall_k=20`、词/向量权重 0.7/0.3）：只给 query 侧 embedding 加 BGE 中文官方指令「为这个句子生成表示以用于检索相关文章：」，文档索引与金标完全不动：
+
+| 变体 | v3 候选召回 | v3 候选 source | 正样本距离门控空结果 | 负样本距离拦截空结果 | 留出集候选召回 |
+|---|---:|---:|---:|---:|---:|
+| baseline（空前缀） | **77.9%** | **88.8%** | **0.4%** | 55.6% | 100% |
+| BGE 指令前缀 | 76.8% | 87.6% | 3.0% | 60.0% | 100% |
+
+- 前缀让候选召回 -1.1pp、候选 source -1.2pp，且正样本空检索从 0.4% 升到 3.0%（距离阈值 0.96 误拦更多正样本）；负样本距离拦截略改善（55.6%→60.0%）。
+- 候选召回是精排上界且已经下降，**未继续做精排/未进入父子文档改造**；默认保持 `RAG_QUERY_PREFIX=""`（代码保留可选开关）。说明模型卡“可用指令”不代表在自有中文短问题语料上一定增益。
+
 > **可复现**：
 > ```bash
 > python eval/eval_retrieval.py \
@@ -551,6 +564,9 @@ pytest                        # 全部
 > python eval/retrieval_param_sweep.py --latency-only \
 >   --configs r20_w70/30,r30_w70/30,r40_w70/30 --latency-sample 6 \
 >   --output eval/output/retrieval_param_latency_v3.json
+>
+> # Query 侧 BGE 指令前缀实验（候选层；--rerank 可继续精排）
+> python eval/query_prefix_experiment.py --output eval/output/query_prefix_v3.json
 > ```
 
 ### 端到端评估（80 正 + 20 负）
@@ -880,7 +896,7 @@ python eval/analyze_rerank.py \
 - 语料是项目自述（98 篇笔记/面试题/踩坑故事），测试集也由这些 chunk 生成；v3 的 evidence chunk + 多金标只能修正“同一答案在别的文档”，不能消除“自己考自己”的外部效度问题。
 - source 级和 chunk 级要同时报告：source 任意块命中会高估，单金标会低估；两者都不能单独代表真实能力。
 - 阈值是检索层接受率，不是端到端幻觉率：一级距离阈值（0.96）实测 easy FPR 4%、hard FPR 95%；叠加二级 reranker 分数门控（0.45）后 combined FPR 4.4%、hard FPR 10%，但正样本接受率降到 90.3%，且仍有 2 条 hard 负样本漏网。
-- 检索参数扫描（2026-12-21）显示 `recall_k` 20→30 仅 +2.2pp chunk any（p=0.064，未显著、留出集无变化）且 rerank 约 1.6× 延迟；`recall_k=40` 无额外 chunk 收益、hard FPR 升到 15%、约 2× 延迟；权重调整无正收益 → 默认保持 20 / 0.7/0.3 / 0.45。检索上限仍是 chunk any 65.5%；父子文档、chunk 大小/overlap、query 侧 embedding 前缀尚未实验。
+- 检索参数扫描（2026-12-21）显示 `recall_k` 20→30 仅 +2.2pp chunk any（p=0.064，未显著、留出集无变化）且 rerank 约 1.6× 延迟；`recall_k=40` 无额外 chunk 收益、hard FPR 升到 15%、约 2× 延迟；权重调整无正收益 → 默认保持 20 / 0.7/0.3 / 0.45。Query 侧 BGE 指令前缀实测为负结果（候选召回 77.9%→76.8%、正样本空检索 0.4%→3.0%），保持空前缀。检索上限仍是 chunk any 65.5%；父子文档、chunk 大小/overlap 尚未实验。
 - 两级门控只 gate 检索，不 gate 生成：返回空时工具说“没有找到”，Agent 仍可能靠先验继续生成；真正拒答需要 graph 分支或回答层充分性检查。
 - 第一级距离阈值只看向量 top-1，且在 BM25/RRF 之前判断；关键词强相关但向量距离大的 query 会被提前拒绝。
 - 可答性阈值是在 267 正 + 45 负的同分布测试集上标定的（负样本量小）；换语料/换 reranker 需要重新标定。

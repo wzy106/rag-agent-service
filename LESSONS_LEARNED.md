@@ -13,7 +13,7 @@
 **当前评估口径（v3）**
 
 1. **索引/测试集**：98 篇 → **617 chunk**；v3 **267 条**（89 篇，evidence chunk + 近重复多金标，3-gram Jaccard ≥ 0.8）。
-2. **检索（final_k=5、两级门控 0.96/0.45）**：source strict **74.5%** / source relaxed 74.9% / chunk any **65.5%** / chunk all 61.0% / candidate@20 **77.9%**；随机基线 source strict 5.3% / chunk any 0.9%。**source 比 chunk 高 9.0pp**，只报 source 会高估。2026-12-21 参数扫描：`recall_k=30` 仅 +2.2pp chunk any（p=0.064 不显著、留出集 97.5% 无变化）且 rerank 约 1.6×；`recall_k=40` 无额外 chunk 收益、hard FPR 15%、约 2×；权重 0.7/0.3 最优 → 默认保持 20（详见故事 55）。
+2. **检索（final_k=5、两级门控 0.96/0.45）**：source strict **74.5%** / source relaxed 74.9% / chunk any **65.5%** / chunk all 61.0% / candidate@20 **77.9%**；随机基线 source strict 5.3% / chunk any 0.9%。**source 比 chunk 高 9.0pp**，只报 source 会高估。2026-12-21 参数扫描：`recall_k=30` 仅 +2.2pp chunk any（p=0.064 不显著、留出集 97.5% 无变化）且 rerank 约 1.6×；`recall_k=40` 无额外 chunk 收益、hard FPR 15%、约 2×；权重 0.7/0.3 最优 → 默认保持 20（详见故事 55）。Query 侧 BGE 指令前缀实测负结果（候选召回 77.9%→76.8%、正样本空检索 0.4%→3.0%，保持空前缀；详见故事 56）。
 3. **两级门控**：第一级距离 0.96：easy FPR 4.0%、hard FPR **95.0%**（拦不住近域负样本）；第二级 reranker 分数 0.45：正样本接受 90.3%，easy FPR 0.0%、hard FPR **10.0%**、combined 4.4%。阈值是检索层接受率，不是"幻觉率"。
 4. **端到端（80 正 + 20 负，v2 新口径）**：63 作答 / 17 拒答（12 空检索）；faithfulness **98.4%**（62/63，CI 91.5~99.7%）、relevance **96.8%**（61/63）、负样本拒答 100%（20/20，19/20 空检索）；2×2：42 hit+faithful / 1 hit+unfaithful / 20 miss+faithful。旧 v1（`deepseek-chat` 回答+judge）60/20、100% 是历史上界，不再混用。
 5. **多轮改写（40 条，v2 新口径）**：raw 37.5% → 改写 85.0%（chunk any，配对 +47.5%，p<0.001）；与 v1 一致。
@@ -32,7 +32,7 @@
 - **P6 硬化 + 可观测性**：pydantic-settings；CORS 白名单；非 root uid 10001 + HEALTHCHECK + DB/Redis 绑 127.0.0.1；requirements.lock（CPU torch）；JSON 日志 + `/metrics`；反馈 bad case 导出。
 - **P7 观测闭环 + 门禁**：`prometheus_client` + 多进程聚合；Prometheus 告警/Grafana 仪表盘/Jaeger overlay；可选 OTel（默认关，`X-Trace-ID`）；CI mypy；Docker Smoke 脚本 + 手动 workflow。
 - **仓库清理**：删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 只留生产 `mcp_rag_server.py`；`docs/` 语料冻结不动。
-- **当前门禁**：174 单元 + 4 集成 = 178；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 本地全栈已于 2026-12-21 实测通过（镜像/三容器 healthy/真实对话+SSE+MySQL/Redis/checkpointer/重启持久化，见故事 54），GitHub 托管 runner 上的手动 workflow 未实跑。
+- **当前门禁**：175 单元 + 4 集成 = 179；`ruff` + `mypy`（15 个运行时模块）；CI；Docker Smoke 本地全栈已于 2026-12-21 实测通过（镜像/三容器 healthy/真实对话+SSE+MySQL/Redis/checkpointer/重启持久化，见故事 54），GitHub 托管 runner 上的手动 workflow 未实跑。
 
 **历史故事 → 当前状态对照**（防止被旧数字误导）
 
@@ -45,7 +45,7 @@
 | 故事 13 / 16 / 17 记忆 | AsyncSqliteSaver + MySQL 展示层 | 另加 `SummarizationMiddleware`（20 触发 / 保留 10）+ 租户命名空间 |
 | 故事 32 安全 | 多 key 租户隔离 + thread_id 必填 | 另加生产 fail-closed key、输入边界、pydantic-settings、CORS 白名单 |
 | 故事 34 限流 | 同步 `incr + expire` | P0 改 `redis.asyncio` + Lua 原子脚本（防永久无 TTL），429 Retry-After |
-| 故事 35 测试/CI | 23 个用例、无 lint | 174 单元 + 4 集成；ruff + mypy + CI；Docker Smoke 本地全栈已实测 |
+| 故事 35 测试/CI | 23 个用例、无 lint | 175 单元 + 4 集成；ruff + mypy + CI；Docker Smoke 本地全栈已实测 |
 | 故事 28/33 Docker | 2.42GB、volume 开发 | 非 root uid 10001 + HEALTHCHECK + DB/Redis 127.0.0.1 + requirements.lock + monitoring overlay；2026-12-21 全栈实测（镜像 2.49GB / CONTENT 533MB） |
 
 ## 快速索引
@@ -2822,6 +2822,18 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
   - 4 workers × 5 线程补算 7614 对在本机耗时约 1885s；已给脚本加 `--score-cache`、逐 query 进度、`--skip-rerank` 与 `--latency-only`，下次可复用分数。
 - **收获**：**检索调参看四段漏斗**（候选召回→精排转化→门控误放行→延迟），候选召回涨不一定带来最终命中；相同 `(query, chunk)` 的 reranker 分数可跨配置缓存复用；比较阈值要达到「等正样本接受率」才算公平；**+2.2pp 不显著 + 1.6× 延迟 = 保持默认**，负结果写清楚比硬改默认更有说服力；CPU 延迟测量必须交替配置防漂移，长任务要落盘缓存而不是只靠终端。
 
+### 故事 56：Query 侧 BGE 指令前缀——模型卡建议在自有语料上反而是负收益
+
+- **问题**：`recall_k`/权重/阈值扫描空间有限，下一步试 query 表示层：BGE 中文 v1.5 模型卡建议短 query 检索加指令「为这个句子生成表示以用于检索相关文章：」，文档侧不用加；如果有效，不改索引/金标就能提升召回。
+- **方案**：
+  - `LocalEmbeddings` 新增 `query_prefix` 参数（默认读 `RAG_QUERY_PREFIX`，空字符串）；`embed_query` 只给 query 拼前缀，`embed_documents`/FAISS 索引保持不变；单测用假 `SentenceTransformer` 验证只加 query。
+  - 新增 `eval/query_prefix_experiment.py`：同模型切换空前缀 vs 官方指令，对 267 v3 + 40 留出集 + 45 负样本跑同款 `hybrid_search`（`recall_k=20`、0.7/0.3）候选层；可选 `--rerank` 复用分数缓存后精排/门控/配对 bootstrap。
+- **结果**（候选层，`eval/output/query_prefix_v3.json`）：
+  - baseline：v3 候选召回 **77.9%**、候选 source 88.8%、正样本距离门控空结果 **0.4%**、负样本距离拦截空率 55.6%、留出集 100%。
+  - 前缀：v3 候选召回 **76.8%（-1.1pp）**、候选 source 87.6%、正样本空结果 **3.0%**（约 8 条被 0.96 距离阈值提前误拦）、负样本空率 60.0%、留出集 100%。
+  - 候选层是精排上界且 decline，**未继续花时间补算精排，也未进入父子文档改造**；默认保持 `RAG_QUERY_PREFIX=""`，保留可选开关。
+- **收获**：模型卡建议是通用分布上的结论，**必须在自有语料/查询长度分布上实测**；换 query 表示会改变向量距离分布，和 `MAX_DISTANCE=0.96` 强耦合（正样本空检索从 0.4% 涨到 3.0% 就是信号）；**候选层是上界，上界下降就不必再投精排算力**；负结果也保留脚本/产物并写进文档。
+
 ---
 
 ## 总结
@@ -2879,5 +2891,6 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **评估可信度三补丁** | **多 seed 报告范围（hit 55~70%、answered 80~100%）；多 judge 家族一致率高≠真值，分歧靠人工复核；手工留出集扩到 40 条仍只测检索；用报告脚本汇总防手抄数字** |
 | **Docker 全栈实测** | **`config -q` 通过≠跑通：要验证 uid/HEALTHCHECK/探针/MySQL 行/Redis key/checkpointer/重启；构建缓存随 ARG 取值变化；非 root HOME 与 stdio 子进程 HF_HOME 要兜底；空目录不等于可用缓存** |
 | **检索参数扫描 / 负结果** | **候选召回涨 ≠ 最终命中涨；reranker 分数可按 (query,chunk) 跨配置复用；阈值比较要等接受率；+2.2pp 不显著且 1.6× 延迟就保持默认；CPU 延迟测量要交替配置防主机漂移** |
+| **Query 指令前缀负结果** | **模型卡建议 ≠ 自有数据增益；改 query 表示会改变向量距离门控分布（正样本空检索 0.4%→3.0%）；候选层上界下降就不用再投精排算力** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**

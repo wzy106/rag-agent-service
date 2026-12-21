@@ -7,13 +7,13 @@
 > P7 可观测性闭环（Prometheus/Grafana/Jaeger + OTel）+ 工程门禁（mypy + Docker Smoke）、
 > P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）、
 > P9 全量 Agent 评估与评估可信度（60 条基线+消融、独立 judge 对照、引用语义核验、手工留出集、人工抽检、反馈并入脚本）；
-> P9.1–P9.3 工具轮次护栏、多 seed/三 judge/40 条手工留出集与综合报告；2026-12-21 完成真实 Docker/MySQL/Redis 全栈联调（第十八章）与检索参数扫描（第十九章）。
+> P9.1–P9.3 工具轮次护栏、多 seed/三 judge/40 条手工留出集与综合报告；2026-12-21 完成真实 Docker/MySQL/Redis 全栈联调（第十八章）、检索参数扫描（第十九章）与 Query 侧前缀负结果（第二十章）。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 174 个、集成测试 4 个，共 178 个全部通过：
+> 全部完成后：单元测试 175 个、集成测试 4 个，共 179 个全部通过：
 
 ```bash
-pytest -m "not integration" -q   # 174 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 174 deselected
+pytest -m "not integration" -q   # 175 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 175 deselected
 ruff check .                     # All checks passed!
 mypy                             # Success: no issues found in 15 source files
 ```
@@ -2317,7 +2317,7 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q 
 
 **知识点**：检索调参要看「候选召回上限 → 精排转化 → 门控误放行 → 延迟」四段漏斗，不能只看单一指标；同一 `(query, chunk)` 的 reranker 分数与配置无关，可以跨配置缓存复用；相同候选集下按 threshold 做等接受率比较，避免“多放行正样本”冒充排序提升；配对 bootstrap 区分显著收益与随机波动；CPU 延迟测量必须同轮交替配置，否则主机降频/后台负载会把结论带偏（这次 r40 反而测得更快）；测试集/留出集都有天花板时，负结果同样是结论。
 
-**边界**：留出集正样本 40 条且几乎全在候选池中，无法区分 20/30/40；只测了 `recall_k`/RRF 权重/阈值，未做父子文档、chunk 大小/overlap 与 query 侧 embedding 指令前缀；本机单机 CPU 延迟波动大；本轮 sweep 未保存分数缓存（脚本现已补 `--score-cache` 与逐 query 进度）。
+**边界**：留出集正样本 40 条且几乎全在候选池中，无法区分 20/30/40；只测了 `recall_k`/RRF 权重/阈值，未做父子文档与 chunk 大小/overlap；query 侧 embedding 指令前缀已实测为负结果（第二十章）；本机单机 CPU 延迟波动大；本轮 sweep 未保存分数缓存（脚本现已补 `--score-cache` 与逐 query 进度）。
 
 ### 19.1 修改清单与验证
 
@@ -2334,4 +2334,42 @@ python eval/retrieval_param_sweep.py --skip-rerank          # 候选层
 python eval/retrieval_param_sweep.py --latency-only \
   --configs r20_w70/30,r30_w70/30,r40_w70/30 --latency-sample 6 \
   --output eval/output/retrieval_param_latency_v3.json      # 延迟交替复测
+```
+
+---
+
+## 二十、Query 侧 BGE 指令前缀实验（负结果，2026-12-21）
+
+**问题**：参数扫描（第十九章）显示 `recall_k`/权重/阈值的可调空间有限；下一步试探「查询表示」层：BGE 中文 v1.5 模型卡建议短 query 检索可加指令前缀「为这个句子生成表示以用于检索相关文章：」，且文档侧不需要加指令 → 理论上可以不改 `faiss_index` 与 `gold_chunk_ids`，零重建成本验证。
+
+**方案**：
+- `rag_core/search.py`：新增 `QUERY_PREFIX = os.getenv("RAG_QUERY_PREFIX", "")`；`LocalEmbeddings(model_name, query_prefix=None)` 记录 `self.query_prefix`，`embed_query` 只对 query 拼前缀，`embed_documents`/索引不动；默认空字符串保持现有行为。
+- 新增 `eval/query_prefix_experiment.py`：同一 embedding 对象切换 `query_prefix`（`` vs 官方指令），对 v3 267 + 手工留出集 40 + 负样本 45 计算候选层（`hybrid_search` 同款，recall_k=20、0.7/0.3）；可选 `--rerank` 复用分数缓存 + 多 worker 补算后做精排/门控/配对 bootstrap。
+- 单测 `tests/test_search_cache.py::test_local_embeddings_query_prefix`（假 `SentenceTransformer`）验证前缀只加 query、文档不加。
+
+**候选层结果**（`eval/output/query_prefix_v3.json`）：
+
+| 变体 | v3 候选召回 | v3 候选 source | v3 空结果 | holdout 候选召回 | 负样本距离拦截空率 | 检索均值 |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline（空前缀） | **77.9%**（208/267） | **88.8%** | **0.4%** | 100.0% | 55.6% | 10.1ms |
+| BGE 指令前缀 | 76.8%（-1.1pp） | 87.6%（-1.2pp） | 3.0% | 100.0% | 60.0% | 10.4ms |
+
+- 指令前缀让向量距离分布整体偏移：正样本被 0.96 距离门控提前拦掉的比例从 0.4% 升到 3.0%（约 8 条），负样本被距离门控拦住的比例从 55.6% 升到 60.0%；v3 候选召回与候选 source 都略降，留出集保持不变。
+- **决策**：候选召回是精排上界且已经下降，不再花 ~20 分钟补算精排分数，也不触发父子文档改造；默认 `RAG_QUERY_PREFIX=""`，代码保留可选开关。
+- **边界**：只在自有 docs 语料 + 中文短问题上验证；未测试其他 instruction（英文/自定义前缀）或 bge-m3 等模型；查询指令会改变向量距离分布，若未来启用需重新标定 `MAX_DISTANCE=0.96`。
+
+**知识点**：模型卡推荐是通用分布上的建议（“v1.5 不加指令只轻微下降，短 query 可加”），不代表在自有数据上一定增益；换 query 表示时检索阈值（距离门控）与新分布强耦合，必须连同空结果率一起看；候选层是上界，上界下降时无需再花精排成本验证；负结果保留脚本/产物，方便以后复现。
+
+### 20.1 修改清单与验证
+
+- 新增：`eval/query_prefix_experiment.py`、`eval/output/query_prefix_v3.json`
+- 修改：`rag_core/search.py`（`QUERY_PREFIX` + `LocalEmbeddings.query_prefix` + 实验注释）、`tests/test_search_cache.py`（+1 前缀测试）、`README.md`、`PROJECT_NOTES.md`、`P0_OPTIMIZATION_NOTES.md`、`LESSONS_LEARNED.md`、`.env.example`
+- 验证：
+
+```bash
+ruff check .                              # All checks passed!
+mypy                                      # Success: no issues found in 15 source files
+python -m pytest -m "not integration" -q  # 175 passed, 4 deselected
+python -m pytest -m integration -q        # 4 passed, 175 deselected
+python eval/query_prefix_experiment.py    # 候选层负结果（见上表）
 ```
