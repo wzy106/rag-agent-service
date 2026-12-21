@@ -1,0 +1,199 @@
+{
+  "source": "eval\\output\\agent_eval_v2.jsonl",
+  "judge_model": "claude-haiku-5-5",
+  "n": 60,
+  "answerable": {
+    "n": 20,
+    "tool_called": {
+      "hits": 20,
+      "n": 20,
+      "value": 1.0,
+      "wilson_low": 0.8388698745050667,
+      "wilson_high": 1.0
+    },
+    "retrieval_hit": {
+      "hits": 14,
+      "n": 20,
+      "value": 0.7,
+      "wilson_low": 0.4810232237710206,
+      "wilson_high": 0.854524726031006
+    },
+    "refused": {
+      "hits": 0,
+      "n": 20,
+      "value": 0.0,
+      "wilson_low": 0.0,
+      "wilson_high": 0.16113012549493322
+    },
+    "answered": {
+      "hits": 20,
+      "n": 20,
+      "value": 1.0,
+      "wilson_low": 0.8388698745050667,
+      "wilson_high": 1.0
+    },
+    "faithful": {
+      "hits": 17,
+      "n": 20,
+      "value": 0.85,
+      "wilson_low": 0.6395767041130426,
+      "wilson_high": 0.9476322080405041
+    },
+    "relevant": {
+      "hits": 19,
+      "n": 20,
+      "value": 0.95,
+      "wilson_low": 0.7638641064874331,
+      "wilson_high": 0.9911187805671268
+    },
+    "errors": 0
+  },
+  "negative_easy": {
+    "n": 10,
+    "tool_called": {
+      "hits": 10,
+      "n": 10,
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
+    },
+    "empty_retrieval": {
+      "hits": 10,
+      "n": 10,
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
+    },
+    "refused": {
+      "hits": 10,
+      "n": 10,
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
+    },
+    "refusal_correct": {
+      "hits": 10,
+      "n": 10,
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
+    },
+    "errors": 0
+  },
+  "negative_hard": {
+    "n": 20,
+    "tool_called": {
+      "hits": 20,
+      "n": 20,
+      "value": 1.0,
+      "wilson_low": 0.8388698745050667,
+      "wilson_high": 1.0
+    },
+    "empty_retrieval": {
+      "hits": 13,
+      "n": 20,
+      "value": 0.65,
+      "wilson_low": 0.43285051021946463,
+      "wilson_high": 0.8188104521320554
+    },
+    "refused": {
+      "hits": 20,
+      "n": 20,
+      "value": 1.0,
+      "wilson_low": 0.8388698745050667,
+      "wilson_high": 1.0
+    },
+    "refusal_correct": {
+      "hits": 20,
+      "n": 20,
+      "value": 1.0,
+      "wilson_low": 0.8388698745050667,
+      "wilson_high": 1.0
+    },
+    "errors": 0
+  },
+  "multiturn": {
+    "n": 10,
+    "rewrite_changed": {
+      "hits": 10,
+      "n": 10,
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
+    },
+    "tool_called": {
+      "hits": 10,
+      "n": 10,
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
+    },
+    "retrieval_hit": {
+      "hits": 8,
+      "n": 10,
+      "value": 0.8,
+      "wilson_low": 0.49015684672072335,
+      "wilson_high": 0.9433190520193067
+    },
+    "refused": {
+      "hits": 0,
+      "n": 10,
+      "value": 0.0,
+      "wilson_low": 0.0,
+      "wilson_high": 0.2775401687666166
+    },
+    "answered": {
+      "hits": 10,
+      "n": 10,
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
+    },
+    "faithful": {
+      "hits": 10,
+      "n": 10,
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
+    },
+    "relevant": {
+      "hits": 10,
+      "n": 10,
+      "value": 1.0,
+      "wilson_low": 0.7224598312333834,
+      "wilson_high": 1.0
+    },
+    "errors": 0
+  },
+  "agreement": {
+    "judge_rows_both_llm": 60,
+    "fields": {
+      "context_sufficient": {
+        "n": 60,
+        "agree": 60,
+        "rate": 1.0
+      },
+      "faithful": {
+        "n": 60,
+        "agree": 59,
+        "rate": 0.9833333333333333
+      },
+      "relevant": {
+        "n": 60,
+        "agree": 59,
+        "rate": 0.9833333333333333
+      },
+      "refusal_appropriate": {
+        "n": 60,
+        "agree": 60,
+        "rate": 1.0
+      }
+    },
+    "refused": {
+      "n": 60,
+      "agree": 60,
+      "rate": 1.0
+    }
+  },
+  "elapsed_seconds": 23.0
+}

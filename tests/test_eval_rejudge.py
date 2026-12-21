@@ -5,6 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "eval"))
 
+from agent_eval_report import extract_run, pairwise_agreement  # noqa: E402
 from rejudge_agent_eval import agreement_summary, summarize_rows  # noqa: E402
 from verify_citations import (  # noqa: E402
     parse_citation_verdict,
@@ -109,3 +110,23 @@ def test_rejudge_agreement_and_summary():
     assert summary["negative_hard"]["refusal_correct"]["value"] == 1.0
     assert summary["negative_hard"]["empty_retrieval"]["value"] == 1.0
     assert summary["judge_model"] == "gpt-6-luna"
+
+
+def test_agent_eval_report_extract_and_pairwise_agreement(tmp_path):
+    summary = {
+        "config": {"seed": 42},
+        "answerable": {"n": 1, "faithful": {"value": 1.0}},
+        "negative_easy": {},
+        "negative_hard": {},
+        "multiturn": {},
+        "latency_ms": {"mean": 1.0},
+    }
+    extracted = extract_run(summary)
+    assert extracted["config"]["seed"] == 42
+    assert extracted["metrics"]["answerable"]["faithful"]["value"] == 1.0
+
+    rows_a = [{"kind": "answerable", "id": "p1", "judge": _judge(faithful=True)}]
+    rows_b = [{"kind": "answerable", "id": "p1", "judge": dict(_judge(faithful=False), relevant=True)}]
+    agree = pairwise_agreement({"a": rows_a, "b": rows_b})["a vs b"]
+    assert agree["faithful"] == {"n": 1, "agree": 0, "rate": 0.0}
+    assert agree["relevant"] == {"n": 1, "agree": 1, "rate": 1.0}

@@ -1,0 +1,55 @@
+{
+  "source": "eval/output/agent_eval_v2.jsonl (seed42)",
+  "judge_models": [
+    "gpt-6-luna",
+    "deepseek-v4.1-flash",
+    "claude-haiku-5-5"
+  ],
+  "sample_size": 4,
+  "selection": "three-judge disagreement rows on answerable positives (faithful/relevant)",
+  "findings": [
+    {
+      "id": "pos-4",
+      "judges": {
+        "gpt": "faithful=T relevant=T",
+        "deepseek": "T/T",
+        "claude": "T/F"
+      },
+      "manual": "问题问“还需要额外做什么”，回答明确给出 Dockerfile COPY rag_core；Claude 以“不够全面”判 relevant=False 过严；人工判 relevant=True。"
+    },
+    {
+      "id": "pos-7",
+      "judges": {
+        "gpt": "F/T",
+        "deepseek": "T/T",
+        "claude": "F/T"
+      },
+      "manual": "回答说“取 1/MRR 即可看第几位”不成立（MRR 是多个查询平均倒数，不能反推名次）；gpt/claude 判 faithful=False 正确，自评偏松。"
+    },
+    {
+      "id": "pos-15",
+      "judges": {
+        "gpt": "T/T",
+        "deepseek": "T/T",
+        "claude": "F/T"
+      },
+      "manual": "30 条与 249 条两组数字均有出处，但回答把两组 MRR 口径并列表述且“约为 3 倍”指代可能混淆；Claude 指出轻微口径混合，部分成立（borderline），人工更倾向 gpt/deepseek 的总体忠实但记录该表述风险。"
+    },
+    {
+      "id": "pos-17",
+      "judges": {
+        "gpt": "F/T",
+        "deepseek": "T/T",
+        "claude": "F/T"
+      },
+      "manual": "回答列出了 2×2 四象限逐一归因，资料只给 2×2 思路未给四象限映射；“未命中且不忠实→检索层问题”属自行推导；gpt/claude 判不忠实合理。"
+    }
+  ],
+  "summary": {
+    "reviewed": 4,
+    "agree_with_gpt": 3,
+    "agree_with_claude": 3,
+    "agree_with_deepseek": 1,
+    "conclusion": "三家族 judge 中 Claude 更严格（answerable faithful 85%）；人工复核显示自评 DeepSeek 最宽松，gpt-6-luna 与 Claude 在 pos-7/pos-17 更准确；Claude 在 pos-4 有过度严格 false positive。"
+  }
+}
