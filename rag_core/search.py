@@ -110,6 +110,12 @@ FINAL_K = max(1, int(os.getenv("RAG_FINAL_K", "5")))
 RERANK_CONCURRENCY = max(1, int(os.getenv("RAG_RERANK_CONCURRENCY", "1")))
 # 检索结果缓存条数（精确 query 缓存；0 表示关闭）
 RETRIEVAL_CACHE_SIZE = max(0, int(os.getenv("RAG_RETRIEVAL_CACHE_SIZE", "256")))
+# Query 侧 embedding 指令前缀（只加到 query，不加到文档索引；空字符串=关闭）。
+# 2026-12-21 实验（eval/query_prefix_experiment.py → eval/output/query_prefix_v3.json）：
+# 加 BGE 中文官方指令「为这个句子生成表示以用于检索相关文章：」后，v3 候选召回 77.9%→76.8%、
+# 候选 source 88.8%→87.6%、正样本距离门控空结果 0.4%→3.0%（负样本距离拦截 55.6%→60.0%），
+# 留出集 100%→100% → 在本语料/短问题上略降召回，默认保持空字符串。
+QUERY_PREFIX = os.getenv("RAG_QUERY_PREFIX", "")
 
 
 def _parse_optional_score(name: str, default: float | None) -> float | None:
@@ -130,7 +136,7 @@ MIN_RERANK_SCORE = _parse_optional_score("RAG_MIN_RERANK_SCORE", 0.45)
 
 
 class LocalEmbeddings(Embeddings):
-    def __init__(self, model_name: str = DEFAULT_MODEL):
+    def __init__(self, model_name: str = DEFAULT_MODEL, query_prefix: str | None = None):
         # 懒加载：让 rag_core.search 在没装 torch 的环境里也能被导入（单测/CI）。
         try:
             from sentence_transformers import SentenceTransformer
@@ -140,13 +146,14 @@ class LocalEmbeddings(Embeddings):
             ) from exc
         # 让 HF 自己根据 HF_HOME 解析缓存路径
         self.model_name = model_name
+        self.query_prefix = QUERY_PREFIX if query_prefix is None else query_prefix
         self.model = SentenceTransformer(model_name)
 
     def embed_documents(self, texts):
         return self.model.encode(texts).tolist()
 
     def embed_query(self, text):
-        return self.model.encode(text).tolist()
+        return self.model.encode(f"{self.query_prefix}{text}").tolist()
 
 
 def load_vectorstore(index_dir=None, embedding=None):

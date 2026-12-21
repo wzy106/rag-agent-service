@@ -1,0 +1,107 @@
+{
+  "config": {
+    "test_set": "eval/test_set_v3_gold.json",
+    "holdout": "eval/holdout_manual_v2.json",
+    "negatives": [
+      "eval/negatives.json",
+      "eval/negatives_hard.json"
+    ],
+    "prefix": "为这个句子生成表示以用于检索相关文章：",
+    "recall_k": 20,
+    "final_k": 5,
+    "threshold": 0.45,
+    "rerank": false
+  },
+  "candidate": {
+    "baseline": {
+      "v3": {
+        "candidate_recall": {
+          "hits": 208,
+          "n": 267,
+          "value": 0.7790262172284644
+        },
+        "candidate_source_strict": {
+          "hits": 237,
+          "n": 267,
+          "value": 0.8876404494382022
+        },
+        "empty_rate": {
+          "hits": 1,
+          "n": 267,
+          "value": 0.003745318352059925
+        },
+        "candidate_count_mean": 19.925093632958802
+      },
+      "holdout": {
+        "candidate_recall": {
+          "hits": 40,
+          "n": 40,
+          "value": 1.0
+        },
+        "candidate_source_strict": {
+          "hits": 40,
+          "n": 40,
+          "value": 1.0
+        },
+        "empty_rate": {
+          "hits": 0,
+          "n": 40,
+          "value": 0.0
+        },
+        "candidate_count_mean": 20.0
+      },
+      "negatives_empty_rate": {
+        "hits": 25,
+        "n": 45,
+        "value": 0.5555555555555556
+      },
+      "retrieval_ms_mean": 10.071604829425434,
+      "retrieval_ms_median": 9.636099995987024
+    },
+    "prefix": {
+      "v3": {
+        "candidate_recall": {
+          "hits": 205,
+          "n": 267,
+          "value": 0.7677902621722846
+        },
+        "candidate_source_strict": {
+          "hits": 234,
+          "n": 267,
+          "value": 0.8764044943820225
+        },
+        "empty_rate": {
+          "hits": 8,
+          "n": 267,
+          "value": 0.0299625468164794
+        },
+        "candidate_count_mean": 19.40074906367041
+      },
+      "holdout": {
+        "candidate_recall": {
+          "hits": 40,
+          "n": 40,
+          "value": 1.0
+        },
+        "candidate_source_strict": {
+          "hits": 40,
+          "n": 40,
+          "value": 1.0
+        },
+        "empty_rate": {
+          "hits": 0,
+          "n": 40,
+          "value": 0.0
+        },
+        "candidate_count_mean": 20.0
+      },
+      "negatives_empty_rate": {
+        "hits": 27,
+        "n": 45,
+        "value": 0.6
+      },
+      "retrieval_ms_mean": 10.402710795440065,
+      "retrieval_ms_median": 10.18119999935152
+    }
+  }
+}

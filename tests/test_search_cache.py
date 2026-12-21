@@ -156,3 +156,35 @@ def test_rerank_concurrency_is_limited(monkeypatch):
         t.join()
 
     assert fake.max_active == 1
+
+
+def test_local_embeddings_query_prefix(monkeypatch):
+    """query 侧指令前缀只加到 query，不加到文档（不改变索引）。"""
+    encoded = []
+
+    class _Vec:
+        def tolist(self):
+            return [0.1, 0.2]
+
+    class FakeModel:
+        def __init__(self, model_name):
+            self.model_name = model_name
+
+        def encode(self, text):
+            encoded.append(text)
+            return _Vec()
+
+    import sys as _sys
+    import types as _types
+
+    fake_module = _types.SimpleNamespace(SentenceTransformer=FakeModel)
+    monkeypatch.setitem(_sys.modules, "sentence_transformers", fake_module)
+
+    plain = s.LocalEmbeddings("fake-model", query_prefix="")
+    plain.embed_query("MMR 是什么？")
+    assert encoded[-1] == "MMR 是什么？"
+
+    prefixed = s.LocalEmbeddings("fake-model", query_prefix="为这个句子生成表示以用于检索相关文章：")
+    prefixed.embed_query("MMR 是什么？")
+    assert encoded[-1] == "为这个句子生成表示以用于检索相关文章：MMR 是什么？"
+    assert prefixed.query_prefix != ""
