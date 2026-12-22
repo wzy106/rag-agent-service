@@ -32,7 +32,7 @@
 - **P6 硬化 + 可观测性**：pydantic-settings；CORS 白名单；非 root uid 10001 + HEALTHCHECK + DB/Redis 绑 127.0.0.1；requirements.lock（CPU torch）；JSON 日志 + `/metrics`；反馈 bad case 导出。
 - **P7 观测闭环 + 门禁**：`prometheus_client` + 多进程聚合；Prometheus 告警/Grafana 仪表盘/Jaeger overlay；可选 OTel（默认关，`X-Trace-ID`）；CI mypy；Docker Smoke 脚本 + 手动 workflow。
 - **仓库清理**：删除早期学习/临时脚本（`first_test/`、`langchain_test/`、`langgraph_test/`、`stream_test/`、`rag_api/test/`、`usage_log.md`、`mcp_test/` 非生产脚本），`mcp_test/` 只留生产 `mcp_rag_server.py`；`docs/` 语料冻结不动。
-- **当前门禁**：182 单元 + 4 集成 = 186；`ruff` + `mypy`（16 个运行时模块）；CI；Docker 五容器全栈已于 2026-12-21 实测通过（mysql/redis/postgres/mcp-rag/agent-api 2 workers + 真实对话/SSE/MySQL/Postgres checkpointer/过期清理/MCP metrics/重启持久化，见故事 54、57），GitHub 托管 runner 上的手动 workflow 未实跑。
+- **当前门禁**：199 单元 + 4 集成 = 203；`ruff` + `mypy`（17 个运行时模块）；CI；Docker 五容器全栈已于 2026-12-21 实测通过（mysql/redis/postgres/mcp-rag/agent-api 2 workers + 真实对话/SSE/MySQL/Postgres checkpointer/过期清理/MCP metrics/重启持久化，见故事 54、57），GitHub 托管 runner 的 Docker Smoke 已实跑（见故事 62）。
 
 **历史故事 → 当前状态对照**（防止被旧数字误导）
 
@@ -45,7 +45,7 @@
 | 故事 13 / 16 / 17 记忆 | AsyncSqliteSaver + MySQL 展示层 | 另加 `SummarizationMiddleware`（20 触发 / 保留 10）+ 租户命名空间 |
 | 故事 32 安全 | 多 key 租户隔离 + thread_id 必填 | 另加生产 fail-closed key、输入边界、pydantic-settings、CORS 白名单 |
 | 故事 34 限流 | 同步 `incr + expire` | P0 改 `redis.asyncio` + Lua 原子脚本（防永久无 TTL），429 Retry-After |
-| 故事 35 测试/CI | 23 个用例、无 lint | 182 单元 + 4 集成；ruff + mypy + CI；Docker 五容器全栈已实测 |
+| 故事 35 测试/CI | 23 个用例、无 lint | 199 单元 + 4 集成；ruff + mypy（17 模块）+ CI；Docker 五容器全栈与托管 runner Docker Smoke 已实测 |
 | 故事 28/33 Docker | 2.42GB、volume 开发 | 非 root uid 10001 + HEALTHCHECK + DB/Redis 127.0.0.1 + requirements.lock + monitoring overlay；2026-12-21 全栈实测（镜像 2.49GB / CONTENT 533MB） |
 
 ## 快速索引
@@ -2891,6 +2891,28 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
   - 新增 1 个单测（多 token 只记一次）→ 187 单元 + 4 集成 = 191。
 - **收获**：延迟指标必须匹配语义——HTTP duration 对 SSE 只到响应头，TTFT 要在首个 token chunk 处单独记；告警阈值按路由语义分档（普通/探针 5s、非流式 LLM 30s、流式首包 20s），并让直方图桶覆盖阈值附近；阈值是工程起点，基于小样本实测 + 余量，生产要按流量分布复标定；低流量 Prometheus 分位验证要警惕 counter reset 与新 series 首采样。
 
+### 故事 61：MCP 独立服务的边界鉴权与限流（2026-12-22，P10.4）
+
+- **问题**：MCP 从 API 内部 stdio 子进程拆成独立 streamable-http 服务后，`/mcp` 端口上没有鉴权、没有限流；任何能访问 `mcp-rag:8001` 的进程都能直接调用 `search_knowledge` 消耗 CPU/rerank 资源。
+- **方案**（`rag_core/mcp_guard.py` 纯 ASGI 中间件，`mcp_rag_server.py` 挂载；子 agent 实现 + 主会话审查/复验）：
+  - 鉴权：`MCP_AUTH_TOKEN` 默认空（本地兼容）；设置后仅 `/mcp`（含前缀）要求唯一 Bearer 头，期望 token 只存 SHA-256，双方摘要后 `hmac.compare_digest`；缺失/错误 401 JSON + `WWW-Authenticate: Bearer`，计 `rag_mcp_auth_failures_total`；启动日志不打印 token。
+  - 限流：`MCP_RATE_LIMIT_PER_MINUTE` 默认 60、`0` 关闭；进程内固定窗口 60s，key 启用鉴权时为 `token:<sha256>`、否则 `ip:<client host>`（不存明文）；锁保护 + 过期清理 + key 上限防内存膨胀；429 JSON + `Retry-After`，计 `rag_mcp_rate_limited_total`；鉴权失败不占配额；`/healthz` `/metrics` 豁免。
+  - API 侧 `_mcp_connection_config()` 仅在 `MCP_URL` 且 token 非空时加 `headers={"Authorization": "Bearer ..."}`；stdio/空 token 完全向后兼容；compose 同时给 `mcp-rag`/`agent-api` 传配置。
+- **实测（本地 compose 5 容器，`MCP_AUTH_TOKEN=smoke-mcp-token`、限流 30/min）**：
+  - 免鉴权路径：`/healthz` 200、`/metrics` 200；`/mcp` 无 token 401、错 token 401（`rag_mcp_auth_failures_total=2`）、正确 token 进入 FastMCP（空 body 返回 400 校验错误）。
+  - API 端到端：`/readyz` 200（带 token 完成 initialize/tools list），真实 `/chat` 13.5s 成功（5 citations，512 字符），MCP `rag_mcp_tool_calls_total=3`，启动日志 `auth=on，rate_limit=30/min（仅 /mcp）`。
+  - 限流：有效 token 连续 45 次 POST `/mcp`，前 17 次进入应用（400），后 28 次 429，首个 `Retry-After: 33`，`rag_mcp_rate_limited_total=28`。
+  - 测试：新增 `tests/test_mcp_guard.py` 12 个单测（配置、窗口、隔离、线程安全、401/429/Retry-After、探针豁免、指标、API headers）→ 199 单元 + 4 集成 = 203；mypy 16→17 模块。
+- **收获**：拆分独立服务后要同时补边界护栏——认证（401）与配额（429）是服务自己的职责，不能默认内网安全；token 只存摘要、比较走常量时间；限流 key 不应保存明文/高基数信息；独立服务的 `/healthz` `/metrics` 要豁免，否则探针/抓取会耗尽配额；当前进程内限流只适用于单 MCP 进程，多副本需共享存储或网关层限流。
+
+### 故事 62：GitHub 托管 runner 的 Docker Smoke 首次实跑——本地 `.env` 假设被 clean checkout 打脸（2026-12-22）
+
+- **问题**：`Docker Smoke` workflow 一直只在本地验证等价脚本，没在 GitHub 托管 runner 上真实跑过。
+- **第一次实跑**（run `51033715293`，head `59e7ccc`，~8m35s）：镜像构建成功（8m11s），非 root uid 10001、HEALTHCHECK 通过；在 `Validate compose config` 失败：`env file .../.env not found`，后续 `Import check as non-root` 被跳过。
+- **根因**：`docker-compose.yml` 的 `agent-api.env_file: .env` 要求 `.env` 存在，而 `.env` 在 `.gitignore` 中；本地有 `.env` 所以 `docker compose config -q` 一直通过，托管 runner clean checkout 没有它。工作流顺序还导致后面的 import 检查没执行。
+- **修复**：`.github/workflows/docker-smoke.yml` 在 compose 校验前 `cp .env.example .env` 生成占位模板（本地临时目录已验证 base + monitoring config 通过）；推送到 `5f94352` 后第二次 dispatch（run `51037139713`，10:43:23Z→10:49:29Z，约 6m06s）全部步骤 success：Build image 5m34s、非 root/HEALTHCHECK、base+monitoring compose config、非 root import 均通过。
+- **收获**：CI 里“本地通过”不等于 clean checkout 通过——gitignored 文件（`.env`、缓存、本地模型）必须由 workflow 显式准备或提供 fallback；`compose config -q` 也会校验 `env_file` 路径存在；关键步骤被放在可能失败的前置步骤之后会被跳过，日志里要看 skipped；托管 runner 的构建能力/时长（~8min）要实跑才知道。触发/监控可用 GitHub REST API + `git credential fill`（凭证只在进程内使用，不输出）。
+
 ---
 
 ## 总结
@@ -2953,5 +2975,6 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **监控实跑 / 跨服务 trace 传播** | **`compose config` ≠ 监控可用：实跑查 target/规则/datasource uid/真实 traceId/告警 firing；MCP 后台任务冻结 ContextVar，trace 走 JSON-RPC `_meta`（FastMCP `request_ctx.meta`），HTTP header 会被长连接会话污染；故障注入顺带暴露 worker 退出与阈值过敏感** |
 | **长生命周期客户端 / cancel scope** | **anyio task group 是任务绑定的：谁进入谁承担取消、也必须同一任务退出；MCP session 放独立 owner 任务，依赖断连只杀 owner 不拖垮 lifespan/worker；探针不仅读 ready，还要触发后台单飞重连** |
 | **流式延迟指标 / 告警分档** | **StreamingResponse 先发响应头，BaseHTTPMiddleware 的 duration 只到响应建立；TTFT 要在首个 token chunk 单独记；告警按路由语义分档（5s/30s/20s）且桶覆盖阈值；低流量分位验证防 counter reset 与新 series 失真** |
+| **独立服务边界护栏 / CI clean checkout** | **拆出独立 MCP 服务后自加 Bearer 鉴权（摘要+常量时间）与限流（429+Retry-After、健康/指标豁免、低基数指标）；托管 runner 没有 gitignored `.env`，workflow 需用 `.env.example` 生成占位配置并关注被跳过步骤** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**

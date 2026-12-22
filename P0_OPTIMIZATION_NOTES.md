@@ -1964,7 +1964,7 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 1. **API 余额恢复后补跑 `eval_agent.py`**：完成 60 条全链路评估，并跑 `--sufficiency` / `--no-rewrite` 消融，校准充分性 prompt。
 2. **MCP 独立 HTTP 服务**：与 API 拆分，补超时/重试/熔断，并把 MCP 侧检索/rerank 指标与 span 接入主监控。
 3. **Checkpointer 扩展与清理**：Postgres checkpointer 支持多 worker；过期 checkpoint/thread 清理。
-4. **工程门禁补全**：全量传递依赖哈希 lock；mypy 已扩到全部 16 个运行时模块（含 P10 `rag_core/checkpointing.py`），脚本 / `eval/` / 测试仍待覆盖；Docker 五容器冒烟本地已于 2026-12-21 跑通（第十八/二十一章），仍待在 GitHub 托管 runner 上跑通并作为发布前 gate。
+4. **工程门禁补全**：全量传递依赖哈希 lock；mypy 已扩到 17 个运行时模块（含 `checkpointing.py`/`mcp_guard.py`），脚本 / `eval/` / 测试仍待覆盖；Docker 五容器冒烟本地已于 2026-12-21 跑通，GitHub 托管 runner 的 Docker Smoke 已于 2026-12-22 实跑成功（run `51037139713`，见第二十五章）。
 5. **检索质量路线**：父子文档检索、chunk 参数；残余 hard 负样本的回答层充分性阈值/样本校准（当前 prompt 未完全标定）。
 6. **评估可信度**：独立 judge 模型对照、人工标注留出集、多轮评估集扩充（当前 40 条同模型生成）。
 7. **产品闭环**：反馈 JSONL 人工复核后自动并入评估集；引用语义核验（引用是否真的支撑结论）；前端 Playwright 冒烟。
@@ -2410,7 +2410,7 @@ python eval/query_prefix_experiment.py    # 候选层负结果（见上表）
 
 **知识点**：多 worker 共享状态必须用共享存储（Postgres），SQLite 适合单进程；`AsyncPostgresSaver.setup()` 非并发安全，多 worker 启动需 advisory lock；LangGraph checkpoint_id 是时间有序 UUIDv6，可直接做字典序过期比较；`adelete_thread` 各后端删表不同（SQLite: checkpoints/writes；Postgres: checkpoints/checkpoint_blobs/checkpoint_writes）；`prometheus_client` 多进程模式靠 `PROMETHEUS_MULTIPROC_DIR` mmap 文件聚合，启动前必须清空旧文件；httpx AsyncClient 的 event hook 必须是 async；W3C `traceparent` 可手工用 OTel propagate inject/extract 跨 HTTP 服务串联 trace；MCP `streamable-http` 比 stdio 子进程更适合服务化（重连不需重载模型）；Docker 构建缓存会被 requirements.lock 变更整体失效，拆分慢源依赖可大幅降构建时间。
 
-**边界**：MCP 服务尚无独立鉴权/限流/水平扩缩；监控 overlay 只过配置校验未起 Prometheus/Grafana/Jaeger（trace 链路有单测但未在 Jaeger 实看）；Grafana 仪表盘未加 MCP 面板；过期清理在多 worker 会重复执行（删除幂等，未加分布式锁）；本地默认仍 SQLite 单进程。
+**边界**：MCP 服务尚无独立鉴权/限流/水平扩缩（鉴权/限流已在第二十五章补齐）；监控 overlay 只过配置校验未起 Prometheus/Grafana/Jaeger（trace 链路有单测但未在 Jaeger 实看）；Grafana 仪表盘未加 MCP 面板；过期清理在多 worker 会重复执行（删除幂等，未加分布式锁）；本地默认仍 SQLite 单进程。
 
 ### 21.1 修改清单与验证
 
@@ -2494,7 +2494,38 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 
 **知识点**：anyio/asyncio 的 cancel scope 和 task group 是任务绑定的：谁 `__aenter__` 谁承担子任务失败时的取消，也必须由同一任务 `__aexit__`；把长生命周期客户端放进独立 owner 任务，可以在依赖故障时把“取消”限制在 owner 内部，避免污染宿主进程的 lifespan/请求任务。探针只读就绪状态会在故障时形成“没流量→不再重连”的死锁，应让探针触发后台单飞重建并把结果反馈到下一次探针；后台重连要防重入并在 shutdown 时取消。
 
-**边界**：MCP 停机期间请求快速返回 500 友好错误（不是排队等待）；后台重连只在 `/readyz` 探活、ping 失败或下一次请求时触发，不会主动秒级恢复；owner 任务隔离只保护进程，不改变 MCP 服务独立鉴权/限流仍缺失的现状；`HighHttpLatencyP95` 阈值已在第二十四章按 path 调优。
+**边界**：MCP 停机期间请求快速返回 500 友好错误（不是排队等待）；后台重连只在 `/readyz` 探活、ping 失败或下一次请求时触发，不会主动秒级恢复；owner 任务隔离只保护进程，不改变 MCP 服务独立鉴权/限流仍缺失的现状（鉴权/限流已在第二十五章补齐）；`HighHttpLatencyP95` 阈值已在第二十四章按 path 调优。
+
+---
+
+## 二十五、P10.4：MCP 服务边界鉴权/限流 + GitHub 托管 runner Docker Smoke 实跑（2026-12-22）
+
+**问题**：
+1. MCP 独立服务拆出后 `/mcp` 端口无鉴权、无独立限流，任何能访问 `mcp-rag:8001` 的客户端都能直接调用 `search_knowledge`；
+2. `.github/workflows/docker-smoke.yml` 手动 workflow 从未在 GitHub 托管 runner 实跑，此前只有本地等价脚本验证。
+
+**方案 A：MCP 服务边界护栏**（子 agent 在独立 worktree 实现，主会话审查/合并/复验）：
+- 新增 `rag_core/mcp_guard.py`（纯 ASGI 中间件，不触发模型加载）：`MCPGuardMiddleware` + `FixedWindowRateLimiter` + `load_mcp_guard_config`。
+- 鉴权：`MCP_AUTH_TOKEN` 默认空=不启用鉴权（本地兼容）；设置后仅 `/mcp`（含子路径前缀）要求唯一 `Authorization: Bearer <token>`（重复 Authorization 头视为无效）；期望 token 只保存 SHA-256，比较时双方 SHA-256 后 `hmac.compare_digest`；缺失/错误返回 401 JSON + `WWW-Authenticate: Bearer`，累加 `rag_mcp_auth_failures_total`。
+- 限流：`MCP_RATE_LIMIT_PER_MINUTE` 默认 60，`0` 关闭；进程内固定窗口 60s，按 key 隔离（启用鉴权时 `token:<sha256>`，否则 `ip:<client host>`，不存明文）；`threading.Lock` 线程安全 + 过期清理 + 最多 4096 key 防内存无界；超限返回 429 JSON + `Retry-After`，累加 `rag_mcp_rate_limited_total`；鉴权失败不消耗配额；`/healthz`、`/metrics` 永远免鉴权且不占配额。
+- API 侧 `api_agent._mcp_connection_config()` 仅在 `MCP_URL` 且 `MCP_AUTH_TOKEN` 非空时给 streamable_http 加 `headers={"Authorization": "Bearer ..."}`；stdio 回退/空 token 向后兼容；启动日志只打印 auth on/off 与限流值，不打印 token。
+- 配置：`Settings` 增加 `mcp_auth_token` / `mcp_rate_limit_per_minute`（`ge=0`）；compose 给 `mcp-rag`/`agent-api` 传同名变量；`.env.example` 文档化；`pyproject.toml` mypy 列表加入 `rag_core/mcp_guard.py`（16→17）。
+- 测试：`tests/test_mcp_guard.py` 12 个单测（配置解析、固定窗口/隔离/重置/线程安全/0 关闭、空 token 放行与按 host 限流、探针豁免不占配额、Bearer 校验与失败指标、鉴权失败不占配额、429+Retry-After 与窗口重置、默认 METRICS、Starlette 接线、API headers 仅 token 设置时附带）→ 单元 187→199。
+
+**实测 A（本地 Docker Desktop，主栈 5 容器，`MCP_AUTH_TOKEN=smoke-mcp-token`、`MCP_RATE_LIMIT_PER_MINUTE=30`）**：
+- 边界：`/healthz` 200、`/metrics` 200（无 token）；`/mcp` 无 token 401、错 token 401（各计一次 `rag_mcp_auth_failures_total=2`）、正确 token 进入 FastMCP（空 JSON-RPC body 返回 400 校验错误）。
+- 端到端：`/readyz` 200（API 带 token 完成 MCP initialize/tools list），真实 `/chat` 13.5s 成功（512 字符回答 + 5 条 citations）；MCP `/metrics` `rag_mcp_tool_calls_total{tool="search_knowledge"}=3`，启动日志 `边界护栏：auth=on，rate_limit=30/min（仅 /mcp）`。
+- 限流：有效 token 连续 POST `/mcp` 45 次，前 17 次进入应用（400 校验），后 28 次 429，首个 429 `Retry-After: 33`（窗口已消耗 27s），`rag_mcp_rate_limited_total=28`。
+- 收尾 `docker compose down`；`ruff`、`mypy`（17 文件）、`pytest -m "not integration"` **199 passed**、`pytest -m integration` **4 passed**。
+
+**方案 B：GitHub 托管 runner Docker Smoke 实跑**（子 agent 经 GitHub REST API dispatch + 轮询，凭证仅进程内使用）：
+- 第一次实跑 run `51033715293`（head `59e7ccc`，2026-12-22 10:26:01Z→10:34:36Z，约 8m35s）：`Build image` 成功（约 8m11s）、`Check non-root user and HEALTHCHECK` 成功（uid=10001，HEALTHCHECK 存在）；失败于 `Validate compose config (base + monitoring)`：`env file .../.env not found`；后续 `Import check as non-root` 被跳过。
+- 根因：`agent-api.env_file: .env` 要求 `.env` 存在，但 `.env` 在 `.gitignore` 中；本地有 `.env` 所以 `docker compose config -q` 一直通过，托管 runner clean checkout 没有它。
+- 修复：`.github/workflows/docker-smoke.yml` 在 compose 校验前 `cp .env.example .env` 生成占位模板（本地临时目录验证 base+monitoring config 通过）；与 MCP 鉴权改动（commit `36269ea`）一起推送后，以 commit `5f94352` 在新 main 重新 dispatch run `51037139713`（2026-12-22 10:43:23Z→10:49:29Z，约 6m06s）：**全部步骤 success**——Build image 5m34s、Check non-root user and HEALTHCHECK（`uid=10001` + HEALTHCHECK 存在）、Validate compose config（base + monitoring）、Import check as non-root（import `api_agent`/`metrics`/`tracing`）均通过。
+
+**知识点**：独立服务拆出后要自建边界护栏：认证（401+WWW-Authenticate）与限流（429+Retry-After）是服务自己的职责；token 只存摘要、常量时间比较、不落日志；限流 key 不存明文/高基数、内存结构要有上限与清理；健康检查/指标抓取路径必须豁免配额。CI clean checkout 与本地工作区的差异（gitignored `.env`/缓存/模型）是托管 runner 首跑最常见的失败源；workflow 步骤顺序导致后续 step 被跳过时不能只看整体红绿，要展开每个 step。GitHub Actions 可用 REST API 无 gh CLI 触发/轮询，凭证用 `git credential fill` 仅在进程内放入 Authorization 头。
+
+**边界**：MCP 鉴权默认空 token=开放，生产需配置 `MCP_AUTH_TOKEN`；限流为单 MCP 进程内固定窗口（有 2× 突发边界；多副本需共享存储/网关限流）；`/metrics` 仍开放；新增 `rag_mcp_auth_failures_total`/`rag_mcp_rate_limited_total` 尚未加告警/面板。
 
 ---
 
