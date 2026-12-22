@@ -24,11 +24,10 @@ from rag_core.search import (
 )
 from rag_core.ingestion import ensure_index
 from rag_core.metrics import METRICS
-from rag_core.tracing import TraceContextMiddleware, setup_tracing, start_span
+from rag_core.tracing import setup_tracing, start_span
 
 import anyio
 from fastmcp import FastMCP
-from starlette.middleware import Middleware
 from starlette.responses import JSONResponse, PlainTextResponse
 
 print(f"[RAG Server] HF_HOME={os.environ.get('HF_HOME')}", file=sys.stderr)
@@ -133,7 +132,6 @@ if __name__ == "__main__":
             host=host,
             port=port,
             path=path,
-            middleware=[Middleware(TraceContextMiddleware)],
             allowed_hosts=allowed_hosts,
         )
     else:

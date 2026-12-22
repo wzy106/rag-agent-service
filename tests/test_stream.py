@@ -531,7 +531,7 @@ def test_mcp_connection_config_switches_between_http_and_stdio(monkeypatch):
     http_cfg = m._mcp_connection_config()
     assert http_cfg["transport"] == "streamable_http"
     assert http_cfg["url"] == "http://mcp-rag:8001/mcp"
-    assert http_cfg["httpx_client_factory"] is m._mcp_httpx_client_factory
+    assert "httpx_client_factory" not in http_cfg
 
     monkeypatch.setattr(m, "MCP_URL", "")
     stdio_cfg = m._mcp_connection_config()
@@ -539,14 +539,59 @@ def test_mcp_connection_config_switches_between_http_and_stdio(monkeypatch):
     assert stdio_cfg["args"][-1].endswith("mcp_rag_server.py")
 
 
-def test_inject_traceparent_sets_request_headers(monkeypatch):
-    class _Req:
-        def __init__(self):
-            self.headers = {}
+def test_install_trace_meta_injects_meta_into_call_tool():
+    """包装后的 session.call_tool 把共享槽位里的 traceparent 写进请求 _meta。"""
+    seen = {}
 
-    monkeypatch.setattr(
-        m, "_trace_carrier", lambda: {"traceparent": "00-abc-def-01"}
-    )
-    req = _Req()
-    asyncio.run(m._inject_traceparent(req))
-    assert req.headers["traceparent"] == "00-abc-def-01"
+    class _Session:
+        async def call_tool(self, name, arguments=None, **kwargs):
+            seen["name"] = name
+            seen["meta"] = kwargs.get("meta")
+            return "ok"
+
+    session = _Session()
+    headers = {"traceparent": "00-abc-def-01"}
+    m._install_trace_meta(session, headers)
+    m._install_trace_meta(session, headers)  # 重复安装不应套娃
+    result = asyncio.run(session.call_tool("search_knowledge", {"query": "q"}))
+    assert result == "ok"
+    assert seen["meta"] == {"traceparent": "00-abc-def-01"}
+
+    # 无传播头时不添加空 meta
+    seen.clear()
+    headers.clear()
+    asyncio.run(session.call_tool("search_knowledge", {"query": "q"}))
+    assert seen["meta"] is None
+
+
+def test_mcp_manager_propagates_trace_headers_during_call(monkeypatch):
+    """call() 捕获当前 trace 上下文供包装后的 call_tool 写进 _meta，结束后必须清理。"""
+    seen = {}
+    holder = {}
+
+    class _TraceTool:
+        name = "search_knowledge"
+        description = "fake"
+        args_schema = _FakeArgs
+
+        async def ainvoke(self, args):
+            seen[args["query"]] = dict(holder["mgr"]._trace_headers)
+            return "ok"
+
+    async def fake_load(session):
+        return [_TraceTool()]
+
+    monkeypatch.setattr(m, "load_mcp_tools", fake_load)
+    monkeypatch.setattr(m, "_trace_carrier", lambda: {"traceparent": "00-aaa-bbb-01"})
+    manager = m.McpSessionManager(_FakeClient())  # type: ignore[arg-type]
+    holder["mgr"] = manager
+
+    async def scenario():
+        await manager.start()
+        result = await manager.call("search_knowledge", {"query": "q"})
+        return result, dict(manager._trace_headers)
+
+    result, leftover = asyncio.run(scenario())
+    assert result == "ok"
+    assert seen["q"] == {"traceparent": "00-aaa-bbb-01"}
+    assert leftover == {}

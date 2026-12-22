@@ -736,11 +736,15 @@ class McpSessionManager:
         self._tools: dict[str, Any] = {}
         self._lock = asyncio.Lock()
         self._generation = 0
+        # 跨调用 MCP 工具（串行化后由 _install_trace_meta 读取传播头写进 _meta）
+        self._trace_lock = asyncio.Lock()
+        self._trace_headers: dict[str, str] = {}
 
     async def _open(self):
         cm = self._client.session(self._server_name)
         session = await cm.__aenter__()
         try:
+            _install_trace_meta(session, self._trace_headers)
             tools = await load_mcp_tools(session)
         except BaseException as e:
             # 打开失败必须回收已进入的 session，避免留下孤儿 MCP 子进程
@@ -818,17 +822,24 @@ class McpSessionManager:
         started = time.perf_counter()
         try:
             with start_span("mcp.call_tool", {"mcp.tool.name": name}):
-                try:
-                    return await tool.ainvoke(args)
-                except Exception as e:
-                    METRICS.inc("rag_mcp_call_retries_total", tool=name)
-                    print(f"[MCP] 工具 {name} 调用失败，重建 session 后重试一次：{type(e).__name__}: {e}")
-                    await self._reconnect_if_stale(generation)
+                carrier = _trace_carrier()
+                async with self._trace_lock:
+                    self._trace_headers.clear()
+                    self._trace_headers.update(carrier)
                     try:
-                        return await self._get(name).ainvoke(args)
-                    except Exception:
-                        METRICS.inc("rag_mcp_call_errors_total", tool=name)
-                        raise
+                        try:
+                            return await tool.ainvoke(args)
+                        except Exception as e:
+                            METRICS.inc("rag_mcp_call_retries_total", tool=name)
+                            print(f"[MCP] 工具 {name} 调用失败，重建 session 后重试一次：{type(e).__name__}: {e}")
+                            await self._reconnect_if_stale(generation)
+                            try:
+                                return await self._get(name).ainvoke(args)
+                            except Exception:
+                                METRICS.inc("rag_mcp_call_errors_total", tool=name)
+                                raise
+                    finally:
+                        self._trace_headers.clear()
         finally:
             METRICS.observe("rag_mcp_call_duration_seconds", time.perf_counter() - started, tool=name)
 
@@ -861,19 +872,34 @@ def _trace_carrier() -> dict[str, str]:
         return {}
 
 
-async def _inject_traceparent(request) -> None:
-    """httpx AsyncClient request hook：把当前 trace 上下文写入 MCP HTTP 请求头。"""
-    for key, value in _trace_carrier().items():
-        request.headers[key] = value
+# 跨服务追踪上下文通过 MCP 协议的 JSON-RPC `_meta`（traceparent/tracestate）传递：
+# FastMCP 服务端会在 tools/call 的 span 上读取 `_meta` 作为父上下文。不依赖
+# HTTP 头是因为 MCP SDK 的 streamable-http 传输在后台任务里发请求，子任务
+# 复制的是会话建立时的 ContextVar，拿不到当前调用任务的 OTel 上下文。
+# 因此在 call() 里按调用捕获传播头、串行化工具调用，再由包装后的
+# session.call_tool 把传播头写进每次调用的 `_meta`。
+def _install_trace_meta(session, trace_headers: dict[str, str]) -> None:
+    """包装 session.call_tool：把当前调用捕获的 trace 上下文写入 MCP `_meta`。"""
+    original = getattr(session, "call_tool", None)
+    if original is None or getattr(original, "_rag_trace_wrapped", False):
+        return
 
+    async def call_tool_with_trace(*args, **kwargs):
+        carrier = dict(trace_headers)
+        if carrier:
+            meta = dict(kwargs.get("meta") or {})
+            if "traceparent" in carrier:
+                meta.setdefault("traceparent", carrier["traceparent"])
+            if "tracestate" in carrier:
+                meta.setdefault("tracestate", carrier["tracestate"])
+            kwargs["meta"] = meta
+        return await original(*args, **kwargs)
 
-def _mcp_httpx_client_factory(headers=None, timeout=None, auth=None):
-    """streamable-http MCP 客户端：沿用 MCP SDK 默认配置并附加 traceparent 注入。"""
-    from mcp.client.streamable_http import create_mcp_http_client
-
-    client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
-    client.event_hooks["request"].append(_inject_traceparent)
-    return client
+    setattr(call_tool_with_trace, "_rag_trace_wrapped", True)
+    try:
+        session.call_tool = call_tool_with_trace
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _mcp_connection_config() -> Connection:
@@ -884,7 +910,6 @@ def _mcp_connection_config() -> Connection:
             "transport": "streamable_http",
             "timeout": timedelta(seconds=30),
             "sse_read_timeout": timedelta(seconds=60),
-            "httpx_client_factory": _mcp_httpx_client_factory,
             "session_kwargs": {"read_timeout_seconds": timedelta(seconds=60)},
         }
     return {

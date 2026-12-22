@@ -2427,3 +2427,45 @@ docker compose config -q && docker compose -f docker-compose.yml -f docker-compo
 python scripts/docker_smoke.py --skip-build --chat-smoke --keep \
   --http-port 18080 --mysql-port 13306 --redis-port 16379 --postgres-port 15432 --mcp-port 18001
 ```
+
+---
+
+## 二十二、P10.1：监控 overlay 实跑 + 跨服务追踪修正（2026-12-22）
+
+**问题**：P10 的监控栈此前只验证过 `compose config`，Prometheus/Grafana/Jaeger 从未实际启动；跨服务 trace 只有单测（httpx hook 注入 `traceparent`），没有在 Jaeger 里实际看过。
+
+**方案与实测（本地 Docker Desktop Linux engine，8 容器）**：
+- 端口：本机 3306/6379/8000 仍被其他项目（milktea-*）占用，不改动他人容器，使用 compose 端口覆盖：`MYSQL_HOST_PORT=13306 REDIS_HOST_PORT=16379 POSTGRES_HOST_PORT=15432 MCP_HOST_PORT=18001 API_HOST_PORT=18000`；监控端口 9090/3000/16686/4318 空闲。
+- 拉取 `prom/prometheus:v2.55.1`、`grafana/grafana:11.3.0`、`jaegertracing/all-in-one:1.62.0`；`docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d` 后 `agent-mysql`/`agent-redis`/`agent-postgres`/`agent-mcp`/`agent-api`/`agent-prometheus`/`agent-grafana`/`agent-jaeger` 全部 healthy/running；`/readyz` 为 ready。
+- Prometheus `/api/v1/targets`：`rag-agent`（`agent-api:8000`）与 `rag-mcp`（`mcp-rag:8001`）两个 job 均 `up`；`/api/v1/rules`：12 条规则 `health=ok`。
+- **发现并修复 1：跨服务 trace 没有真正串起来**。
+  - 首轮 Jaeger 显示 `mcp.call_tool`（rag-agent）与 `mcp.http.request`（rag-mcp）是两条独立 trace。根因：MCP Python SDK streamable-http 的 `post_writer` 在会话建立时起后台任务，每个 JSON-RPC 请求再由它 `tg.start_soon` 派生；子任务复制的是会话建立时的 ContextVar，httpx hook 里 `_trace_carrier()` 读不到当前 `mcp.call_tool` span。
+  - 只把 `traceparent` 改由共享槽位写进 HTTP 头时，HTTP 层 `mcp.http.request` 能挂到 agent trace，但服务端工具 span 仍落到**初始化请求的旧 trace**：服务端 `TraceContextMiddleware` 在 initialize 请求里建立的 span 被长生命周期 MCP session 任务组继承，FastMCP 的 `extract_trace_context` 看到“当前已有合法 span”就忽略 `_meta`。
+  - 最终改用 MCP 协议 JSON-RPC `_meta` 传 trace 上下文（FastMCP 原生支持 `server_span` 从 `request_ctx.meta` 读取 `traceparent`）：`McpSessionManager.call` 在 `start_span("mcp.call_tool")` 内捕获 `_trace_carrier()` 写入 manager 的 `_trace_headers`（实例级 `_trace_lock` 串行化工具调用），`_install_trace_meta(session, trace_headers)` 包装 `session.call_tool` 把 `traceparent`/`tracestate` 注入 `meta=`；移除服务端 `TraceContextMiddleware` 与客户端 `_mcp_httpx_client_factory`/`_inject_traceparent`。
+  - 复验：一次多轮 `/chat/stream` 的 trace `784e9380ffabedee71cc764abbd27cd8`：`rag-agent http.request`（15.28s）→ `mcp.call_tool`（6.47s）→ `rag-mcp tools/call search_knowledge`（6.46s）→ `rag-mcp mcp.tool.search_knowledge`（6.46s），第二次工具调用同样挂同一 trace，跨服务链路真实贯通。
+- **发现并修复 2：Grafana 面板 datasource 找不到**。provisioning 的 datasource 未写 `uid`，Grafana 自动分配 `PBFA97CFB590B2093`，而 dashboard JSON 的 7 个 panel 都写死 `uid: "Prometheus"`，`/api/ds/query` 返回 404 "Data source not found"。在 `monitoring/grafana/provisioning/datasources/prometheus.yml` 增加 `uid: Prometheus` 并重启 Grafana：datasource uid 为 `Prometheus`，经 Grafana `/api/ds/query` 查询 `sum by (tool) (rag_mcp_calls_total)` 返回 `{tool="search_knowledge"} 4`。
+- **告警实跑**：`docker stop agent-mcp` 后 `McpServiceDown` 约 30s 进入 `pending`、约 80s 进入 `firing`（`for: 1m` + 15s 抓取）；`docker start agent-mcp` 恢复后 targets 回 up、alert 清除。
+- **业务路径**：`/chat`（非流式，8.7s/15.4s/11.0s，返回 9 条 citations、`invalid_citations=[]`）；多轮 `/chat/stream` SSE 事件 `token×4` + `tool(calls=2, empty=false)` + `citations` + `done(elapsed_ms=9622.8)`；Prometheus 中 `rag_http_requests_total`、`rag_mcp_calls_total`、`rag_mcp_tool_calls_total` 均有数据。
+
+**实跑顺带发现（未修，写入边界）**：
+1. **MCP 容器故障会拖垮 API worker**：`agent-mcp` 停机约 96s 期间，两个 uvicorn worker 子进程退出（日志 `Child process [10]/[11] died`）；supervisor 重新拉起后因 MCP 尚未恢复出现 `Application startup failed. Exiting.` 重试，MCP 回来后恢复；期间 `/readyz` 会间歇 503（某个 worker 的常驻 session 失效，需下次工具调用触发重连）。根因方向是 MCP HTTP session 的 anyio task group/cancel scope 与 worker lifespan/请求任务生命周期耦合。后续应把 MCP 会话与重连移到独立 owner 任务/后台循环，并让就绪探针能触发或观测重连。
+2. **`HighHttpLatencyP95` 阈值对非流式 `/chat` 过敏感**：单次 `/chat` 8~15s 属正常（LLM 往返），5s 阈值会进入 pending/firing；后续按 path 区分阈值（流式看首包，非流式放宽或排除）。
+3. Grafana 仪表盘仍无 MCP 面板；Grafana 默认密码 `admin/admin`、`/demo` 公开、`/metrics` 默认开放等安全项未变。
+
+### 22.1 修改清单与验证
+
+- 修改：`rag_api/api_agent.py`（`_meta` 透传、共享槽位、移除 httpx hook）、`mcp_test/mcp_rag_server.py`（移除 `TraceContextMiddleware`）、`rag_core/tracing.py`（删除 `TraceContextMiddleware`）、`monitoring/grafana/provisioning/datasources/prometheus.yml`（显式 `uid`）、`tests/test_stream.py`（trace 注入测试改为 `_meta`，新增 manager 传播测试）、`README.md`、`PROJECT_NOTES.md`、`P0_OPTIMIZATION_NOTES.md`、`LESSONS_LEARNED.md`
+- 验证：
+
+```bash
+ruff check .                              # All checks passed!
+mypy                                      # Success: no issues found in 16 source files
+python -m pytest -m "not integration" -q  # 183 passed, 4 deselected
+python -m pytest -m integration -q        # 4 passed, 183 deselected
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
+# 本地 8 容器实跑：两个 targets up / 12 规则 health=ok / Grafana 查询有数据 /
+# Jaeger 跨服务 trace 同一 traceId / McpServiceDown pending→firing→清除
+```
+
+**知识点**：`config -q` 只证明 YAML 合法，不证明 datasource uid、抓取目标、告警表达式和跨服务 trace 能工作；async 框架里“后台常驻任务”会让 ContextVar 停留在创建任务时的快照——跨任务传播要显式传值（不能依赖当前 context），MCP 场景的标准载体是 JSON-RPC `_meta`（FastMCP 的 `server_span` 会读 `request_ctx.meta` 的 `traceparent`），HTTP 头适合短请求链路但会被长连接会话的任务生命周期污染；anyio task group / cancel scope 的宿主任务选择会影响服务故障时的进程稳定性。
+

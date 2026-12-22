@@ -2851,6 +2851,16 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
   - Postgres 与 SQLite `adelete_thread` 删除的表不同（多 `checkpoint_blobs`/`checkpoint_writes`）；UUIDv6 下界与真实 checkpoint_id 高位时间一致（低位 100ns/微秒差异不影响天级 TTL）。
 - **收获**：状态层多 worker = 共享存储 + 并发安全初始化（advisory lock）；`prometheus_client` 多进程必须启动前清空 mmap 目录；服务化后 stdio→HTTP 不只是换 transport，还要处理健康检查、host 校验、traceparent 透传和优雅重连；异步客户端 hook、跨服务 trace、长构建慢源拆分都是“本地单测发现不了、容器里一跑就现形”的问题。
 
+### 故事 58：监控栈终于在考虑里跑起来——`compose config` 不是验证（2026-12-22）
+
+- **问题**：P10 的 monitoring overlay（Prometheus/Grafana/Jaeger）一直只验证过 `compose config -q`；跨服务 trace 只在单元测试里模拟 httpx hook 注入 `traceparent`，没人真的在 Jaeger 里看过一条 `/chat` 的完整链路。本轮实跑 8 容器（主栈 5 + 监控 3），立刻暴露两个配置/代码问题和两个新风险。
+- **分析/方案**：
+  - **跨服务 trace 断链（三层坑）**：首轮 Jaeger 里 agent 的 `mcp.call_tool` 和 MCP 服务的 `mcp.http.request` 是两条独立 trace。第一层：MCP Python SDK streamable-http 的 `post_writer` 在会话建立时起后台任务，之后每个 JSON-RPC 请求由它 `tg.start_soon` 派生，子任务复制的是会话建立时的 ContextVar 快照，httpx hook 里 `_trace_carrier()` 读不到当前工具调用 span。第二层：改成共享槽位 + HTTP header 后，HTTP 层连上了，但服务端工具 span 仍落到**初始化请求的旧 trace**——服务端 `TraceContextMiddleware` 在 initialize 时建的 span 上下文被长生命周期 MCP session 的任务组继承，FastMCP 的 `extract_trace_context` 一看“当前已有合法 span”就忽略 `_meta`。最终方案：改用 MCP 协议 JSON-RPC `_meta` 传 `traceparent`/`tracestate`（FastMCP `server_span` 原生从 `request_ctx.meta` 取父上下文）；API 侧在 `start_span("mcp.call_tool")` 内捕获 `_trace_carrier()` 进共享槽位（`_mcp_trace_lock` 串行化工具调用），包装 `session.call_tool` 把传播头塞进 `meta=`；删除服务端 `TraceContextMiddleware` 与客户端 httpx hook。复验 Jaeger 同一 traceId：`rag-agent http.request → mcp.call_tool → rag-mcp tools/call search_knowledge → mcp.tool.search_knowledge`。
+  - **Grafana 面板 "Data source not found"**：provisioning datasource 没写 `uid`，Grafana 自动分配 `PBFA97CFB590B2093`；dashboard JSON 7 个 panel 写死 `uid: "Prometheus"`。给 datasource 补 `uid: Prometheus` 后重启，`/api/ds/query` 返回 `{tool="search_knowledge"} 4`。
+  - **告警实跑**：`docker stop agent-mcp` 后 `McpServiceDown` 约 30s pending、约 80s firing，重启后清除。
+  - **顺带发现（未修）**：① `agent-mcp` 停机约 96s 时两个 uvicorn worker 子进程退出（`Child process died`），supervisor 重启时因 MCP 未恢复又 `Application startup failed` 重试，期间 `/readyz` 间歇 503——说明 MCP HTTP session 的 anyio task group 生命周期和 worker lifespan/请求任务耦合，应迁到独立 owner 任务；② `HighHttpLatencyP95` 5s 对 8~15s 的正常非流式 `/chat` 过敏感，需按 path 区分阈值。
+- **收获**：`config -q` 只证明 YAML 合法；监控栈的值在于实跑——target up、规则 health、datasource uid、真实跨服务 traceId、告警 pending/firing 任何一环都能悄悄坏。async 里“后台常驻任务”会把 ContextVar 冻结在创建时刻，跨任务传播必须显式传值（不能假设当前 context）；跨服务追踪优先用协议规定的 metadata（MCP `_meta`），HTTP header 适合短请求链路但会被长连接会话生命周期污染；故障注入（停 MCP 容器）既能验证告警，也能暴露进程级稳定性问题。
+
 ---
 
 ## 总结
@@ -2909,6 +2919,7 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **Docker 全栈实测** | **`config -q` 通过≠跑通：要验证 uid/HEALTHCHECK/探针/MySQL 行/Redis key/checkpointer/重启；构建缓存随 ARG 取值变化；非 root HOME 与 stdio 子进程 HF_HOME 要兜底；空目录不等于可用缓存** |
 | **检索参数扫描 / 负结果** | **候选召回涨 ≠ 最终命中涨；reranker 分数可按 (query,chunk) 跨配置复用；阈值比较要等接受率；+2.2pp 不显著且 1.6× 延迟就保持默认；CPU 延迟测量要交替配置防主机漂移** |
 | **Query 指令前缀负结果** | **模型卡建议 ≠ 自有数据增益；改 query 表示会改变向量距离门控分布（正样本空检索 0.4%→3.0%）；候选层上界下降就不用再投精排算力** |
-| **Postgres checkpointer / 多 worker / MCP 服务化** | **多 worker 共享状态用 Postgres + advisory lock 串行 setup + UUIDv6 过期清理；Prometheus 多进程靠 mmap 目录；MCP 从 stdio 拆独立 streamable-http 服务，补齐健康检查/指标/traceparent 透传；httpx AsyncClient hook 必须 async；长构建拆分慢源依赖** |
+| **Postgres checkpointer / 多 worker / MCP 服务化** | **多 worker 共享状态用 Postgres + advisory lock 串行 setup + UUIDv6 过期清理；Prometheus 多进程靠 mmap 目录；MCP 从 stdio 拆独立 streamable-http 服务，补齐健康检查/指标/trace 透传；httpx AsyncClient hook 必须 async；长构建拆分慢源依赖** |
+| **监控实跑 / 跨服务 trace 传播** | **`compose config` ≠ 监控可用：实跑查 target/规则/datasource uid/真实 traceId/告警 firing；MCP 后台任务冻结 ContextVar，trace 走 JSON-RPC `_meta`（FastMCP `request_ctx.meta`），HTTP header 会被长连接会话污染；故障注入顺带暴露 worker 退出与阈值过敏感** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**
