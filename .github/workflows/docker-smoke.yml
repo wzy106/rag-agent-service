@@ -24,6 +24,8 @@ jobs:
 
       - name: Validate compose config (base + monitoring)
         run: |
+          # .env 被 gitignore，compose 的 agent-api env_file 需要它存在；用示例模板生成占位配置
+          cp .env.example .env
           docker compose -f docker-compose.yml config -q
           docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 
