@@ -81,6 +81,9 @@ services:
       - RAG_RERANK_CONCURRENCY=${RAG_RERANK_CONCURRENCY:-1}
       - RAG_RETRIEVAL_CACHE_SIZE=${RAG_RETRIEVAL_CACHE_SIZE:-256}
       - RAG_QUERY_PREFIX=${RAG_QUERY_PREFIX:-}
+      # 服务边界鉴权/限流：token 为空=不启用鉴权（本地/开发兼容）；限流默认 60 次/分钟，0 关闭
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
+      - MCP_RATE_LIMIT_PER_MINUTE=${MCP_RATE_LIMIT_PER_MINUTE:-60}
     volumes:
       - ./hf_cache:/home/app/.cache/huggingface
       # 开发期挂载：改代码 restart 即可
@@ -127,6 +130,10 @@ services:
       - DATA_DIR=/app/data
       # 独立 MCP 服务（streamable-http）
       - MCP_URL=http://mcp-rag:8001/mcp
+      # 与 mcp-rag 配对：配置后连接 MCP 时附带 Authorization: Bearer；为空不加头
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
+      # MCP 服务边界限流（由 mcp-rag 读取；传给 API 仅为配置一致性/文档化）
+      - MCP_RATE_LIMIT_PER_MINUTE=${MCP_RATE_LIMIT_PER_MINUTE:-60}
       # Postgres checkpointer（多 worker）+ 过期 checkpoint 清理
       - CHECKPOINTER_BACKEND=postgres
       - POSTGRES_DSN=postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD:-agentpass}@postgres:5432/${POSTGRES_DB:-agent}

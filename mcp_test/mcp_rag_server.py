@@ -23,11 +23,13 @@ from rag_core.search import (
     MIN_RERANK_SCORE,
 )
 from rag_core.ingestion import ensure_index
+from rag_core.mcp_guard import MCPGuardMiddleware, load_mcp_guard_config
 from rag_core.metrics import METRICS
 from rag_core.tracing import setup_tracing, start_span
 
 import anyio
 from fastmcp import FastMCP
+from starlette.middleware import Middleware
 from starlette.responses import JSONResponse, PlainTextResponse
 
 print(f"[RAG Server] HF_HOME={os.environ.get('HF_HOME')}", file=sys.stderr)
@@ -123,8 +125,14 @@ if __name__ == "__main__":
         allowed_hosts = ["mcp-rag", "localhost", "127.0.0.1"]
         extra = os.getenv("MCP_ALLOWED_HOSTS", "")
         allowed_hosts.extend(h.strip() for h in extra.split(",") if h.strip())
+        guard_config = load_mcp_guard_config()
         print(
             f"[RAG Server] HTTP/streamable-http 监听 {host}:{port}{path}",
+            file=sys.stderr,
+        )
+        print(
+            f"[RAG Server] 边界护栏：auth={'on' if guard_config.auth_token else 'off'}，"
+            f"rate_limit={guard_config.rate_limit_per_minute}/min（仅 {path}）",
             file=sys.stderr,
         )
         mcp.run(
@@ -133,6 +141,14 @@ if __name__ == "__main__":
             port=port,
             path=path,
             allowed_hosts=allowed_hosts,
+            middleware=[
+                Middleware(
+                    MCPGuardMiddleware,
+                    auth_token=guard_config.auth_token,
+                    rate_limit_per_minute=guard_config.rate_limit_per_minute,
+                    protected_path=path,
+                )
+            ],
         )
     else:
         mcp.run()

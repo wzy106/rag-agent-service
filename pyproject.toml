@@ -41,6 +41,7 @@ files = [
     "rag_core/ingestion.py",
     "rag_core/llm.py",
     "rag_core/logging_utils.py",
+    "rag_core/mcp_guard.py",
     "rag_core/metrics.py",
     "rag_core/query_rewrite.py",
     "rag_core/search.py",

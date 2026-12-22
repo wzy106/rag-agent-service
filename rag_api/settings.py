@@ -75,6 +75,10 @@ class Settings(BaseSettings):
     # ===== MCP 服务连接 =====
     # 设置后走 streamable-http 独立服务（如 http://mcp-rag:8001/mcp）；否则本地 stdio 子进程
     mcp_url: str | None = None
+    # 设置后连接 MCP 独立服务时附带 Authorization: Bearer <token>；为空不加头（本地兼容）
+    mcp_auth_token: str | None = None
+    # MCP 服务自身限流（仅 mcp-rag 读取；此处统一声明便于配置校验/文档化）
+    mcp_rate_limit_per_minute: int = Field(default=60, ge=0)
 
     cors_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
 

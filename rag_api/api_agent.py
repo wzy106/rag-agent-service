@@ -10,7 +10,7 @@ import pymysql
 from redis import asyncio as aioredis
 from redis.exceptions import RedisError
 from dataclasses import replace
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 from datetime import timedelta
 from pathlib import Path
 from contextlib import asynccontextmanager, suppress
@@ -108,6 +108,7 @@ CORS_ORIGINS = settings.cors_origin_list
 METRICS_TOKEN = settings.metrics_token or ""
 DATA_DIR = settings.data_dir
 MCP_URL = (settings.mcp_url or "").strip()
+MCP_AUTH_TOKEN = (settings.mcp_auth_token or "").strip()
 CHECKPOINTER_BACKEND = (settings.checkpointer_backend or "sqlite").strip().lower()
 POSTGRES_DSN = settings.postgres_dsn
 CHECKPOINT_TTL_DAYS = settings.checkpoint_ttl_days
@@ -1003,15 +1004,22 @@ def _install_trace_meta(session, trace_headers: dict[str, str]) -> None:
 
 
 def _mcp_connection_config() -> Connection:
-    """MCP 连接配置：配置了 MCP_URL 时连独立 HTTP 服务，否则回退本地 stdio 子进程。"""
+    """MCP 连接配置：配置了 MCP_URL 时连独立 HTTP 服务，否则回退本地 stdio 子进程。
+
+    配置了 MCP_AUTH_TOKEN 时给 streamable_http 连接加 ``Authorization: Bearer`` 头；
+    为空时不加头（保持本地/开发与未配置鉴权服务的向后兼容）。不要把配置/token 打到日志里。
+    """
     if MCP_URL:
-        return {
+        config: dict[str, Any] = {
             "url": MCP_URL,
             "transport": "streamable_http",
             "timeout": timedelta(seconds=30),
             "sse_read_timeout": timedelta(seconds=60),
             "session_kwargs": {"read_timeout_seconds": timedelta(seconds=60)},
         }
+        if MCP_AUTH_TOKEN:
+            config["headers"] = {"Authorization": f"Bearer {MCP_AUTH_TOKEN}"}
+        return cast(Connection, config)
     return {
         "command": "python",
         "args": [str(Path(__file__).resolve().parent.parent / "mcp_test" / "mcp_rag_server.py")],
