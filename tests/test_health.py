@@ -66,6 +66,34 @@ def test_readyz_uses_mcp_ping(api, client, monkeypatch, ping_ok):
     assert r.json()["checks"]["agent"] is ping_ok
 
 
+def test_readyz_pings_even_when_manager_not_ready(api, client, monkeypatch):
+    """manager.ready=False 时也要调用 ping，让失效 session 有机会后台重建。"""
+    calls = {"n": 0}
+
+    class _Manager:
+        ready = False
+
+        async def ping(self):
+            calls["n"] += 1
+            return False
+
+    monkeypatch.setattr(m, "mcp_manager", _Manager())
+
+    async def fake_mysql_ok():
+        return True
+
+    async def fake_redis_ok():
+        return True
+
+    monkeypatch.setattr(m, "_check_mysql", fake_mysql_ok)
+    monkeypatch.setattr(m, "_check_redis", fake_redis_ok)
+
+    r = client.get("/readyz")
+    assert r.status_code == 503
+    assert r.json()["checks"]["agent"] is False
+    assert calls["n"] == 1
+
+
 def test_request_id_header_passthrough_and_generated(client):
     r = client.get("/", headers={"X-Request-ID": "req-123"})
     assert r.headers["x-request-id"] == "req-123"

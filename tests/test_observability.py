@@ -260,6 +260,7 @@ def test_mcp_metrics_exist_after_tool_proxy_call(monkeypatch):
         await mgr.start()
         tools = mgr.as_langchain_tools()
         await tools[0].ainvoke({"query": "MMR"})
+        await mgr.close()
 
     asyncio.run(scenario())
     text = m.METRICS.render()

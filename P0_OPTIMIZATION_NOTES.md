@@ -2447,8 +2447,8 @@ python scripts/docker_smoke.py --skip-build --chat-smoke --keep \
 - **告警实跑**：`docker stop agent-mcp` 后 `McpServiceDown` 约 30s 进入 `pending`、约 80s 进入 `firing`（`for: 1m` + 15s 抓取）；`docker start agent-mcp` 恢复后 targets 回 up、alert 清除。
 - **业务路径**：`/chat`（非流式，8.7s/15.4s/11.0s，返回 9 条 citations、`invalid_citations=[]`）；多轮 `/chat/stream` SSE 事件 `token×4` + `tool(calls=2, empty=false)` + `citations` + `done(elapsed_ms=9622.8)`；Prometheus 中 `rag_http_requests_total`、`rag_mcp_calls_total`、`rag_mcp_tool_calls_total` 均有数据。
 
-**实跑顺带发现（未修，写入边界）**：
-1. **MCP 容器故障会拖垮 API worker**：`agent-mcp` 停机约 96s 期间，两个 uvicorn worker 子进程退出（日志 `Child process [10]/[11] died`）；supervisor 重新拉起后因 MCP 尚未恢复出现 `Application startup failed. Exiting.` 重试，MCP 回来后恢复；期间 `/readyz` 会间歇 503（某个 worker 的常驻 session 失效，需下次工具调用触发重连）。根因方向是 MCP HTTP session 的 anyio task group/cancel scope 与 worker lifespan/请求任务生命周期耦合。后续应把 MCP 会话与重连移到独立 owner 任务/后台循环，并让就绪探针能触发或观测重连。
+**实跑顺带发现（其余写入边界；第 1 项已在第二十三章修复）**：
+1. **MCP 容器故障会拖垮 API worker**：`agent-mcp` 停机约 96s 期间，两个 uvicorn worker 子进程退出（日志 `Child process [10]/[11] died`）；supervisor 重新拉起后因 MCP 尚未恢复出现 `Application startup failed. Exiting.` 重试，MCP 回来后恢复；期间 `/readyz` 会间歇 503（某个 worker 的常驻 session 失效，需下次工具调用触发重连）。根因方向是 MCP HTTP session 的 anyio task group/cancel scope 与 worker lifespan/请求任务生命周期耦合。后续应把 MCP 会话与重连移到独立 owner 任务/后台循环，并让就绪探针能触发或观测重连。**→ 已于第二十三章（P10.2）通过 owner 任务隔离修复并实测。**
 2. **`HighHttpLatencyP95` 阈值对非流式 `/chat` 过敏感**：单次 `/chat` 8~15s 属正常（LLM 往返），5s 阈值会进入 pending/firing；后续按 path 区分阈值（流式看首包，非流式放宽或排除）。
 3. Grafana 仪表盘仍无 MCP 面板；Grafana 默认密码 `admin/admin`、`/demo` 公开、`/metrics` 默认开放等安全项未变。
 
@@ -2468,4 +2468,31 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 ```
 
 **知识点**：`config -q` 只证明 YAML 合法，不证明 datasource uid、抓取目标、告警表达式和跨服务 trace 能工作；async 框架里“后台常驻任务”会让 ContextVar 停留在创建任务时的快照——跨任务传播要显式传值（不能依赖当前 context），MCP 场景的标准载体是 JSON-RPC `_meta`（FastMCP 的 `server_span` 会读 `request_ctx.meta` 的 `traceparent`），HTTP 头适合短请求链路但会被长连接会话的任务生命周期污染；anyio task group / cancel scope 的宿主任务选择会影响服务故障时的进程稳定性。
+
+---
+
+## 二十三、P10.2：MCP session owner 任务隔离——修复 MCP 停机拖垮 API worker（2026-12-22）
+
+**问题**：`docker stop agent-mcp` 约 96s 时两个 uvicorn worker 子进程退出并由 supervisor 重启（`Child process [10]/[11] died`），重启时若 MCP 仍不可用又报 `Application startup failed. Exiting.` 循环；期间 `/readyz` 间歇 503。
+
+**根因**：
+- MCP Python SDK 的 `ClientSession.__aenter__` 和 `streamable_http_client` 都在“进入 context manager 的任务”里创建 anyio task group；`post_writer` 用 `tg.start_soon(handle_request_async)` 发请求，连接失败（ConnectError 等）会让子任务异常触发 task group 取消宿主任务。原先 session 在 FastAPI lifespan 任务里 `__aenter__`，于是 MCP 停机时 ping/工具调用失败 → 取消 lifespan 任务 → worker 退出；旧实现从请求任务调用 `__aexit__` 还存在跨任务退出 cancel scope 的隐患。
+- `/readyz` 原先只在 `manager.ready` 时调用 ping；worker 的常驻 session 失效后如果没流量，无法触发重建。
+
+**方案**（`rag_api/api_agent.py`）：
+- 新增 `_owner(ready, stop)`：在独立 `asyncio.Task` 中完成 `session CM.__aenter__ / load_mcp_tools / 等待 stop`，并在 `finally` 里由同一任务调用 `cm.__aexit__`（捕获传输层的 ExceptionGroup/CancelledError）。传输层取消只杀死 owner 任务并清理 `self._session/_tools`，`self._owner_task` 死亡 → `ready=False`，lifespan 和请求任务不受影响。
+- 生命周期统一走 `_open_locked` / `_close_locked`（在 `self._lock` 内创建/停止 owner 任务；关闭先 `stop.set()` 等 owner 正常退出，5s 超时才 cancel）；`_reconnect_if_stale` 仅在“generation 已变且 ready=True”时复用，否则重建。
+- `call` 先检查 `ready`，未就绪先重建再取工具；`ping` 在未就绪时调用 `_schedule_reconnect()` 启动后台单飞重建（避免 readyz 3s 超时取消重建）；`/readyz` 改为即使 `mcp_manager.ready=False` 也调用 `ping()`，让失效 session 有机会在后台恢复。`close()` 标记 `_shutting_down` 并取消后台重连任务。
+- 新增/更新测试（`tests/test_stream.py`、`tests/test_health.py`）：owner 任务被取消不影响调用方任务、下一次 call 自动重建；未就绪 ping 触发 `_schedule_reconnect`；`/readyz` 在 manager.ready=False 时仍调用 ping；单元 183→186。
+
+**实测（本地 Docker Desktop，主栈 5 容器，端口覆盖同前）**：
+- 第一次停机 15s+：`agent-mcp` 停止期间 `/readyz` 连续 503（`checks.agent=false`），`agent-api` 的 worker PID 全程不变（61655/61771/61772/61773），日志出现 `[MCP] 会话连接中断（owner 任务被传输层取消）`，无 `Child process died` / `Application startup failed`。
+- 停机期间发 `/chat`：6.9s 返回 HTTP 500 `{"detail":"服务暂时不可用，请稍后再试"}`，worker PID 不变。
+- `docker start agent-mcp` 后无需重启 API：下一次 `/readyz` 探活触发后台重连，`readyz=200`（`agent:true`），PID 不变；停机期间日志有预期中的 `[MCP] 后台重建 session 失败：ExceptionGroup...`。
+- 第二次停机 15s（停机期间不发探针）：`mcp-rag` 恢复后直接 `/chat` 成功（16.5s，568 字符回答 + 5 条 citations），PID 不变、无 worker 退出日志。
+- 收尾 `docker compose ... down`；门禁 `ruff`、`mypy`（16 文件）、`pytest -m "not integration"` **186 passed**、`pytest -m integration` **4 passed**。
+
+**知识点**：anyio/asyncio 的 cancel scope 和 task group 是任务绑定的：谁 `__aenter__` 谁承担子任务失败时的取消，也必须由同一任务 `__aexit__`；把长生命周期客户端放进独立 owner 任务，可以在依赖故障时把“取消”限制在 owner 内部，避免污染宿主进程的 lifespan/请求任务。探针只读就绪状态会在故障时形成“没流量→不再重连”的死锁，应让探针触发后台单飞重建并把结果反馈到下一次探针；后台重连要防重入并在 shutdown 时取消。
+
+**边界**：MCP 停机期间请求快速返回 500 友好错误（不是排队等待）；后台重连只在 `/readyz` 探活、ping 失败或下一次请求时触发，不会主动秒级恢复；owner 任务隔离只保护进程，不改变 MCP 服务独立鉴权/限流仍缺失的现状；`HighHttpLatencyP95` 阈值仍待按 path 调优。
 

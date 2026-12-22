@@ -388,6 +388,7 @@ def test_mcp_manager_rebuilds_session_and_retries(monkeypatch):
         await manager.start()
         proxies = manager.as_langchain_tools()
         result = await proxies[0].ainvoke({"query": "MMR"})
+        await manager.close()
         return result, opened["n"]
 
     result, opened_count = asyncio.run(scenario())
@@ -410,10 +411,12 @@ def test_mcp_manager_single_flight_reconnect_under_concurrency(monkeypatch):
     async def scenario():
         await manager.start()
         proxies = manager.as_langchain_tools()
-        return await asyncio.gather(
+        results = await asyncio.gather(
             proxies[0].ainvoke({"query": "a"}),
             proxies[0].ainvoke({"query": "b"}),
         )
+        await manager.close()
+        return results
 
     results = asyncio.run(scenario())
     assert results == ["ok:a", "ok:b"]
@@ -490,9 +493,69 @@ def test_mcp_manager_ping_checks_session(monkeypatch):
         dead = m.McpSessionManager(_Client(_PingSession(False)))  # type: ignore[arg-type]
         await healthy.start()
         await dead.start()
-        return await healthy.ping(), await dead.ping()
+        result = await healthy.ping(), await dead.ping()
+        await healthy.close()
+        await dead.close()
+        return result
 
     assert asyncio.run(scenario()) == (True, False)
+
+
+def test_mcp_session_owner_isolation_and_recovery(monkeypatch):
+    """传输层失败只取消 owner 任务，不取消调用方任务；下一次调用自动重建。"""
+    opened = {"n": 0}
+
+    class _Session:
+        pass
+
+    class _CM:
+        async def __aenter__(self):
+            opened["n"] += 1
+            if opened["n"] == 1:
+                # 模拟 MCP 传输 task group 失败时取消宿主（进入 CM 的任务）
+                owner = asyncio.current_task()
+                asyncio.get_running_loop().call_later(0.02, owner.cancel)
+            return _Session()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Client:
+        def session(self, name):
+            return _CM()
+
+    async def fake_load(session):
+        return [_FakeMcpTool("search_knowledge")]
+
+    monkeypatch.setattr(m, "load_mcp_tools", fake_load)
+    manager = m.McpSessionManager(_Client())  # type: ignore[arg-type]
+
+    async def scenario():
+        await manager.start()
+        await asyncio.sleep(0.05)          # 让模拟的传输层取消命中 owner 任务
+        ready_after_crash = manager.ready
+        result = await manager.call("search_knowledge", {"query": "q"})
+        ready_after = manager.ready
+        await manager.close()
+        return ready_after_crash, result, ready_after
+
+    ready_after_crash, result, ready_after = asyncio.run(scenario())
+    assert ready_after_crash is False
+    assert result == "ok:q"
+    assert ready_after is True
+    assert opened["n"] == 2
+
+
+def test_mcp_manager_ping_schedules_reconnect_when_not_ready(monkeypatch):
+    manager = m.McpSessionManager(object())  # type: ignore[arg-type]
+    calls = {"n": 0}
+    monkeypatch.setattr(
+        manager,
+        "_schedule_reconnect",
+        lambda: calls.__setitem__("n", calls["n"] + 1),
+    )
+    assert asyncio.run(manager.ping()) is False
+    assert calls["n"] == 1
 
 
 # ---------- MySQL 展示层：启动失败不阻断，首次访问重试建表 ----------

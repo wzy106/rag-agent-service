@@ -717,72 +717,159 @@ async def iter_answer_text(agent, message: str, config: dict):
 
 # ===== MCP session 管理（常驻 + 故障自动重建 + 就绪探活）=====
 class McpSessionManager:
-    """管理常驻 MCP stdio session。
+    """管理常驻 MCP session（stdio 或 streamable-http）。
 
-    MCP stdio 子进程一旦退出或读超时，旧 session 里的工具全部失效；只在
-    lifespan 建一次 session 的话，之后所有请求都会 500 直到重启服务。
-    这里让工具调用走代理：调用失败时重建 session 并重试一次。
+    MCP SDK 的 ClientSession / transport 内部使用 anyio task group，其 cancel
+    scope 绑定在“进入 session context manager 的任务”上：连接断开时子任务
+    失败会取消这个宿主任务。如果直接在 FastAPI lifespan 任务里 `__aenter__`，
+    MCP 服务重启/网络抖动会连带取消 worker；在请求任务里重建 session 还可能
+    跨任务退出 cancel scope。这里把 session 的打开、保持、关闭全部放到独立
+    owner 任务里，lifespan/请求任务只通过状态和工具代理交互：owner 任务被
+    传输层取消只让本次 session 失效，不会影响 worker。
 
-    并发失败时只重建一次（单飞）：用 generation 标记 session 版本，并发请求
-    捕获调用前的版本，拿锁后发现版本已变说明别的请求刚重建过，直接复用新 session，
-    避免 N 个请求各自重启子进程（每次 35~44s）互相覆盖。
+    工具调用失败时重建 session 并重试一次；并发失败只重建一次（单飞）：
+    generation 标记 session 版本，拿锁后发现版本已变且当前可用则直接复用。
     """
 
     def __init__(self, client: MultiServerMCPClient, server_name: str = "rag"):
         self._client = client
         self._server_name = server_name
-        self._session_cm: Any = None
         self._session: Any = None
         self._tools: dict[str, Any] = {}
         self._lock = asyncio.Lock()
         self._generation = 0
+        self._owner_task: asyncio.Task[Any] | None = None
+        self._owner_stop: asyncio.Event | None = None
+        self._reconnect_task: asyncio.Task[Any] | None = None
+        self._shutting_down = False
         # 跨调用 MCP 工具（串行化后由 _install_trace_meta 读取传播头写进 _meta）
         self._trace_lock = asyncio.Lock()
         self._trace_headers: dict[str, str] = {}
 
-    async def _open(self):
+    async def _owner(self, ready: asyncio.Future[None], stop: asyncio.Event) -> None:
+        """独立任务：进入 session CM 并保持，直到收到 stop 或被传输层取消。"""
         cm = self._client.session(self._server_name)
-        session = await cm.__aenter__()
+        entered = False
+        exc_info: tuple[Any, Any, Any] | None = None
         try:
+            session = await cm.__aenter__()
+            entered = True
             _install_trace_meta(session, self._trace_headers)
             tools = await load_mcp_tools(session)
-        except BaseException as e:
-            # 打开失败必须回收已进入的 session，避免留下孤儿 MCP 子进程
-            try:
-                await asyncio.wait_for(cm.__aexit__(type(e), e, e.__traceback__), timeout=5)
-            except Exception:
-                pass
-            raise
-        self._session_cm = cm
-        self._session = session
-        self._tools = {tool.name: tool for tool in tools}
-        self._generation += 1
+            self._session = session
+            self._tools = {tool.name: tool for tool in tools}
+            self._generation += 1
+            if not ready.done():
+                ready.set_result(None)
+            await stop.wait()
+        except BaseException as exc:
+            exc_info = (type(exc), exc, exc.__traceback__)
+            if not ready.done():
+                ready.set_exception(exc)
+            elif not stop.is_set():
+                if isinstance(exc, asyncio.CancelledError):
+                    print("[MCP] 会话连接中断（owner 任务被传输层取消）")
+                else:
+                    print(f"[MCP] 会话异常退出：{type(exc).__name__}: {exc}")
+        finally:
+            if self._owner_task is asyncio.current_task():
+                self._owner_task = None
+                self._owner_stop = None
+                self._session = None
+                self._tools = {}
+            if entered:
+                try:
+                    await cm.__aexit__(*(exc_info or (None, None, None)))
+                except BaseException:
+                    # 传输层断开时 task group 退出会抛 ExceptionGroup/CancelledError，
+                    # 这里只负责回收，不影响 owner 任务之外的生命周期
+                    pass
 
-    async def _close(self):
-        cm, self._session_cm = self._session_cm, None
+    async def _open_locked(self) -> None:
+        stop = asyncio.Event()
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(self._owner(ready, stop), name="mcp-session-owner")
+        self._owner_task = task
+        self._owner_stop = stop
+        try:
+            await ready
+        except BaseException:
+            stop.set()
+            try:
+                await asyncio.wait_for(task, timeout=5)
+            except BaseException:
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await asyncio.wait_for(task, timeout=2)
+                    except BaseException:
+                        pass
+            if self._owner_task is task:
+                self._owner_task = None
+                self._owner_stop = None
+            raise
+
+    async def _close_locked(self) -> None:
+        task, stop = self._owner_task, self._owner_stop
+        self._owner_task = None
+        self._owner_stop = None
         self._session = None
         self._tools = {}
         self._generation += 1
-        if cm is None:
+        if stop is not None:
+            stop.set()
+        if task is None:
             return
         try:
-            await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=5)
-        except Exception:
-            # 子进程可能已经死了，关闭失败不影响后续重建
-            pass
+            await asyncio.wait_for(task, timeout=5)
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(task, timeout=2)
+                except BaseException:
+                    pass
 
     async def start(self):
+        self._shutting_down = False
         async with self._lock:
-            await self._open()
+            await self._open_locked()
 
     @property
     def ready(self) -> bool:
-        return self._session is not None and bool(self._tools)
+        task = self._owner_task
+        return (
+            self._session is not None
+            and bool(self._tools)
+            and task is not None
+            and not task.done()
+        )
+
+    def _schedule_reconnect(self) -> None:
+        """非就绪时由探活/健康检查触发后台单飞重建，避免探针超时取消重建过程。"""
+        if self._shutting_down:
+            return
+        task = self._reconnect_task
+        if task is not None and not task.done():
+            return
+        generation = self._generation
+
+        async def _run():
+            try:
+                await self._reconnect_if_stale(generation)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                print(f"[MCP] 后台重建 session 失败：{type(exc).__name__}: {exc}")
+
+        self._reconnect_task = asyncio.create_task(_run(), name="mcp-session-reconnect")
 
     async def ping(self, timeout: float = 2.0) -> bool:
         """就绪探活：session 支持 ping 时真正发一次往返，子进程卡死/退出返回 False。"""
         session = self._session
-        if session is None or not self._tools:
+        if not self.ready:
+            # session 已失效（或 owner 已被传输层取消）：后台尝试重建，本次探活失败
+            self._schedule_reconnect()
             return False
         send_ping = getattr(session, "send_ping", None)
         if not callable(send_ping):
@@ -791,23 +878,29 @@ class McpSessionManager:
             await asyncio.wait_for(send_ping(), timeout=timeout)
             return True
         except Exception:
+            if not self.ready:
+                self._schedule_reconnect()
             return False
 
     async def reconnect(self):
         async with self._lock:
-            await self._close()
-            await self._open()
+            await self._close_locked()
+            await self._open_locked()
 
     async def _reconnect_if_stale(self, generation: int):
         async with self._lock:
-            if self._generation != generation:
+            if self._generation != generation and self.ready:
                 return
-            await self._close()
-            await self._open()
+            await self._close_locked()
+            await self._open_locked()
 
     async def close(self):
+        self._shutting_down = True
+        task = self._reconnect_task
+        if task is not None and not task.done():
+            task.cancel()
         async with self._lock:
-            await self._close()
+            await self._close_locked()
 
     def _get(self, name: str):
         tool = self._tools.get(name)
@@ -816,12 +909,19 @@ class McpSessionManager:
         return tool
 
     async def call(self, name: str, args: dict):
-        tool = self._get(name)
-        generation = self._generation
         METRICS.inc("rag_mcp_calls_total", tool=name)
         started = time.perf_counter()
         try:
             with start_span("mcp.call_tool", {"mcp.tool.name": name}):
+                generation = self._generation
+                if not self.ready:
+                    try:
+                        await self._reconnect_if_stale(generation)
+                    except Exception:
+                        METRICS.inc("rag_mcp_call_errors_total", tool=name)
+                        raise
+                    generation = self._generation
+                tool = self._get(name)
                 carrier = _trace_carrier()
                 async with self._trace_lock:
                     self._trace_headers.clear()
@@ -1244,7 +1344,7 @@ async def readyz():
     MCP 支持 ping 时真正探活一次，子进程卡死但 session 对象仍在时也能发现。
     """
     mcp_ok = False
-    if mcp_manager is not None and mcp_manager.ready:
+    if mcp_manager is not None:
         ping = getattr(mcp_manager, "ping", None)
         if callable(ping):
             try:
@@ -1252,7 +1352,7 @@ async def readyz():
             except Exception:
                 mcp_ok = False
         else:
-            mcp_ok = True
+            mcp_ok = bool(mcp_manager.ready)
     try:
         mysql_ok = await asyncio.wait_for(_check_mysql(), timeout=3)
     except Exception:
