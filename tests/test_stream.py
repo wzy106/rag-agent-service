@@ -113,6 +113,27 @@ def test_chat_stream_endpoint_direct_answer(api, client):
     assert inserts[0][1][4:] == (m.principal_of("key_alice"), "t1", "ai", "你好")
 
 
+def test_chat_stream_records_first_token_latency_once(api, client):
+    """/chat/stream 首 token 延迟单独记直方图；多 token 只记一次。"""
+    module, _ = api
+    module.agent = _ScriptedAgent(chunks=[_Chunk("你"), _Chunk("好")])
+
+    def count() -> float:
+        for line in module.METRICS.render().splitlines():
+            if line.startswith("rag_stream_first_token_seconds_count"):
+                return float(line.rsplit(" ", 1)[1])
+        return 0.0
+
+    before = count()
+    r = client.post(
+        "/chat/stream",
+        json={"message": "hi", "thread_id": "t-metric"},
+        headers=ALICE,
+    )
+    assert r.status_code == 200
+    assert count() == before + 1
+
+
 def test_chat_stream_endpoint_error_frame(api, client):
     module, sink = api
     module.agent = _ScriptedAgent(error=RuntimeError("secret /path/key"))

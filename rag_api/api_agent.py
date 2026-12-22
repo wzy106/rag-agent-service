@@ -1473,12 +1473,26 @@ async def feedback(payload: FeedbackRequest, principal: str = Depends(verify_key
 
 @app.post("/chat/stream")
 async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)):
+    request_started = time.perf_counter()
     await rate_limit(principal)
     METRICS.inc("rag_chat_requests_total", channel="stream")
     start_time = time.time()
     thread_id = payload.thread_id
     effective_thread = f"{principal}:{thread_id}"
     print(f"[请求] 收到消息：{payload.message}（thread_id={thread_id}）")
+
+    first_token_recorded = False
+
+    def _mark_first_token() -> None:
+        # StreamingResponse 在路由返回时就发送 http.response.start，HTTP 中间件的
+        # duration 只覆盖响应建立、不包含生成耗时；首 token 延迟单独记直方图。
+        nonlocal first_token_recorded
+        if first_token_recorded:
+            return
+        first_token_recorded = True
+        METRICS.observe(
+            "rag_stream_first_token_seconds", time.perf_counter() - request_started
+        )
 
     async def event_generator():
         session_token = set_llm_session(effective_thread)
@@ -1495,12 +1509,14 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
                 async for text in iter_answer_text(agent, resolved_message, config):
                     parts.append(text)
                     METRICS.inc("rag_stream_chunks_total")
+                    _mark_first_token()
                     yield _sse("token", {"text": text})
             except GraphRecursionError as e:
                 print(f"[护栏] {type(e).__name__}: {str(e)}")
                 METRICS.inc("rag_agent_recursion_fallback_total")
                 fallback_used = True
                 parts.append(LOOP_GUARD_TEXT)
+                _mark_first_token()
                 yield _sse("token", {"text": LOOP_GUARD_TEXT})
 
             full_answer = "".join(parts)
@@ -1508,6 +1524,7 @@ async def chat_stream(payload: ChatRequest, principal: str = Depends(verify_key)
                 # 中间件注入的拒答（jump_to=end）不走 token 流，从最终状态取最后一条 AI 消息
                 state_answer = await _last_state_answer(agent, config)
                 full_answer = state_answer or "抱歉，我无法生成回答。"
+                _mark_first_token()
                 yield _sse("token", {"text": full_answer})
 
             tool_texts = await _state_turn_tools(agent, config)

@@ -35,10 +35,11 @@
       "id": 3,
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"expr": "histogram_quantile(0.50, sum(rate(rag_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p50", "refId": "A"},
-        {"expr": "histogram_quantile(0.95, sum(rate(rag_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95", "refId": "B"}
+        {"expr": "histogram_quantile(0.50, sum(rate(rag_http_request_duration_seconds_bucket[5m])) by (le, path))", "legendFormat": "{{path}} p50", "refId": "A"},
+        {"expr": "histogram_quantile(0.95, sum(rate(rag_http_request_duration_seconds_bucket[5m])) by (le, path))", "legendFormat": "{{path}} p95", "refId": "B"},
+        {"expr": "histogram_quantile(0.95, sum(rate(rag_stream_first_token_seconds_bucket[5m])) by (le))", "legendFormat": "stream TTFT p95", "refId": "C"}
       ],
-      "title": "HTTP 延迟 p50 / p95（流式为首包时间）",
+      "title": "延迟分位：HTTP 按路由 / 流式首包 TTFT（/chat/stream 的 HTTP 值仅响应建立）",
       "type": "timeseries"
     },
     {

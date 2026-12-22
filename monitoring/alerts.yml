@@ -17,14 +17,40 @@ groups:
         expr: |
           histogram_quantile(
             0.95,
-            sum(rate(rag_http_request_duration_seconds_bucket[5m])) by (le, path)
+            sum(rate(rag_http_request_duration_seconds_bucket{path!~"/chat|/chat/stream"}[5m])) by (le, path)
           ) > 5
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "接口 P95 延迟超过 5s（流式接口为首包时间口径）"
-          description: "path={{ $labels.path }} P95={{ $value | humanizeDuration }}"
+          summary: "非 LLM 路由 HTTP P95 延迟超过 5s"
+          description: "path={{ $labels.path }} P95={{ $value | humanizeDuration }}（排除 /chat 与 /chat/stream：非流式单次 8~17s 属正常）"
+
+      - alert: HighChatLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(rag_http_request_duration_seconds_bucket{path="/chat"}[5m])) by (le, path)
+          ) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "非流式 /chat P95 延迟超过 30s"
+          description: "path={{ $labels.path }} P95={{ $value | humanizeDuration }}（含检索+LLM 非流式总耗时）"
+
+      - alert: HighStreamFirstTokenP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(rag_stream_first_token_seconds_bucket[5m])) by (le)
+          ) > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "流式 /chat/stream 首包 TTFT P95 超过 20s"
+          description: "最近 5 分钟首 token 延迟 P95={{ $value | humanizeDuration }}（HTTP duration 中间件对 StreamingResponse 只覆盖响应建立，不含生成）"
 
       - alert: RateLimitSpike
         expr: sum(rate(rag_rate_limited_total[5m])) > 1

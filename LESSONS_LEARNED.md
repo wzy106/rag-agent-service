@@ -2858,7 +2858,7 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
   - **跨服务 trace 断链（三层坑）**：首轮 Jaeger 里 agent 的 `mcp.call_tool` 和 MCP 服务的 `mcp.http.request` 是两条独立 trace。第一层：MCP Python SDK streamable-http 的 `post_writer` 在会话建立时起后台任务，之后每个 JSON-RPC 请求由它 `tg.start_soon` 派生，子任务复制的是会话建立时的 ContextVar 快照，httpx hook 里 `_trace_carrier()` 读不到当前工具调用 span。第二层：改成共享槽位 + HTTP header 后，HTTP 层连上了，但服务端工具 span 仍落到**初始化请求的旧 trace**——服务端 `TraceContextMiddleware` 在 initialize 时建的 span 上下文被长生命周期 MCP session 的任务组继承，FastMCP 的 `extract_trace_context` 一看“当前已有合法 span”就忽略 `_meta`。最终方案：改用 MCP 协议 JSON-RPC `_meta` 传 `traceparent`/`tracestate`（FastMCP `server_span` 原生从 `request_ctx.meta` 取父上下文）；API 侧在 `start_span("mcp.call_tool")` 内捕获 `_trace_carrier()` 进 manager 的 `_trace_headers`（`_trace_lock` 串行化工具调用），包装 `session.call_tool` 把传播头塞进 `meta=`；删除服务端 `TraceContextMiddleware` 与客户端 httpx hook。复验 Jaeger 同一 traceId：`rag-agent http.request → mcp.call_tool → rag-mcp tools/call search_knowledge → mcp.tool.search_knowledge`。
   - **Grafana 面板 "Data source not found"**：provisioning datasource 没写 `uid`，Grafana 自动分配 `PBFA97CFB590B2093`；dashboard JSON 7 个 panel 写死 `uid: "Prometheus"`。给 datasource 补 `uid: Prometheus` 后重启，`/api/ds/query` 返回 `{tool="search_knowledge"} 4`。
   - **告警实跑**：`docker stop agent-mcp` 后 `McpServiceDown` 约 30s pending、约 80s firing，重启后清除。
-  - **顺带发现（未修）**：① `agent-mcp` 停机约 96s 时两个 uvicorn worker 子进程退出（`Child process died`），supervisor 重启时因 MCP 未恢复又 `Application startup failed` 重试，期间 `/readyz` 间歇 503——说明 MCP HTTP session 的 anyio task group 生命周期和 worker lifespan/请求任务耦合，应迁到独立 owner 任务（已在故事 59 修复）；② `HighHttpLatencyP95` 5s 对 8~15s 的正常非流式 `/chat` 过敏感，需按 path 区分阈值。
+  - **顺带发现（未修）**：① `agent-mcp` 停机约 96s 时两个 uvicorn worker 子进程退出（`Child process died`），supervisor 重启时因 MCP 未恢复又 `Application startup failed` 重试，期间 `/readyz` 间歇 503——说明 MCP HTTP session 的 anyio task group 生命周期和 worker lifespan/请求任务耦合，应迁到独立 owner 任务（已在故事 59 修复）；② `HighHttpLatencyP95` 5s 对 8~15s 的正常非流式 `/chat` 过敏感，需按 path 区分阈值（已在故事 60 调优）。
 - **收获**：`config -q` 只证明 YAML 合法；监控栈的值在于实跑——target up、规则 health、datasource uid、真实跨服务 traceId、告警 pending/firing 任何一环都能悄悄坏。async 里“后台常驻任务”会把 ContextVar 冻结在创建时刻，跨任务传播必须显式传值（不能假设当前 context）；跨服务追踪优先用协议规定的 metadata（MCP `_meta`），HTTP header 适合短请求链路但会被长连接会话生命周期污染；故障注入（停 MCP 容器）既能验证告警，也能暴露进程级稳定性问题。
 
 ### 故事 59：停掉 MCP 容器，API worker 跟着退出——anyio cancel scope 是任务绑定的（2026-12-22，P10.2）
@@ -2875,6 +2875,21 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
   - 第二次停 15s（停机期间不发探针）后直接 `/chat`：16.5s 成功（568 字符 + 5 条 citations），PID 不变。
   - 新增 3 个单元测试（owner 隔离与恢复、未就绪 ping 触发重连、readyz 未就绪仍 ping）→ 186 单元 + 4 集成 = 190。
 - **收获**：anyio/asyncio 的 cancel scope 与 task group 是任务绑定的——谁 `__aenter__` 谁承担子任务失败时的取消，也必须由同一任务 `__aexit__`；把长生命周期客户端（MCP session、DB 连接池等）放进独立 owner 任务，能把依赖故障的“取消”关在 owner 里，避免污染 lifespan/请求任务。健康探针不能只读状态：失效后若没有流量会永远无法重建，应让探针触发后台单飞重建；这类进程级故障只有真实停容器才能测出来（假 client 单测测不到 cancel scope 宿主绑定）。
+
+### 故事 60：流式接口的“HTTP 耗时”不是首包——延迟告警按路由调优（2026-12-22，P10.3）
+
+- **问题**：`HighHttpLatencyP95` 用 5s 阈值覆盖所有路由，正常 `/chat`（检索 + LLM 往返）8~17s，单次请求就让告警 pending；而告警/面板却写着“流式接口为首包时间口径”，实际并没有验证过。
+- **分析**：`/chat/stream` 返回 `StreamingResponse`，Starlette 的 `stream_response()` 先 `send({"type": "http.response.start"})` 再迭代 generator 发 body；`@app.middleware("http")`（BaseHTTPMiddleware）的 `call_next()` 收到 start 就返回，中间件 finally 记下的 `rag_http_request_duration_seconds` 只覆盖响应建立。实测 2 次流式请求 HTTP duration 合计 18.6ms（P95≈23ms），而真实首 token 在秒级——旧指标根本看不到生成卡顿。
+- **方案**：
+  - `/chat/stream` 在 endpoint 入口记 `request_started`，在首个 `token` 事件 yield 前调用 `_mark_first_token()` 只记一次 `rag_stream_first_token_seconds`（覆盖正常 token、护栏收束 token、空回答回退三处）；`BUCKETS` 增加 `20.0` 让 20s 阈值附近插值更准。
+  - `monitoring/alerts.yml` 拆成 3 条（规则 12→14）：`HighHttpLatencyP95` 排除 `/chat|/chat/stream` 仍 >5s；`HighChatLatencyP95` `/chat` >30s；`HighStreamFirstTokenP95` TTFT P95 >20s。
+  - Grafana panel 3 改为按 `path` 的 HTTP p50/p95 + `stream TTFT p95`，标题去掉误导性口径。
+- **实测（干净重建 8 容器）**：
+  - 2 次 `/chat/stream`：TTFT 合计 20.14s（均值 10.07s），P95=15.26s < 20s；同期 HTTP duration P95≈0.007s，印证两种口径差异。
+  - 2 次 `/chat`：P95≈9.75s < 30s；快速路由仅 `/healthz` P95≈0.01s；活动告警为空，14 条规则 `health=ok`，Grafana 查询 200。
+  - 踩坑：低流量下重启后新 bucket 序列首次出现可能无 0 基线、旧 counter 重置导致 `rate()` 短时失真（曾让 TTFT P95 假高到 28s），清栈重建后验证才准确。
+  - 新增 1 个单测（多 token 只记一次）→ 187 单元 + 4 集成 = 191。
+- **收获**：延迟指标必须匹配语义——HTTP duration 对 SSE 只到响应头，TTFT 要在首个 token chunk 处单独记；告警阈值按路由语义分档（普通/探针 5s、非流式 LLM 30s、流式首包 20s），并让直方图桶覆盖阈值附近；阈值是工程起点，基于小样本实测 + 余量，生产要按流量分布复标定；低流量 Prometheus 分位验证要警惕 counter reset 与新 series 首采样。
 
 ---
 
@@ -2937,5 +2952,6 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 | **Postgres checkpointer / 多 worker / MCP 服务化** | **多 worker 共享状态用 Postgres + advisory lock 串行 setup + UUIDv6 过期清理；Prometheus 多进程靠 mmap 目录；MCP 从 stdio 拆独立 streamable-http 服务，补齐健康检查/指标/trace 透传；httpx AsyncClient hook 必须 async；长构建拆分慢源依赖** |
 | **监控实跑 / 跨服务 trace 传播** | **`compose config` ≠ 监控可用：实跑查 target/规则/datasource uid/真实 traceId/告警 firing；MCP 后台任务冻结 ContextVar，trace 走 JSON-RPC `_meta`（FastMCP `request_ctx.meta`），HTTP header 会被长连接会话污染；故障注入顺带暴露 worker 退出与阈值过敏感** |
 | **长生命周期客户端 / cancel scope** | **anyio task group 是任务绑定的：谁进入谁承担取消、也必须同一任务退出；MCP session 放独立 owner 任务，依赖断连只杀 owner 不拖垮 lifespan/worker；探针不仅读 ready，还要触发后台单飞重连** |
+| **流式延迟指标 / 告警分档** | **StreamingResponse 先发响应头，BaseHTTPMiddleware 的 duration 只到响应建立；TTFT 要在首个 token chunk 单独记；告警按路由语义分档（5s/30s/20s）且桶覆盖阈值；低流量分位验证防 counter reset 与新 series 失真** |
 
 **每个问题的解决过程都体现了同一个原则：先分析根本原因，再选择方案，最后量化效果。**

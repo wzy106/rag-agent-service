@@ -538,7 +538,7 @@ python eval/verify_citations.py --jsonl eval/output/agent_eval_v2.jsonl \
 1. **结构化日志**（`rag_core/logging_utils.py`）：单行 JSON 写 stderr，覆盖 `ts/level/event` + 请求字段（method/path/status/elapsed_ms/request_id/trace_id）。中间件生成/透传 `X-Request-ID`，并在响应头返回 `X-Trace-ID`。
 2. **Prometheus 指标**（`rag_core/metrics.py`，基于 `prometheus_client`）：
    - HTTP：`rag_http_requests_total{method,path,status}`、`rag_http_request_duration_seconds`（`path` 是路由模板，未匹配路径聚合为 `<unmatched>`；未捕获异常也记 `status=500`）；
-   - 对话：`rag_chat_requests_total{channel}`、`rag_stream_chunks_total`；
+   - 对话：`rag_chat_requests_total{channel}`、`rag_stream_chunks_total`、`rag_stream_first_token_seconds`（`/chat/stream` 首 token 延迟 TTFT；HTTP duration 对 StreamingResponse 只覆盖响应建立）；
    - 限流：`rag_rate_limited_total`、`rag_redis_fail_open_total`；
    - 改写：`rag_query_rewrite_total/_changed_total/_failed_total`；
    - 充分性：`rag_sufficiency_checks_total/_insufficient_total/_errors_total`；
@@ -550,11 +550,11 @@ python eval/verify_citations.py --jsonl eval/output/agent_eval_v2.jsonl \
    - **就绪探活**：`/readyz` 在 MCP 对象可用时调用 `send_ping` 往返探活，子进程卡死返回 503。
 3. **监控栈**（可选）：
    - `monitoring/prometheus.yml`：15s 抓取 `agent-api:8000/metrics`，加载告警规则；
-   - `monitoring/alerts.yml`：5xx 比例、P95 延迟、限流尖峰、Redis fail-open、空检索率、拒答率、改写失败、非法引用、充分性错误；
+   - `monitoring/alerts.yml`（14 条）：5xx 比例、非 LLM 路由 HTTP P95>5s、非流式 `/chat` P95>30s、流式首包 TTFT P95>20s、限流尖峰、Redis fail-open、空检索率、拒答率、改写失败、非法引用、充分性错误、MCP 错误率/P95/服务不可达；
    - `monitoring/grafana/provisioning` + `rag-agent.json` 仪表盘；
    - `docker-compose.monitoring.yml`：Prometheus + Grafana（11.3.0）+ Jaeger（all-in-one 1.62.0），端口只绑 127.0.0.1；给 agent-api 开 OTel 并指向 Jaeger OTLP。
 4. **OpenTelemetry**（`rag_core/tracing.py`，默认关闭）：`OTEL_TRACING_ENABLED=1` 时初始化 `TracerProvider` 并通过 OTLP HTTP 导出；未装 SDK/未开启为 no-op，不影响启动；中间件创建 `http.request` span（method/path/status/request.id）；`X-Trace-ID` 与日志 `trace_id` 关联。
-5. **边界**：MCP 已拆独立 streamable-http 服务并暴露 `/metrics`（Prometheus `rag-mcp` job 抓取），服务端 span 通过 JSON-RPC `_meta` 的 `traceparent` 接续 API trace（2026-12-22 实跑验证，见 `P0_OPTIMIZATION_NOTES.md` 第 22 章）；告警 12 条仍是工程起点、未按线上分布调整（`HighHttpLatencyP95` 5s 对非流式 `/chat` 过敏感）；Grafana 默认密码需改、仪表盘未加 MCP 面板；`/metrics` 可用 `METRICS_TOKEN` 保护但默认开放、`/demo` 仍公开，生产需隔离/鉴权；`agent-mcp` 重启已不再导致 API worker 退出（2026-12-22 P10.2 owner 任务隔离），停机期间请求快速返回 500 友好错误，`/readyz` 在未就绪时调用 ping 触发后台单飞重连。
+5. **边界**：MCP 已拆独立 streamable-http 服务并暴露 `/metrics`（Prometheus `rag-mcp` job 抓取），服务端 span 通过 JSON-RPC `_meta` 的 `traceparent` 接续 API trace（2026-12-22 实跑验证，见 `P0_OPTIMIZATION_NOTES.md` 第 22 章）；告警 14 条：延迟已按路由分档（非 LLM 路由 HTTP P95>5s；非流式 `/chat` P95>30s；流式首包 TTFT P95>20s；`rag_stream_first_token_seconds` 为真实首 token 指标），阈值基于本机小样本实测，线上需按真实分布复标定；Grafana 默认密码需改、仪表盘未加 MCP 面板；`/metrics` 可用 `METRICS_TOKEN` 保护但默认开放、`/demo` 仍公开，生产需隔离/鉴权；`agent-mcp` 重启已不再导致 API worker 退出（2026-12-22 P10.2 owner 任务隔离），停机期间请求快速返回 500 友好错误，`/readyz` 在未就绪时调用 ping 触发后台单飞重连。
 
 ---
 
@@ -628,7 +628,7 @@ CMD ["sh", "-c", "...清空 PROMETHEUS_MULTIPROC_DIR...; exec uvicorn rag_api.ap
 
 | 项 | 当前状态 |
 |---|---|
-| 测试 | pytest：186 单元 + 4 集成 = 190；单元用假 Agent/MySQL 池/Redis，分钟级；集成需 hf_cache 模型与 faiss_index |
+| 测试 | pytest：187 单元 + 4 集成 = 191；单元用假 Agent/MySQL 池/Redis，分钟级；集成需 hf_cache 模型与 faiss_index |
 | Lint / 类型 | `ruff check .` 全过；`mypy` 覆盖 16 个运行时模块（`rag_api/api_agent.py`、`rag_api/settings.py`、全部 `rag_core/*.py` 含 `llm.py`/`checkpointing.py`、`mcp_test/mcp_rag_server.py`）；脚本/`eval/`/测试未覆盖 |
 | CI | `.github/workflows/ci.yml`：push/PR 跑 ruff + mypy + 单元测试（集成跳过） |
 | Docker Smoke | `scripts/docker_smoke.py`（build → id=10001 → HEALTHCHECK → compose 全栈健康/探针 → 可选 `--chat-smoke` `/chat`/SSE/`/history`/`/feedback` → 清理）+ 手动 workflow；2026-12-21 本地 `--chat-smoke` 全链路实测通过 |
@@ -797,11 +797,11 @@ MCP 每次工具调用 35~44s。读 `langchain_mcp_adapters` 源码发现 `clien
 
 #### 31. 测试与 CI 体系？可测试性问题？
 
-单元测试 186 个：FastAPI 假 Agent/假 MySQL 池/假 Redis，覆盖鉴权、租户隔离、校验、限流、SSE 协议、引用、middleware 拒答、query rewrite、settings/CORS、指标/日志（含线程安全、路由模板、500 记录、METRICS_TOKEN）、tracing（InMemorySpanExporter）、OpenCode Go 网关头/session/ChatOpenAI+AsyncOpenAI 构造、MCP 单飞重连/回收/ping/HTTP-stdio 配置切换/MCP `_meta` trace 上下文注入与调用期透传/owner 任务隔离与断线恢复/未就绪 ping 触发后台重连、MySQL 建表重试、chunk_id/manifest/索引一致性/索引自愈/POSIX 排序、HF_HOME 探测优先级、检索参数扫描纯函数、Query 侧 embedding 前缀只加 query 不加文档、三 judge 一致率/评估报告提取、checkpointer 后端校验/UUIDv6/过期 thread 清理；集成 4 个需要本地模型/索引并打 `integration` marker，CI 跳过。CI：ruff + mypy（16 个运行时模块）+ pytest 单元；Docker Smoke 手动 workflow；本地 `scripts/docker_smoke.py --chat-smoke` 已实测五容器全栈，2026-12-22 监控 overlay 8 容器实跑。早期发现 `eval/`/`scripts/` import 即执行无法测试 → 拆 `main()`/纯函数，可测试性是设计出来的；降级测试用阈值 `-1.0` 确定性触发。
+单元测试 187 个：FastAPI 假 Agent/假 MySQL 池/假 Redis，覆盖鉴权、租户隔离、校验、限流、SSE 协议、引用、middleware 拒答、query rewrite、settings/CORS、指标/日志（含线程安全、路由模板、500 记录、METRICS_TOKEN）、tracing（InMemorySpanExporter）、OpenCode Go 网关头/session/ChatOpenAI+AsyncOpenAI 构造、MCP 单飞重连/回收/ping/HTTP-stdio 配置切换/MCP `_meta` trace 上下文注入与调用期透传/owner 任务隔离与断线恢复/未就绪 ping 触发后台重连、`/chat/stream` 首 token 延迟指标只记一次、MySQL 建表重试、chunk_id/manifest/索引一致性/索引自愈/POSIX 排序、HF_HOME 探测优先级、检索参数扫描纯函数、Query 侧 embedding 前缀只加 query 不加文档、三 judge 一致率/评估报告提取、checkpointer 后端校验/UUIDv6/过期 thread 清理；集成 4 个需要本地模型/索引并打 `integration` marker，CI 跳过。CI：ruff + mypy（16 个运行时模块）+ pytest 单元；Docker Smoke 手动 workflow；本地 `scripts/docker_smoke.py --chat-smoke` 已实测五容器全栈，2026-12-22 监控 overlay 8 容器实跑。早期发现 `eval/`/`scripts/` import 即执行无法测试 → 拆 `main()`/纯函数，可测试性是设计出来的；降级测试用阈值 `-1.0` 确定性触发。
 
 #### 32. 可观测性怎么做的？
 
-三支柱：logs（单行 JSON stderr，request_id/trace_id，含原始 path 与路由模板 route）、metrics（prometheus_client，低基数标签：path 用路由模板、未知路径 `<unmatched>`；注册表带锁；histogram bucket 累计；多 worker `PROMETHEUS_MULTIPROC_DIR` + MultiProcessCollector；可选 `METRICS_TOKEN`；MCP 独立服务 `/metrics` 暴露 `rag_mcp_tool_*`，API 侧 `rag_mcp_calls_total`/`rag_mcp_call_duration_seconds`）、traces（可选 OTel OTLP，默认 no-op；中间件 http.request span；API 侧 `mcp.call_tool` span 通过 JSON-RPC `_meta` 的 `traceparent` 透传，FastMCP 从 `request_ctx.meta` 读取父上下文并建 `tools/call search_knowledge`/`mcp.tool.search_knowledge` span，Jaeger 已实看同一 traceId；X-Trace-ID 响应头与日志关联）。配套 Prometheus 两个抓取 job（`rag-agent`、`rag-mcp`）/12 条告警规则/Grafana provisioning+仪表盘/Jaeger overlay；2026-12-22 实跑验证 targets up、规则 health=ok、Grafana 查询有数据、`McpServiceDown` pending→firing→清除。注意 `/metrics` 不是监控系统，必须有采集/告警/展示；`config -q` 也不代表监控可用。
+三支柱：logs（单行 JSON stderr，request_id/trace_id，含原始 path 与路由模板 route）、metrics（prometheus_client，低基数标签：path 用路由模板、未知路径 `<unmatched>`；注册表带锁；histogram bucket 累计；多 worker `PROMETHEUS_MULTIPROC_DIR` + MultiProcessCollector；可选 `METRICS_TOKEN`；MCP 独立服务 `/metrics` 暴露 `rag_mcp_tool_*`，API 侧 `rag_mcp_calls_total`/`rag_mcp_call_duration_seconds`）、traces（可选 OTel OTLP，默认 no-op；中间件 http.request span；API 侧 `mcp.call_tool` span 通过 JSON-RPC `_meta` 的 `traceparent` 透传，FastMCP 从 `request_ctx.meta` 读取父上下文并建 `tools/call search_knowledge`/`mcp.tool.search_knowledge` span，Jaeger 已实看同一 traceId；X-Trace-ID 响应头与日志关联）。配套 Prometheus 两个抓取 job（`rag-agent`、`rag-mcp`）/14 条告警规则/Grafana provisioning+仪表盘（延迟按路由 + 流式 TTFT p95）/Jaeger overlay；2026-12-22 实跑验证 targets up、规则 health=ok、Grafana 查询有数据、`McpServiceDown` pending→firing→清除。注意 `/metrics` 不是监控系统，必须有采集/告警/展示；`config -q` 也不代表监控可用。
 
 #### 33. 如果让你重做，会改什么？
 
@@ -995,15 +995,16 @@ python scripts/docker_smoke.py --chat-smoke --keep   # 真实全栈（需 .env �
 - **2026-12-21 P10 生产化：Postgres checkpointer/多 worker + MCP 独立服务化（2026-12-21）**：新增 `rag_core/checkpointing.py`（SQLite/Postgres 后端 + advisory lock 串行 setup + UUIDv6 过期 thread 清理）；compose 新增 `postgres:16-alpine`、`mcp-rag` 独立 streamable-http 服务（`mcp_test/mcp_rag_server.py` 支持 HTTP、`/healthz` `/metrics`、`TraceContextMiddleware` + `rag_mcp_tool_*` 指标）、`agent-api` 2 workers + `PROMETHEUS_MULTIPROC_DIR` + `MCP_URL` + `POSTGRES_DSN`；API 侧 httpx hook 注入 `traceparent`、`mcp.call_tool` span 与 `rag_mcp_calls_total`；Prometheus 增加 `rag-mcp` job，告警 9→12；Dockerfile 拆分 torch CPU 安装（构建 60min→~5.5min）与多 worker CMD；修复 httpx async event hook；实测五容器全栈 + 重启 + Postgres 过期清理删除旧 thread；182 单元 + 4 集成 = 186，mypy 16 模块。（注：其中 HTTP 头 `traceparent` 透传在 12-22 实跑中失效，已改为 JSON-RPC `_meta`，见下条）
 - **2026-12-22 监控 overlay 实跑 + 跨服务追踪修正**：本地 8 容器（主栈 5 + Prometheus/Grafana/Jaeger）实跑；修复 ① 跨服务 trace 断链——MCP SDK streamable-http 后台 `post_writer` 任务复制会话建立时 ContextVar，httpx hook 拿不到当前 `mcp.call_tool` 上下文，且服务端 `TraceContextMiddleware` 的 initialize span 被长会话任务组继承导致 FastMCP 忽略 `_meta`；最终改走 JSON-RPC `_meta` 注入 `traceparent`（manager 级 `_trace_headers` + `_trace_lock` 串行 + 包装 `session.call_tool`），移除服务端中间件与客户端 httpx hook，Jaeger 同一 traceId 含 `http.request → mcp.call_tool → tools/call search_knowledge → mcp.tool.search_knowledge`；② Grafana provisioning datasource 补显式 `uid: Prometheus`（与 dashboard 7 个 panel 一致，Grafana `/api/ds/query` 查询有数据）；验证两个 Prometheus target up、12 条规则 health=ok、`McpServiceDown` 约 80s pending→firing→清除、多轮 SSE（token/tool/citations/done）正常；新增发现：`agent-mcp` 停机约 96s 时两个 API worker 退出并被 supervisor 重启、`/readyz` 间歇 503（已在 P10.2 修复，见下条）；`HighHttpLatencyP95` 5s 阈值对非流式 `/chat` 过敏感；测试 +1 → 183 单元 + 4 集成 = 187。
 - **2026-12-22 P10.2 MCP owner 任务隔离（修复停机拖垮 API worker）**：根因是 MCP SDK 的 `ClientSession`/`streamable_http_client` 在进入 CM 的任务里建 anyio task group，连接失败子任务异常会取消宿主任务；原先 session 在 FastAPI lifespan 任务里 `__aenter__`，MCP 停机时 ping/工具调用失败直接取消 lifespan → uvicorn worker 退出。方案：`McpSessionManager._owner` 独立 `asyncio.Task` 负责 `__aenter__/load_mcp_tools/等待 stop/同任务 __aexit__`，传输层取消只杀 owner 并清空 session/tools；`_open_locked/_close_locked` 统一管理 owner 生命周期与 generation；`call` 未就绪先重建；`ping` 未就绪时调用 `_schedule_reconnect()` 启后台单飞重建；`/readyz` 即使 `ready=False` 也调用 `ping` 触发恢复；新增 3 个测试（owner 隔离恢复、未就绪 ping 触发重连、readyz 未就绪仍 ping）→ 186 单元 + 4 集成 = 190。实测两次停 `agent-mcp`（第一次期间探针+`/chat`，第二次仅停机后直接 chat）：worker PID 全程不变、无 `Child process died`/`Application startup failed`；停机时 `/readyz` 503、`/chat` 6.9s 返回 500 友好错误；`mcp-rag` 恢复后无需重启 API，`/readyz` 回 200（后台重连）、`/chat` 成功（16.5s/5 citations）。
+- **2026-12-22 P10.3 延迟告警按路由调优 + 真实流式首包指标**：发现 `HighHttpLatencyP95` 5s 对所有路由一视同仁，而非流式 `/chat` 正常 8~17s（LLM+检索）会误报 pending；同时发现 `/chat/stream` 的 `rag_http_request_duration_seconds` 实际只覆盖响应建立（Starlette `StreamingResponse` 先发 `http.response.start` 再迭代 generator，实测 2 次 P95≈7~24ms），不是首 token 时间。方案：`chat_stream` 在首个 token 事件前记录 `rag_stream_first_token_seconds`（TTFT，只记一次，含护栏/空回答回退分支）；`BUCKETS` 增加 `20.0`；告警拆分 3 条（规则 12→14）：`HighHttpLatencyP95` 排除 `/chat|/chat/stream` 仍 >5s、`HighChatLatencyP95` `/chat` >30s、`HighStreamFirstTokenP95` TTFT >20s；Grafana 面板改为按路由 p50/p95 + `stream TTFT p95` 曲线；新增 1 个单测（多 token 只记一次）→ 187 单元 + 4 集成 = 191。实测（干净重建 8 容器，2 次流式 + 2 次 `/chat`）：流式 HTTP duration P95≈0.007s 而 TTFT 2 次合计 20.14s（均值 10.07s）、P95 15.26s < 20s；`/chat` p95 9.75s < 30s，快速路由仅 `/healthz` p95≈0.01s；14 条规则 `health=ok`、活动告警为空（不再因正常 `/chat` pending）；Grafana datasource 查询 200。
 - **GitHub**：https://github.com/wzy106/rag-agent-service
 
 ### 15.3 剩余路线（与 `P0_OPTIMIZATION_NOTES.md` 第十四章一致）
 
 1. API 余额恢复后补跑 `eval_agent.py`（60 条 + `--sufficiency`/`--no-rewrite` 消融），校准充分性 prompt 再决定是否开启。
-2. MCP 独立 HTTP 服务（已完成，2026-12-21）的后续：独立鉴权/限流/扩缩容、Grafana MCP 面板；监控三件套已于 2026-12-22 实跑；MCP 停机拖垮 API worker 已由 owner 任务隔离修复（2026-12-22 P10.2，停机期间请求快速 500，恢复由 `/readyz`/ping/下一次请求触发后台重连）；`HighHttpLatencyP95` 按 path 调阈值仍待做。
+2. MCP 独立 HTTP 服务（已完成，2026-12-21）的后续：独立鉴权/限流/扩缩容、Grafana MCP 面板；监控三件套已于 2026-12-22 实跑；MCP 停机拖垮 API worker 已由 owner 任务隔离修复（2026-12-22 P10.2，停机期间请求快速 500，恢复由 `/readyz`/ping/下一次请求触发后台重连）；延迟告警已按路由拆分为 5s/30s/20s 并新增真实 TTFT 指标（2026-12-22 P10.3），线上需按真实流量复标定阈值。
 3. Postgres checkpointer 支持多 worker（已完成，2026-12-21）的后续：多副本/连接池压测、高可用。
 4. 工程门禁补全：全量传递依赖哈希 lock；mypy 已扩到 16 个运行时模块（含 checkpointing.py），脚本/eval/测试待补；Docker 五容器冒烟（2026-12-21）本地已跑通，仍待 GitHub 托管 runner 实跑。
 5. 检索质量：父子文档/chunk 大小；残余 hard 负样本校准（recall_k/权重扫描已完成，query 侧 BGE 前缀已测为负结果，均保持默认 20/0.7/0.3/空前缀）。
 6. 评估可信度：独立 judge、人工留出集、多轮集扩充。
 7. 产品闭环：反馈 JSONL 人工复核后自动并入评估集；引用语义核验；前端 Playwright 冒烟。
-8. 安全/部署：密钥管理/TLS/反代、Grafana 默认密码、告警阈值调优。
+8. 安全/部署：密钥管理/TLS/反代、Grafana 默认密码、其余告警阈值按线上分布调优（延迟告警已分路由调优）。
