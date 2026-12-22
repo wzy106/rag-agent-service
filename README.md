@@ -86,7 +86,7 @@ MCP Client ──streamable-http──→ MCP 独立服务（mcp-rag:8001/mcp；
 - **引用校验**：系统提示要求回答标注 `[source#chunk_id]`；API 返回 `citations[*].cited` 与 `invalid_citations`（引用不存在来源的标记）
 - **可观测性闭环**：结构化 JSON 访问日志（含 `request_id`/`trace_id`）+ `/metrics` Prometheus 指标 + 可选 OpenTelemetry OTLP 追踪（`X-Trace-ID` 响应头）；指标 path 使用路由模板（未知路径聚合 `<unmatched>`，避免高基数标签）、注册表线程安全、未捕获异常也记 500、可选 `METRICS_TOKEN` 保护 `/metrics`；MCP 独立服务暴露 `/metrics`（Prometheus 第二个抓取 job）并通过 JSON-RPC `_meta` 的 `traceparent` 把服务端 span 挂到 API 请求同一条 trace；配套 Prometheus 抓取/告警规则、Grafana 仪表盘、Jaeger 的可选 monitoring compose 栈（2026-12-22 本地实跑：两个 target up、14 条规则 health=ok、Grafana 数据源查询有数据、Jaeger 跨服务同一 traceId、`McpServiceDown` 告警 pending→firing；延迟告警按路由分 5s/30s/20s）；多 worker 指标聚合使用 `PROMETHEUS_MULTIPROC_DIR`（compose 默认 2 workers）
 - **部署安全硬化**：CORS 白名单（production 禁止 `*`）、容器非 root（uid 10001）、MySQL/Redis 仅绑定 `127.0.0.1`、Docker `HEALTHCHECK`、`pydantic-settings` 启动校验、`requirements.lock` 直接依赖锁定；MCP 独立服务支持可选 Bearer 鉴权与边界限流（默认空 token 本地兼容，生产需配置 `MCP_AUTH_TOKEN`）
-- **工程门禁**：CI 运行 `ruff check .` + `mypy`（全部 17 个运行时模块，含 `api_agent.py` / `search.py` / `ingestion.py` / `checkpointing.py` / `mcp_guard.py`）+ 单元测试；`scripts/docker_smoke.py` 与手动 `Docker Smoke` workflow 校验镜像构建、非 root 用户、HEALTHCHECK 与 compose 配置（workflow 校验前用 `.env.example` 生成占位 `.env`）；2026-12-22 托管 runner 实跑成功（run `51037139713`，约 6m06s）
+- **工程门禁**：CI 运行 `ruff check .` + `mypy`（全部 17 个运行时模块，含 `api_agent.py` / `search.py` / `ingestion.py` / `checkpointing.py` / `mcp_guard.py`）+ 单元测试；`scripts/docker_smoke.py` 与手动 `Docker Smoke` workflow 校验镜像构建、非 root 用户、HEALTHCHECK 与 compose 配置（workflow 第一步用 `.env.example` 生成占位 `.env` 并校验 compose 配置，失败可在秒级暴露，随后才构建镜像；最小权限 + 按 ref 并发取消）；2026-12-22 托管 runner 实跑成功（run `51037139713` 修复后通过，加固版 run `51068046044` 约 6m18s 全步骤通过）
 - **Agent 护栏**：`recursion_limit`（默认 12，完整中间件栈下的步数预算）+ `max_tokens`（默认 2000）+ `AGENT_MODEL`，均可用环境变量覆盖；防止死循环和 Token 爆炸；系统提示声明工具资料是数据而非指令，降低间接提示注入风险
 - **健康检查与请求追踪**：`/healthz` 存活、`/readyz` 就绪（核心检查 Agent/MCP，MCP 支持 `send_ping` 探活；MySQL/Redis 只报告）；`X-Request-ID` 透传/生成并记录访问日志
 - **友好错误处理**：异常映射为可读提示，不泄漏 API key、路径等内部信息
@@ -503,7 +503,7 @@ pytest                        # 全部
 当前本地验证：**199 单元 + 4 集成 = 203 passed**（集成测试需本地模型与索引；2026-12-22 监控 overlay 8 容器实跑 + MCP 停机恢复 + 告警分路由调优 + MCP 鉴权/限流实测见上）。
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
 - **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（17 个运行时模块，含 `rag_core/mcp_guard.py`）、单元测试（集成测试需下载模型，CI 跳过）
-- **Docker Smoke**：`.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`）在校验前 `cp .env.example .env`，构建镜像、校验非 root uid 10001 / HEALTHCHECK / compose（含 monitoring）配置与非 root import；GitHub 托管 runner 实跑 run `51037139713` 于 2026-12-22 全部通过（约 6m06s，首次 run `51033715293` 暴露 clean checkout 缺 `.env` 后修复）；本地 `scripts/docker_smoke.py --chat-smoke` 已实测全栈（2026-12-21）
+- **Docker Smoke**：`.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`，`permissions: contents: read` + 按 ref `concurrency` 取消重复运行）第一步先用 `cp .env.example .env` 生成占位配置并校验 compose（base + monitoring），再构建镜像、校验非 root uid 10001 / HEALTHCHECK 与非 root import；GitHub 托管 runner 首次 run `51033715293` 在 clean checkout 上因缺 `.env` 失败，修复后 run `51037139713`（2026-12-22，约 6m06s）与加固版 run `51068046044`（约 6m18s）均全步骤 success；本地 `scripts/docker_smoke.py --chat-smoke` 已实测全栈（2026-12-21）
 - `rag_core.search` 对 sentence-transformers 做懒加载，没装 torch 时也能导入跑纯函数测试
 - 测试用的 API key 固定为 `key_alice` / `key_bob`，不读真实 `.env`
 

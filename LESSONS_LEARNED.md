@@ -2911,7 +2911,8 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 - **第一次实跑**（run `51033715293`，head `59e7ccc`，~8m35s）：镜像构建成功（8m11s），非 root uid 10001、HEALTHCHECK 通过；在 `Validate compose config` 失败：`env file .../.env not found`，后续 `Import check as non-root` 被跳过。
 - **根因**：`docker-compose.yml` 的 `agent-api.env_file: .env` 要求 `.env` 存在，而 `.env` 在 `.gitignore` 中；本地有 `.env` 所以 `docker compose config -q` 一直通过，托管 runner clean checkout 没有它。工作流顺序还导致后面的 import 检查没执行。
 - **修复**：`.github/workflows/docker-smoke.yml` 在 compose 校验前 `cp .env.example .env` 生成占位模板（本地临时目录已验证 base + monitoring config 通过）；推送到 `5f94352` 后第二次 dispatch（run `51037139713`，10:43:23Z→10:49:29Z，约 6m06s）全部步骤 success：Build image 5m34s、非 root/HEALTHCHECK、base+monitoring compose config、非 root import 均通过。
-- **收获**：CI 里“本地通过”不等于 clean checkout 通过——gitignored 文件（`.env`、缓存、本地模型）必须由 workflow 显式准备或提供 fallback；`compose config -q` 也会校验 `env_file` 路径存在；关键步骤被放在可能失败的前置步骤之后会被跳过，日志里要看 skipped；托管 runner 的构建能力/时长（~8min）要实跑才知道。触发/监控可用 GitHub REST API + `git credential fill`（凭证只在进程内使用，不输出）。
+- **后续加固（`b871c9a`，run `51068046044`）**：首次失败还暴露顺序问题——`Validate compose config` 排在镜像构建之后，缺失 `.env` 要等 8 分钟构建完才暴露，且后面的 import 检查被跳过。改为第一步先校验 compose 配置（含占位 `.env`），再 build/非 root/HEALTHCHECK/import；同时加 `permissions: contents: read` 与按 ref 的 `concurrency`（`cancel-in-progress`）。复跑约 6m18s（compose config 0s、build 5m54s、非 root 7s、import 3s）全步骤 success。
+- **收获**：CI 里“本地通过”不等于 clean checkout 通过——gitignored 文件（`.env`、缓存、本地模型）必须由 workflow 显式准备或提供 fallback；`compose config -q` 也会校验 `env_file` 路径存在；关键步骤被放在可能失败的前置步骤之后会被跳过，日志里要看 skipped；托管 runner 的构建能力/时长（~8min）要实跑才知道；查错要遵循 fail-fast，把便宜且易错的检查放昂贵构建之前，避免失败反馈延迟数分钟，手动 workflow 加最小权限与并发取消防重复占用。触发/监控可用 GitHub REST API + `git credential fill`（凭证只在进程内使用，不输出）。
 
 ---
 
