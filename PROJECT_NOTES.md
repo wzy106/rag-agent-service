@@ -1,14 +1,14 @@
 # RAG Agent 项目复盘笔记（全景手册）
 
 > **文档定位**：项目全景手册，面试前先通读这一份，把"项目是什么、怎么做、为什么这么做、数据是多少"串成一条线。
-> **配套文档**（阅读顺序：本文 → `P0_OPTIMIZATION_NOTES.md` → `LESSONS_LEARNED.md` → `INTERVIEW_DRILL.md`）：
-> - `P0_OPTIMIZATION_NOTES.md`：P0–P7 工程迭代日志（问题 → 原因 → 修复 → 知识点 → 验证），**当前工程事实与数字的最终依据**。
+> **配套文档**（导航见 `NOTES_INDEX.md`；阅读顺序：本文 → `P0_OPTIMIZATION_NOTES.md` → `LESSONS_LEARNED.md` → `INTERVIEW_DRILL.md`）：
+> - `P0_OPTIMIZATION_NOTES.md`：P0–P10.4 工程迭代日志与过程证据（问题 → 原因 → 修复 → 知识点 → 验证）；原始事实数字以 `eval/output/*.json`、代码/测试与 `rag_api/settings.py`/`.env.example` 为准。
 > - `LESSONS_LEARNED.md`：踩坑故事库 + 面试主线话术（回答"你是怎么一步步改好的"）。
-> - `INTERVIEW_DRILL.md`：闭卷自测题 + 追问链（面试前最后过一遍）。
-> - `README.md`：对外说明（接口、环境变量、复现命令、已知不足）。
-> - `CLAUDE.md`：本地 AI 协作约定（不入库）；`docs/` 是冻结的 RAG 语料（98 篇，与 `faiss_index` 指纹绑定，不要随手改）。
+> - `INTERVIEW_DRILL.md`：闭卷自测题 + 追问链（面试前最后过一遍，本地 gitignore）。
+> - `README.md`：对外说明（接口、环境变量、复现命令、已知不足），数字为派生引用。
+> - `CLAUDE.md`：本地 AI 协作约定（不入库，已 gitignore）；`docs/` 是冻结的 RAG 语料（98 篇，与 `faiss_index` 指纹绑定，不要随手改）。
 >
-> 最后更新：2026-12-18（同步 P0–P7 + 仓库清理；当前评估口径为 `final_k=5` + 两级门控，267 条 v3 测试集；笔记同步基线提交 `b103dd0`，后续修订见 `git log`）。
+> 最后更新：2026-12-23（核对 P0–P10.4 口径与 203 passed / mypy 17 模块实测；本文为面试综合派生说明，数字以 `eval/output/*.json` 与代码/配置为准，历史数值保留原始语境）。
 
 ---
 
@@ -20,6 +20,8 @@
 **向量距离阈值 0.96 → 混合检索（向量 + BM25 + 加权 RRF，召回 Top-20）→ bge-reranker-base 精排 Top-5 → reranker 分数门控 0.45** → 返回带 `[source#chunk_id]` 的片段 → 空检索 middleware 直接拒答（可选回答层充分性检查，默认关闭）→ DeepSeek 生成 → 引用校验 → SSE 具名事件流式返回（`token/tool/citations/error/done`）。记忆用 LangGraph checkpointer 持久化（本地默认 SQLite，compose 用 Postgres + 多 worker + TTL 清理）；MySQL（`aiomysql` 连接池）只做历史展示与反馈采集。
 
 ### 0.2 当前关键数字（面试统一口径）
+
+> 口径提示：本表仅作面试摘要；原始数字以 `eval/output/*.json`、代码/配置和实测为准，`README.md` 只作对外引用；历史数值见 `LESSONS_LEARNED.md` / `P0_OPTIMIZATION_NOTES.md` 并保留历史口径。
 
 | 项目 | 当前值 | 说明 |
 |---|---|---|
@@ -36,7 +38,7 @@
 | Reranker 延迟基准 | torch 14 线程/512：**1.447s/query**（6×20）；ONNX FP32 0.80x、INT8 0.98x 且分数漂移 → 保持 torch 默认 | `eval/output/rerank_benchmark_v1.json` |
 | 测试 / 门禁 | **199 单元 + 4 集成 = 203**；`ruff` + `mypy`（17 个运行时模块）+ CI；Docker 五容器全栈冒烟已实测 | 单元测试分钟级，集成需本地模型 |
 
-> **历史数字说明**：旧笔记里的 57.0% / 60.6% / 59.9% / 249 条 / 583 chunk / "高估 8~14 点" / "幻觉率 1%" 都是历史迭代口径（k=3、无门控、v2 测试集），保留在 `LESSONS_LEARNED.md` 的故事里作为演进记录；**对外报数以本表和 `eval/output/*.json` 为准**。
+> **历史数字说明**：旧笔记里的 57.0% / 60.6% / 59.9% / 249 条 / 583 chunk / "高估 8~14 点" / "幻觉率 1%" 都是历史迭代口径（k=3、无门控、v2 测试集），保留在 `LESSONS_LEARNED.md` 的故事里作为演进记录；**原始数字以 `eval/output/*.json` 与代码/配置为准，本表与 README 仅作摘要引用**。
 
 ### 0.3 已知限制 / 未完成（主动说，别等着被问穿）
 
@@ -280,6 +282,8 @@ MCP Server（mcp_test/mcp_rag_server.py）
 - **口径纪律**：`source` 与 `chunk` 必须同时报告；阈值是检索层接受率不是幻觉率；FPR = FP/(FP+TN)，FDR = FP/(TP+FP)；不要用"准确率"混淆 precision/recall/FPR。
 
 ### 6.2 检索评估结果（`eval/output/retrieval_v3.json`，k=5、final_k=5、门控 0.45）
+
+> 口径提示：下表为面试摘要；原始数字以 `eval/output/retrieval_v3.json` 及评估脚本为准，不手改产物。
 
 | 策略 | source strict | source relaxed | chunk any | chunk all | candidate@20 | precision | MRR | nDCG@5 | diversity |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -810,6 +814,8 @@ MCP 每次工具调用 35~44s。读 `langchain_mcp_adapters` 源码发现 `clien
 ---
 
 ## 十二、项目数据速查
+
+> 口径提示：本表仅作面试速查；原始数字以 `eval/output/*.json`、代码/配置与实测为准；`README.md` 为对外派生引用。
 
 | 项 | 值 |
 |---|---|

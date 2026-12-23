@@ -1,6 +1,6 @@
-# P0–P9 优化笔记：从「能跑」到「有依据地调优」
+# P0–P10 优化笔记：从「能跑」到「有依据地调优」
 
-> 本文记录项目九轮迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
+> 本文记录项目 P0–P10.4 迭代：P0 稳定性修复、P1 性能/架构优化、P2 可答性门控与检索漏斗优化、
 > P3 Agent 路径拒答 + 多轮 query rewrite + 多轮评估、P4 Agent 全链路评估 + 回答层充分性、
 > P5 SSE 事件协议/引用/反馈 + MySQL 异步连接池 + Reranker 延迟基准、
 > P6 配置/部署安全硬化 + 可观测性 + 引用校验与反馈回流、
@@ -8,21 +8,23 @@
 > P8 可观测性/可靠性边角加固（指标低基数、MCP 单飞重连与探活、MySQL 非致命启动、索引自愈、mypy 扩到全部运行时模块）、
 > P9 全量 Agent 评估与评估可信度（60 条基线+消融、独立 judge 对照、引用语义核验、手工留出集、人工抽检、反馈并入脚本）；
 > P9.1–P9.3 工具轮次护栏、多 seed/三 judge/40 条手工留出集与综合报告；2026-12-21 完成真实 Docker/MySQL/Redis 全栈联调（第十八章）、检索参数扫描（第十九章）、Query 侧前缀负结果（第二十章）与 P10 Postgres checkpointer/多 worker + MCP 独立服务化（第二十一章）。
+> P10.1–P10.4：监控 overlay 实跑与跨服务 trace（第二十二章）、MCP owner 任务隔离（第二十三章）、延迟告警按路由调优与流式首包 TTFT（第二十四章）、MCP 服务边界鉴权/限流与 GitHub 托管 runner Docker Smoke（第二十五章）。
+> 口径说明：本文按时间保留每轮当时的事实、数字与负结果，属于过程证据（H）；原始当前数字以 `eval/output/*.json`、代码/测试与 `rag_api/settings.py`/`.env.example` 为准，`README.md` 只作对外引用。
 > 每个问题都按 **哪里坏了 → 为什么坏 → 怎么修 → 涉及什么知识点 → 怎么验证** 的顺序展开。
-> 全部完成后：单元测试 182 个、集成测试 4 个，共 186 个全部通过：
+> 截至 2026-12-22 P10.4 完成后：单元测试 199 个、集成测试 4 个，共 203 个全部通过（2026-12-23 复核 203 passed，mypy 17 个运行时模块）：
 
 ```bash
-pytest -m "not integration" -q   # 182 passed, 4 deselected
-pytest -m integration -q         # 4 passed, 182 deselected
+pytest -m "not integration" -q   # 199 passed, 4 deselected
+pytest -m integration -q         # 4 passed, 199 deselected
 ruff check .                     # All checks passed!
-mypy                             # Success: no issues found in 16 source files
+mypy                             # Success: no issues found in 17 source files
 ```
 
 > 说明：笔记放在项目根目录而不是 `docs/`，因为 `docs/` 是 RAG 知识库语料，
 > 改动它会导致提交的 FAISS 索引与文档不一致（CI 的 `test_index_consistency` 会失败），
 > 还会改变评估集对应关系。这篇笔记属于工程记录，不进检索语料。
 >
-> 配套文档：`PROJECT_NOTES.md`（当前全景口径与高频问答）、`LESSONS_LEARNED.md`（踩坑故事库，含 P0–P9 补编故事 36–51）、`INTERVIEW_DRILL.md`（闭卷自测，本地 gitignored）、`CLAUDE.md`（AI 助手约定，本地未跟踪）。
+> 配套文档：`PROJECT_NOTES.md`（当前全景口径与高频问答）、`LESSONS_LEARNED.md`（踩坑故事库，含 P0–P10 补编故事 36–62）、`INTERVIEW_DRILL.md`（闭卷自测，本地 gitignored）、`CLAUDE.md`（AI 助手约定，本地已 gitignored）；导航见 `NOTES_INDEX.md`。
 
 ---
 
@@ -2498,6 +2500,34 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 
 ---
 
+## 二十四、P10.3：延迟告警按路由调优 + 流式首包 TTFT 指标（2026-12-22）
+
+**问题**：
+1. `HighHttpLatencyP95` 对所有路由统一用 5s 阈值，而非流式 `/chat` 含检索 + LLM 往返正常 8~17s，单次请求就会进入 pending，属于误报源；
+2. 告警/面板标注“流式接口为首包时间口径”，但实测发现 `rag_http_request_duration_seconds` 对 `/chat/stream` 只覆盖响应建立：Starlette `StreamingResponse.stream_response()` 先发 `http.response.start` 再迭代 generator，`BaseHTTPMiddleware.call_next()` 收到 start 即返回，中间件 finally 记录的 duration 不含生成。实测 2 次流式请求 HTTP duration 合计 0.0186s（P95≈23ms），而真实首包在秒级。
+
+**方案**：
+- **真实首包指标**（`rag_api/api_agent.py`）：`/chat/stream` 记录请求开始时间 `request_started`，在首个 `token` 事件 yield 前调用 `_mark_first_token()` 记一次 `rag_stream_first_token_seconds`（覆盖正常 token、护栏收束 token、空回答回退 token 三处；错误/断连未产出 token 不记）。`rag_core/metrics.py` 的 `BUCKETS` 增加 `20.0`（原 10→30 跨度大，20s 告警点插值不准）。
+- **告警拆分**（`monitoring/alerts.yml`，规则 12→14）：
+  - `HighHttpLatencyP95`：`path!~"/chat|/chat/stream"` 的 HTTP P95 > 5s（快速路由/探针/历史/反馈，检测事件循环阻塞与 DB 问题）；
+  - `HighChatLatencyP95`：`/chat` P95 > 30s（非流式总耗时，正常 8~17s，30s 留 ~1.8× 余量）；
+  - `HighStreamFirstTokenP95`：`rag_stream_first_token_seconds` P95 > 20s（流式真实首包 TTFT；本机实测 2 次均值 10.1s、P95 15.3s，20s 留约 30% 余量）。
+- **Grafana 面板**（`rag-agent.json` panel 3）：标题改为“延迟分位：HTTP 按路由 / 流式首包 TTFT”，targets 改为按 `path` 的 HTTP p50/p95 + `stream TTFT p95`，不再把 `/chat/stream` 的响应建立时间误标为首包。
+- **测试**：`tests/test_stream.py` 新增 `test_chat_stream_records_first_token_latency_once`（两个 token 只记一次直方图）→ 单元 186→187。
+
+**实测（本地 Docker Desktop，干净重建 8 容器，端口覆盖同前）**：
+- Prometheus 启动加载 14 条规则全部 `health=ok`；两个 target `rag-agent`/`rag-mcp` 均 `up`；Grafana datasource 查询（TTFT p95）返回 200。
+- 2 次 `/chat/stream`（总耗时 12.4s/11.0s）：`rag_stream_first_token_seconds_count=2`、`sum=20.144`（均值 10.07s）、`histogram_quantile(0.95)=15.26s`；同期 `/chat/stream` 的 HTTP duration P95≈0.007s——确认旧指标不含生成耗时，新 TTFT 指标真实反映首包。
+- 2 次 `/chat`：`/chat` P95≈9.75s < 30s；`path!~"/chat|/chat/stream"` 仅 `/healthz` P95≈0.01s；活动告警为空——正常 `/chat` 不再触发 `HighHttpLatencyP95`，`HighChatLatencyP95` 也不误报。
+- 注意：低流量下重启 Prometheus/API 后，新增 bucket 时间序列首次出现值可能非 0、旧 counter 重置会造成短暂 rate 失真（曾观察到 `le=20` rate=0 导致 TTFT P95 假高）；验证前清除容器/TSDB 重新起栈后分位恢复正常。
+- 收尾 `docker compose ... down`；门禁 `ruff`、`mypy`（16 文件）、`pytest -m "not integration"` **187 passed**、`pytest -m integration` **4 passed**。
+
+**知识点**：Starlette/ASGI 的 StreamingResponse 先发 `http.response.start` 再流式 body；基于 `BaseHTTPMiddleware` 的耗时统计对 SSE 只能覆盖到响应头（serving setup），要看首字延迟必须在业务层以首个 token chunk 为时间点单独记指标。告警阈值必须按路径语义分档：LLM 非流式总耗时、流式首包 TTFT、普通接口和探针响应时间量级完全不同；直方图桶边界要覆盖告警阈值附近，否则 `histogram_quantile` 依赖桶内线性插值会放大误差。低流量 + 进程重启时 Prometheus counter reset / 新 series 首次采样不补 0 会让 `rate()` 短时失真，分位验证应清栈或等窗口滑出。
+
+**边界**：TTFT 阈值 20s 基于本机 2 次实测样本 + 余量，生产需按真实流量分布复标定；`/chat` 30s 也仅基于本机 8~17s 观测；流式出错/客户端断连未产出 token 不计 TTFT（由错误日志/其他指标观察）；`rag_stream_first_token_seconds` 暂不区分租户/模型/是否触发 query rewrite。
+
+---
+
 ## 二十五、P10.4：MCP 服务边界鉴权/限流 + GitHub 托管 runner Docker Smoke 实跑（2026-12-22）
 
 **问题**：
@@ -2527,33 +2557,4 @@ docker compose -f docker-compose.yml -f docker-compose.monitoring.yml config -q
 **知识点**：独立服务拆出后要自建边界护栏：认证（401+WWW-Authenticate）与限流（429+Retry-After）是服务自己的职责；token 只存摘要、常量时间比较、不落日志；限流 key 不存明文/高基数、内存结构要有上限与清理；健康检查/指标抓取路径必须豁免配额。CI clean checkout 与本地工作区的差异（gitignored `.env`/缓存/模型）是托管 runner 首跑最常见的失败源；workflow 步骤顺序导致后续 step 被跳过时不能只看整体红绿，要展开每个 step。workflow 应遵循 fail-fast：便宜且易错的配置/静态校验（`compose config -q`）放在昂贵的镜像构建之前，避免先花 5~8 分钟构建才发现秒级可查的错误；最小权限 `permissions: contents: read` 与按 ref 的 `concurrency` 可限制手动 workflow 的权限边界和重复占用。GitHub Actions 可用 REST API 无 gh CLI 触发/轮询，凭证用 `git credential fill` 仅在进程内放入 Authorization 头。
 
 **边界**：MCP 鉴权默认空 token=开放，生产需配置 `MCP_AUTH_TOKEN`；限流为单 MCP 进程内固定窗口（有 2× 突发边界；多副本需共享存储/网关限流）；`/metrics` 仍开放；新增 `rag_mcp_auth_failures_total`/`rag_mcp_rate_limited_total` 尚未加告警/面板。
-
----
-
-## 二十四、P10.3：延迟告警按路由调优 + 流式首包 TTFT 指标（2026-12-22）
-
-**问题**：
-1. `HighHttpLatencyP95` 对所有路由统一用 5s 阈值，而非流式 `/chat` 含检索 + LLM 往返正常 8~17s，单次请求就会进入 pending，属于误报源；
-2. 告警/面板标注“流式接口为首包时间口径”，但实测发现 `rag_http_request_duration_seconds` 对 `/chat/stream` 只覆盖响应建立：Starlette `StreamingResponse.stream_response()` 先发 `http.response.start` 再迭代 generator，`BaseHTTPMiddleware.call_next()` 收到 start 即返回，中间件 finally 记录的 duration 不含生成。实测 2 次流式请求 HTTP duration 合计 0.0186s（P95≈23ms），而真实首包在秒级。
-
-**方案**：
-- **真实首包指标**（`rag_api/api_agent.py`）：`/chat/stream` 记录请求开始时间 `request_started`，在首个 `token` 事件 yield 前调用 `_mark_first_token()` 记一次 `rag_stream_first_token_seconds`（覆盖正常 token、护栏收束 token、空回答回退 token 三处；错误/断连未产出 token 不记）。`rag_core/metrics.py` 的 `BUCKETS` 增加 `20.0`（原 10→30 跨度大，20s 告警点插值不准）。
-- **告警拆分**（`monitoring/alerts.yml`，规则 12→14）：
-  - `HighHttpLatencyP95`：`path!~"/chat|/chat/stream"` 的 HTTP P95 > 5s（快速路由/探针/历史/反馈，检测事件循环阻塞与 DB 问题）；
-  - `HighChatLatencyP95`：`/chat` P95 > 30s（非流式总耗时，正常 8~17s，30s 留 ~1.8× 余量）；
-  - `HighStreamFirstTokenP95`：`rag_stream_first_token_seconds` P95 > 20s（流式真实首包 TTFT；本机实测 2 次均值 10.1s、P95 15.3s，20s 留约 30% 余量）。
-- **Grafana 面板**（`rag-agent.json` panel 3）：标题改为“延迟分位：HTTP 按路由 / 流式首包 TTFT”，targets 改为按 `path` 的 HTTP p50/p95 + `stream TTFT p95`，不再把 `/chat/stream` 的响应建立时间误标为首包。
-- **测试**：`tests/test_stream.py` 新增 `test_chat_stream_records_first_token_latency_once`（两个 token 只记一次直方图）→ 单元 186→187。
-
-**实测（本地 Docker Desktop，干净重建 8 容器，端口覆盖同前）**：
-- Prometheus 启动加载 14 条规则全部 `health=ok`；两个 target `rag-agent`/`rag-mcp` 均 `up`；Grafana datasource 查询（TTFT p95）返回 200。
-- 2 次 `/chat/stream`（总耗时 12.4s/11.0s）：`rag_stream_first_token_seconds_count=2`、`sum=20.144`（均值 10.07s）、`histogram_quantile(0.95)=15.26s`；同期 `/chat/stream` 的 HTTP duration P95≈0.007s——确认旧指标不含生成耗时，新 TTFT 指标真实反映首包。
-- 2 次 `/chat`：`/chat` P95≈9.75s < 30s；`path!~"/chat|/chat/stream"` 仅 `/healthz` P95≈0.01s；活动告警为空——正常 `/chat` 不再触发 `HighHttpLatencyP95`，`HighChatLatencyP95` 也不误报。
-- 注意：低流量下重启 Prometheus/API 后，新增 bucket 时间序列首次出现值可能非 0、旧 counter 重置会造成短暂 rate 失真（曾观察到 `le=20` rate=0 导致 TTFT P95 假高）；验证前清除容器/TSDB 重新起栈后分位恢复正常。
-- 收尾 `docker compose ... down`；门禁 `ruff`、`mypy`（16 文件）、`pytest -m "not integration"` **187 passed**、`pytest -m integration` **4 passed**。
-
-**知识点**：Starlette/ASGI 的 StreamingResponse 先发 `http.response.start` 再流式 body；基于 `BaseHTTPMiddleware` 的耗时统计对 SSE 只能覆盖到响应头（serving setup），要看首字延迟必须在业务层以首个 token chunk 为时间点单独记指标。告警阈值必须按路径语义分档：LLM 非流式总耗时、流式首包 TTFT、普通接口和探针响应时间量级完全不同；直方图桶边界要覆盖告警阈值附近，否则 `histogram_quantile` 依赖桶内线性插值会放大误差。低流量 + 进程重启时 Prometheus counter reset / 新 series 首次采样不补 0 会让 `rate()` 短时失真，分位验证应清栈或等窗口滑出。
-
-**边界**：TTFT 阈值 20s 基于本机 2 次实测样本 + 余量，生产需按真实流量分布复标定；`/chat` 30s 也仅基于本机 8~17s 观测；流式出错/客户端断连未产出 token 不计 TTFT（由错误日志/其他指标观察）；`rag_stream_first_token_seconds` 暂不区分租户/模型/是否触发 query rewrite。
-
 

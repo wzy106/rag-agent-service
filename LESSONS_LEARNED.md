@@ -3,12 +3,12 @@
 > 记录项目开发过程中遇到的问题、分析过程和解决方案。
 > 每个故事按"问题 → 分析 → 方案 → 收获"结构。
 > **文档定位**：踩坑故事库 + 面试主线话术（回答"你是怎么一步步改好的"）。
-> 配套：`PROJECT_NOTES.md`（全景手册/当前口径）、`P0_OPTIMIZATION_NOTES.md`（P0–P9 工程迭代日志，最新事实依据）、`INTERVIEW_DRILL.md`（闭卷自测）。
-> 最后更新：2026-12-21（对齐 P0–P9.3 + Docker 五容器全栈实测 + 检索参数扫描 + P10 Postgres checkpointer/多 worker + MCP 独立服务化；当前口径：617 chunk / 267 条 v3 / final_k=5 + 两级门控 / 60 条 Agent 全链路×3 seed + 三 judge + 40 条手工留出集 + 引用语义核验）。
+> 配套：`PROJECT_NOTES.md`（全景手册/当前口径）、`P0_OPTIMIZATION_NOTES.md`（P0–P10 工程迭代日志与过程证据）、`INTERVIEW_DRILL.md`（闭卷自测）；原始事实数字以 `eval/output/*.json`、代码/测试与 `rag_api/settings.py`/`.env.example` 为准，README 只作对外引用。
+> 最后更新：2026-12-23（核对 P0–P10.4、监控 overlay 8 容器实跑、MCP owner 隔离/边界鉴权限流与 GitHub 托管 runner Docker Smoke；历史故事保留当时口径）。
 
-## 2026-12-18 最新状态（先看这里）
+## 当前状态速览（2026-12-23 核对，先看这里）
 
-> 下方故事 1–35 保留当时语境（很多数字是 v2/早期口径，例如 57.0%、249 条、583 chunk、"幻觉率 1%"），作为迭代记录；**当前事实以本节 + `P0_OPTIMIZATION_NOTES.md` + `README.md` + `eval/output/*.json` 为准**。
+> 下方故事 1–35 保留当时语境（很多数字是 v2/早期口径，例如 57.0%、249 条、583 chunk、"幻觉率 1%"），作为迭代记录；**本节与 README/PROJECT 只是摘要，原始数字以 `eval/output/*.json`、代码/测试、`rag_api/settings.py`/`.env.example` 为准；history 见 `P0_OPTIMIZATION_NOTES.md`**。
 
 **当前评估口径（v3）**
 
@@ -81,6 +81,9 @@
 | **限流未落地 → Lua 原子** | **故事 34、38** |
 | **测试与 CI → 工程门禁** | **故事 35、47** |
 | **P0–P7 补编** | **故事 36–47** |
+| **P8/P9 可观测性、评估可信度与工具护栏** | **故事 48–53** |
+| **Docker 全栈、参数扫描、监控与延迟告警** | **故事 54–56、58、60** |
+| **P10 多 worker、MCP owner 隔离、边界安全与 Docker Smoke** | **故事 57、59、61、62** |
 
 ---
 
@@ -2596,7 +2599,7 @@ docker exec -it agent-redis redis-cli ttl "rate:wzyyqw106"
 
 ---
 
-## P0–P8 补编：2026-11 ~ 2026-12 的迭代
+## P0–P10 补编（故事 36–62）：2026-11 ~ 2026-12 的迭代
 
 > 故事 36–47 对应 `P0_OPTIMIZATION_NOTES.md`（那里有完整代码、修改清单与验证命令）；这里保留"问题 → 方案 → 收获 → 面试怎么讲"的主干，避免两份笔记重复展开。
 

@@ -500,7 +500,7 @@ pytest                        # 全部
 | 单元（`test_mcp_guard.py`） | MCP 边界中间件：空 token 兼容、Bearer 缺失/错误 401 与 `WWW-Authenticate`、`/healthz` `/metrics` 免鉴权且不占配额、固定窗口限流与 `Retry-After`/key 隔离/线程安全/0 关闭、鉴权失败不耗配额、指标累加、API 连接配置仅在设置 token 时附带 Authorization | 否 |
 | 集成（`test_search_integration.py`） | 索引加载、元数据、`hybrid_search` 返回数、距离阈值降级、精排开关 | 是 |
 
-当前本地验证：**199 单元 + 4 集成 = 203 passed**（集成测试需本地模型与索引；2026-12-22 监控 overlay 8 容器实跑 + MCP 停机恢复 + 告警分路由调优 + MCP 鉴权/限流实测见上）。
+当前本地验证：**199 单元 + 4 集成 = 203 passed**（2026-12-23 复核；集成测试需本地模型与索引；2026-12-22 监控 overlay 8 容器实跑 + MCP 停机恢复 + 告警分路由调优 + MCP 鉴权/限流实测见上）。
 - 接口测试用**打桩**（假 Agent / 假 MySQL / 假 Redis），不依赖真实 LLM 或数据库
 - **CI**：`.github/workflows/ci.yml`，push / PR 时跑 `ruff check .`、`mypy`（17 个运行时模块，含 `rag_core/mcp_guard.py`）、单元测试（集成测试需下载模型，CI 跳过）
 - **Docker Smoke**：`.github/workflows/docker-smoke.yml`（手动 `workflow_dispatch`，`permissions: contents: read` + 按 ref `concurrency` 取消重复运行）第一步先用 `cp .env.example .env` 生成占位配置并校验 compose（base + monitoring），再构建镜像、校验非 root uid 10001 / HEALTHCHECK 与非 root import；GitHub 托管 runner 首次 run `51033715293` 在 clean checkout 上因缺 `.env` 失败，修复后 run `51037139713`（2026-12-22，约 6m06s）与加固版 run `51068046044`（约 6m18s）均全步骤 success；本地 `scripts/docker_smoke.py --chat-smoke` 已实测全栈（2026-12-21）
@@ -508,6 +508,8 @@ pytest                        # 全部
 - 测试用的 API key 固定为 `key_alice` / `key_bob`，不读真实 `.env`
 
 ## RAG 评估
+
+> 口径提示：本节数字仅作对外摘要；原始证据以 `eval/output/*.json` 与评估脚本/代码为准，环境变量与默认值以 `rag_api/settings.py`、`.env.example` 为准。历史口径保留在 `P0_OPTIMIZATION_NOTES.md` / `LESSONS_LEARNED.md` 中。
 
 **267 条 v3 测试项**（覆盖 89 篇文档 / 617 chunk），5 种策略对比。新数字来自 `eval/output/retrieval_v3.json`（`k=5`，`final_k=5`，可答性门控 0.45）：
 
@@ -921,6 +923,8 @@ python eval/analyze_rerank.py \
 | CPU 版 torch | 下载量从 5 GB 降到 600 MB |
 
 ## 已知不足
+
+> 口径提示：本节作为对外已知不足汇总；涉及数字/阈值时以 `eval/output/*.json`、代码与配置为准；`PROJECT_NOTES.md` §0.3 与 `CLAUDE.md` §5 为面试/本地导航摘要。
 
 - 语料是项目自述（98 篇笔记/面试题/踩坑故事），测试集也由这些 chunk 生成；v3 的 evidence chunk + 多金标只能修正“同一答案在别的文档”，不能消除“自己考自己”的外部效度问题。
 - source 级和 chunk 级要同时报告：source 任意块命中会高估，单金标会低估；两者都不能单独代表真实能力。
